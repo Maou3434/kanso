@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  path_filters:
+    - "!legacy/**"
+    - "!target/**"
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "crates/kanso-win32/**"
+      instructions: |
+        Verify ZERO Windows Registry writes (no RegSetValue*, RegCreateKey*, SPIF_UPDATEINIFILE),
+        every `unsafe` block has an accurate `// SAFETY:` comment, and `stop_win_number_hook()`
+        is never called from `shell::restore_native_taskbar_now()` (Invariant #4).
+    - path: "crates/kanso-ui/**"
+      instructions: |
+        Verify Invariant #6 (`releasing_capture` guard around `ReleaseCapture()`), Invariant #7
+        (sibling window event starvation), `d3d_ctx.Flush()` before `ResizeBuffers`, and pure-Rust
+        isolation in `anim.rs` and `layout.rs`.
+    - path: "apps/kanso-daemon/**"
+      instructions: |
+        Verify Invariant #3 (no screen-capture feedback loops), Invariant #8 (exclude overlay
+        HWNDs by handle, never `self_pid`), renderer-before-window drop order, and pure-Rust
+        isolation in `interaction.rs`, `bar_view.rs`, `notch_view.rs`, and `studio_view.rs`.
+chat:
+  auto_reply: true

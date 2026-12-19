@@ -10,6 +10,7 @@
 flowchart LR
     subgraph Daemon["apps/kanso-daemon (bin: kanso-daemon)"]
         MAIN["main.rs (Blocking Event Loop, Spring Pop-Out, Tray, Poller, Media Worker, Auto-Hide, Backdrop & Hotkeys)"]
+        INTER["interaction.rs (Pure-Rust Taskbar, Notch & Studio Pointer/Drag State Machines)"]
         VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
         NVIEW["notch_view.rs (Declarative Dynamic Notch Tree & Minimal Top Indicator)"]
         STUDIO["studio_view.rs (On-Demand Two-Pane Kanso Studio Settings & Modules Window)"]
@@ -32,8 +33,8 @@ flowchart LR
         NOTCH["kanso-notch (NotchConfig, NotchStyle, NotchSurface, NotchController, Top-Bezel Trigger)"]
     end
 
-    subgraph Indexer["crates/kanso-indexer"]
-        IDX["store.rs / query.rs / signature.rs / persistence.rs (SoA Index, AVX2, memmap2 + blake3)"]
+    subgraph Indexer["crates/kanso-indexer (lib + bin: kanso-index-bench)"]
+        IDX["store.rs / query.rs / signature.rs / persistence.rs / engine.rs / error.rs / pool.rs / reconcile.rs (SoA Index, AVX2, blake3 Snapshots)"]
     end
 
     subgraph Win32["crates/kanso-win32 (Zero Registry)"]
@@ -49,10 +50,25 @@ flowchart LR
 
     CORE["crates/kanso-core (RgbaColor, ThemeAccent, CustomizerModule)"]
 
+    MAIN --> INTER
     MAIN --> VIEW
+    MAIN --> NVIEW
+    MAIN --> STUDIO
     MAIN --> UI
     MAIN --> TB
+    MAIN --> NOTCH
     MAIN --> Win32
+    INTER --> VIEW
+    INTER --> STUDIO
+    INTER --> UI
+    INTER --> TB
+    INTER --> NOTCH
+    NVIEW --> UI
+    NVIEW --> TB
+    NVIEW --> NOTCH
+    STUDIO --> UI
+    STUDIO --> TB
+    STUDIO --> NOTCH
     BENCH --> UI
     BENCH --> TB
     BENCH --> IDX
@@ -68,7 +84,7 @@ flowchart LR
     IDX --> Win32
 ```
 
-- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-ui::anim`, `kanso-ui::layout`, and `kanso-daemon`'s pure view/interaction modules remain free of `unsafe` and raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests. Enforced by `scripts/check-architecture-guard.ps1`.
+- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui::anim`, `kanso-ui::layout`, and `kanso-daemon`'s pure view/interaction modules (`interaction.rs`, `bar_view.rs`, `notch_view.rs`, `studio_view.rs`) remain free of `unsafe` and raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests. Enforced by `scripts/check-architecture-guard.ps1`.
 - **Native Low-RAM Composition**: `kanso-ui` allocates an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain bound to `IDCompositionVisual`, runs the D3D11 HLSL `LiquidGlassPass` directly on the backbuffer, and composites Direct2D + DirectWrite foreground UI on top (`~10–16 MB` GPU commit vs. `~231 MB` with `wgpu` DX12).
 - **Zero-Registry Safety**: `kanso-win32` performs all shell visibility and work-area mutations strictly in memory (`ShowWindow` + `SPI_SETWORKAREA` with `SPIF_SENDCHANGE` only), enforced by `scripts/check-registry-guard.ps1`.
 - **Legacy Archive (`legacy/`)**: The earlier Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) is preserved as a standalone buildable package outside the active workspace.

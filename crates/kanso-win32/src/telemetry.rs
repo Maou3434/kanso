@@ -1,6 +1,6 @@
 //! Live Windows hardware telemetry (CPU, RAM, Battery, Clock, Date).
 
-/// Real-time desktop & hardware metrics bound to Rune `LiveText` widgets.
+/// Real-time desktop & hardware metrics displayed by Kanso's taskbar and Dynamic Notch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemMetricsSnapshot {
     pub cpu_usage_pct: f32,

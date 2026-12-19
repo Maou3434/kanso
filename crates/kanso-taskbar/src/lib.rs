@@ -70,7 +70,7 @@ impl BarPosition {
     }
 }
 
-/// Optical material preset driving `rune_fx::Fx::lens(LensParams)`.
+/// Optical material preset driving Kanso's D3D11 HLSL Liquid Glass shader (`GlassParams`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GlassStyle {
     /// Curved refractive bevel (`n = 1.5`), subtle dispersion, bright sky Fresnel rim, balanced frost.
@@ -84,7 +84,7 @@ pub enum GlassStyle {
     SmokedGlass,
 }
 
-/// Physical parameters passed to `rune_fx::LensParams`.
+/// Physical optical parameters mapped to Kanso's HLSL Liquid Glass shader (`GlassAppearance`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassParams {
     pub bevel_pt: f32,
@@ -260,7 +260,7 @@ impl BarTheme {
     }
 }
 
-/// Headroom above/below the bar inside the Rune overlay canvas so hover tooltip pills never clip.
+/// Headroom above/below the bar inside the overlay canvas so hover tooltip pills never clip.
 pub const TOOLTIP_HEADROOM_PT: f32 = 40.0;
 
 /// Declarative configuration for the Replacement Taskbar.
@@ -340,7 +340,7 @@ impl ReplacementTaskbarConfig {
         };
     }
 
-    /// Computes final `rune_fx::LensParams` values blending preset defaults with user frost & refraction sliders.
+    /// Computes final [`GlassParams`] values blending preset defaults with user frost & refraction sliders.
     #[must_use]
     pub fn resolved_glass_params(&self) -> GlassParams {
         let base = self.glass_style.defaults();
@@ -561,7 +561,7 @@ impl BackdropPacer {
         }
     }
 
-    /// Returns `true` while Rune's display link should keep ticking the glass shader without UI rebuilds.
+    /// Returns `true` while the overlay compositor should keep ticking the glass shader without UI rebuilds.
     #[must_use]
     pub const fn should_animate_compositor(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_change_ms) < BACKDROP_COMPOSITOR_HOLD_MS

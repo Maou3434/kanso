@@ -56,7 +56,7 @@ impl RgbaColor {
         ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
     }
 
-    /// Packs into `0xRRGGBB` (`u32`) used by `rune_fx::rgb`.
+    /// Packs into `0xRRGGBB` (`u32`) RGB color word.
     #[must_use]
     pub const fn to_rgb_hex_u32(self) -> u32 {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
@@ -90,7 +90,7 @@ pub struct ThemeAccent {
     pub tint: RgbaColor,
     /// Bright UI highlight color for active indicators and focus borders.
     pub highlight: RgbaColor,
-    /// OKLCH hue in degrees (`0.0..360.0`) for Rune's perceptual color system.
+    /// Perceptual accent hue in degrees (`0.0..360.0`).
     pub oklch_hue: f32,
 }
 
