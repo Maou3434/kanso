@@ -34,7 +34,7 @@ apps/kanso-bench  (CPU, RAM, storage & latency benchmark suite)
   ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
   ├── crates/kanso-taskbar (pure domain model, layout/glass config, auto-hide & order)
   ├── crates/kanso-notch   (pure Dynamic Notch domain model, MinimalIndicator & hover controller)
-  ├── crates/kanso-indexer (SoA file index, AVX2 filtering, memmap2 + blake3 snapshots)
+  ├── crates/kanso-indexer (SoA file index, AVX2 filtering, streaming blake3 snapshots)
   ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, GSMTC media, MFT/USN, hotkeys)
   └── crates/kanso-core    (RgbaColor, ThemeAccent, ApplyReport, CustomizerModule)
 ```
@@ -46,9 +46,9 @@ apps/kanso-bench  (CPU, RAM, storage & latency benchmark suite)
 | `crates/kanso-ui` | Native D3D11/D2D/DirectComposition UI engine & `taffy` layout. Allowed: `kanso-core`. |
 | `crates/kanso-taskbar` | Replacement taskbar domain model & state controllers. Allowed: `kanso-core`, `kanso-win32`. |
 | `crates/kanso-notch` | Pure Dynamic Notch domain model & morphing state machine. **0 internal deps.** |
-| `crates/kanso-indexer` | SoA file index, AVX2 pre-filtering & `memmap2` snapshot engine. Allowed: `kanso-win32`. |
+| `crates/kanso-indexer` | SoA file index, AVX2 pre-filtering & streaming `blake3` snapshot engine. Allowed: `kanso-win32`. |
 | `apps/kanso-daemon` | Resident taskbar & notch overlay + on-demand Studio (`bin: kanso-daemon`). Allowed: all 6 library crates. |
-| `apps/kanso-bench` | Standalone CPU/RAM/Storage/Latency benchmark & budget CLI (`bin: kanso-bench`). Allowed: all 5 library crates (never `kanso-daemon`). |
+| `apps/kanso-bench` | Standalone CPU/RAM/Storage/Latency benchmark & budget CLI (`bin: kanso-bench`). Allowed: all 6 library crates (never `kanso-daemon`). |
 | `legacy/` | Archived Rune + `wgpu` DX12 prototype (excluded from active workspace). |
 
 Never introduce circular dependencies or leak `unsafe`, `windows_sys`, or `windows::Win32` into pure-Rust modules (`kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui/src/{anim,layout}.rs`, `kanso-daemon/src/{interaction,bar_view,notch_view,studio_view}.rs`).
@@ -71,7 +71,7 @@ Never introduce circular dependencies or leak `unsafe`, `windows_sys`, or `windo
    - Bracket `ReleaseCapture()` in `WM_LBUTTONUP` with `releasing_capture` without holding a `RefCell` borrow across `ReleaseCapture()`.
    - `OverlayWindow::wait_for_events` must return immediately if `PeekMessageW` dispatched any message (avoid starving sibling `AppWindow` events).
    - Exclude overlay HWNDs by handle (`enumerate_taskbar_windows_excluding(&[hwnd_raw])`), never by `self_pid`.
-4. **Update Documentation**: Keep `docs/` (`ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `TASKBAR_SPEC.md`, `ROADMAP.md`) and `AGENTS.md` in sync whenever architecture, tokens, specs, or crates change.
+4. **Update Documentation**: Keep `docs/` (`ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `TASKBAR_SPEC.md`, `ROADMAP.md`, `INDEXER_SECURITY.md`) and `AGENTS.md` in sync whenever architecture, tokens, specs, or crates change.
 
 ---
 
@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 - Exports structured metrics to `target/benchmarks/latest.json` (pass `-JsonOut <path>` to compare before/after runs).
 - Budget gates (`--check-budgets`) cover:
   - Indexer SoA RAM (`<= 120.0` bytes/entry)
-  - Indexer mmap snapshot storage (`<= 110.0` bytes/entry, zero-copy open `<= 50.0` ms)
+  - Indexer snapshot storage (`<= 110.0` bytes/entry, verified `FILE_SHARE_READ` open `<= 50.0` ms)
   - Taskbar layout & hit-test latency (`p50 <= 5.0` ms release / `<= 25.0` ms debug)
   - Indexer query latency (`p50 <= 25.0` ms release / `<= 150.0` ms debug)
   - Idle IOCP watcher host CPU (`<= 10.0` %)

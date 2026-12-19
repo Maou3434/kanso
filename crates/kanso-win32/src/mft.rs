@@ -37,7 +37,7 @@ pub struct VolumeInfo {
     pub serial: u32,
 }
 
-/// Checkpoint for incremental `$UsnJrnl` synchronization and `memmap2` snapshot validation.
+/// Checkpoint for incremental `$UsnJrnl` synchronization and streaming `blake3` snapshot validation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UsnJournalCheckpoint {
     pub journal_id: u64,

@@ -22,7 +22,7 @@ Kanso pairs **real-time D3D11 HLSL Liquid Glass** desktop overlays with crisp na
   - Island radius clamps within `6.0 .. bar_height / 2.0` (`17 pt` default).
   - Box-free dock tiles use concentric inner radius `(outer_radius - 6.0).clamp(9.0, 13.0)`, uncropped `64 × 64` native icons, subtle focus/hover fills, and `1.0 pt` hairline dividers in the right telemetry cluster.
 - **Hover Tooltips & Shortcut Keycaps**:
-  - A `TOOLTIP_HEADROOM_PT` (`38 pt`) band above (or below for top-edge bars) hosts a click-through Liquid Glass tooltip pill showing the hovered window title and, when `enable_win_number_shortcuts` is active, its `Win+1..0` tabular keycap badge.
+  - A `TOOLTIP_HEADROOM_PT` (`40 pt`) band above (or below for top-edge bars) hosts a click-through Liquid Glass tooltip pill showing the hovered window title and, when `enable_win_number_shortcuts` is active, its `Win+1..0` tabular keycap badge.
 - **Spring Pop-Out Transitions (`Spring::snappy`)**:
   - Critically-tuned spring physics (`stiffness = 340`, `damping = 26`) drives smooth vertical slide and fade transitions on launch and auto-hide reveal/retract at `~120 Hz` while moving and `0%` idle animation overhead at rest.
 - **Layout Modes (`BarLayout`) & Themes (`BarTheme`)**:

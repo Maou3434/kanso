@@ -3,7 +3,7 @@ name = "kanso-indexer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Ultra-fast zero-registry Windows file indexer for Kanso with SoA arena storage, AVX2 SIMD filtering, and memmap2 snapshots"
+description = "Ultra-fast zero-registry Windows file indexer for Kanso with SoA arena storage, AVX2 SIMD filtering, and streaming blake3 snapshots"
 
 [dependencies]
 blake3.workspace = true

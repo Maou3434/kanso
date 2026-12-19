@@ -31,12 +31,11 @@
 - **Role in Kanso:** Provides structured, zero-boilerplate error enums across `kanso-win32` and `kanso-indexer`.
 
 ### Core Performance & Layout Crates
-- **`blake3`** (BLAKE3 team, CC0-1.0 OR Apache-2.0) — 256-bit cryptographic integrity digest for `KIDX` v2 index snapshots.
-- **`memmap2`** (Dan Burkert, Evgeniy Reizner, and contributors, MIT OR Apache-2.0) — Fast memory-mapped snapshot hydration.
+- **`blake3`** (BLAKE3 team, CC0-1.0 OR Apache-2.0) — 256-bit cryptographic integrity digest for `KIDX` v2 index snapshots (`FILE_SHARE_READ` streaming verification).
 - **`memchr`** (Andrew Gallant / BurntSushi, Unlicense OR MIT) — SIMD-accelerated substring search (`memmem`).
 - **`rustc-hash`** (Rust project contributors, Apache-2.0 OR MIT) — Fast non-cryptographic `FxHashMap`/`FxHashSet` for internal ID tables.
 - **`taffy`** (DioxusLabs / Taffy contributors, MIT) — Flexbox UI layout engine for `kanso-ui`.
-- **`windows` & `windows-sys`** (Microsoft, MIT OR Apache-2.0) — Direct Win32, Direct3D 11, Direct2D, DirectWrite, DirectComposition, and WinRT bindings.
+- **`windows`, `windows-numerics` & `windows-sys`** (Microsoft, MIT OR Apache-2.0) — Direct Win32, Direct3D 11, Direct2D, DirectWrite, DirectComposition, numeric geometry types, and WinRT bindings.
 
 ---
 

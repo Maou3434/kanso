@@ -6,7 +6,7 @@
 //!   AVX2 indexer queries, and incremental keystroke prefix caching.
 //! - RAM: Process baseline RSS/Private Bytes, GPU/DirectComposition overlay & Studio
 //!   allocation/reclamation, SoA index byte breakdown, and idle IOCP watcher footprint.
-//! - Storage: `memmap2` + `blake3` snapshot size & throughput, `taskbar_order.txt` disk size,
+//! - Storage: `FILE_SHARE_READ` streaming `blake3` snapshot size & throughput, `taskbar_order.txt` disk size,
 //!   and release binary sizes on disk.
 //! - Resource Budgets (`--check-budgets`): deterministic pass/fail regression gates.
 

@@ -66,4 +66,4 @@ This document describes the lifecycle, high-resolution icon pipeline, native D3D
   - Interaction hold guards (`hold_open_count`) and live foreground detection (`is_windows_shell_flyout_open()`) keep the bar revealed while dragging, browsing context menus, or using Start/Search/Quick Settings/Notifications flyouts.
 - **Pre-Reveal Capture, Spring Pop-Out & Click-Through**:
   - Pre-captures live desktop pixels immediately before triggering `AutoHideTransition::Reveal`.
-  - `Spring::snappy` glides the bar smoothly into/out of view (`render_with_transform`) and clears `WM_NCHITTEST` interactive regions when collapsed (`progress < 0.15`) so desktop apps beneath remain 100% clickable and `effective_reserve_work_area()` releases `SPI_SETWORKAREA`.
+  - `Spring::snappy` glides the bar smoothly into/out of view (`render_with_transform`) and clears `WM_NCHITTEST` interactive regions whenever the bar is not nearly settled (`progress < 0.85`) so desktop apps beneath remain 100% clickable and `effective_reserve_work_area()` releases `SPI_SETWORKAREA`.

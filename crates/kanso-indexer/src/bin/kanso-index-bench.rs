@@ -259,7 +259,7 @@ fn run_query_suite(index: &FileIndex, custom_queries: &[String], is_synthetic: b
 }
 
 fn run_persistence_bench(index: &FileIndex, path: &Path) {
-    println!("\n[memmap2 + blake3 Snapshot Persistence]");
+    println!("\n[Streaming blake3 Snapshot Persistence]");
     let save_t = ResourceTimer::start();
     let bytes = save_snapshot(index, path).expect("save_snapshot failed");
     let save_m = save_t.finish();
@@ -270,14 +270,14 @@ fn run_persistence_bench(index: &FileIndex, path: &Path) {
     let view = MmapSnapshotView::open(path).expect("MmapSnapshotView::open failed");
     let view_m = view_t.finish();
     assert_eq!(view.entry_count, index.len());
-    print_cpu_mem("mmap zero-copy open", view_m, None);
+    print_cpu_mem("snapshot verified open", view_m, None);
     drop(view);
 
     let load_t = ResourceTimer::start();
     let loaded = load_snapshot_mmap(path).expect("load_snapshot_mmap failed");
     let load_m = load_t.finish();
     assert_eq!(loaded.len(), index.len());
-    print_cpu_mem("mmap+blake3 hydrate", load_m, Some(loaded.len()));
+    print_cpu_mem("streaming+blake3 hydrate", load_m, Some(loaded.len()));
 }
 
 fn main() {

@@ -7,7 +7,7 @@
 //!   cycle-safe path resolution, explicit metadata-staleness tracking, and safe multi-volume compaction
 //! - 64-bit AVX2 Bloom/char-bigram pre-filtering + panic-safe persistent worker pool
 //! - Incremental keystroke prefix cache + cooperative cancellation
-//! - Zero-registry crash-safe `tempfile` + `memmap2` + 256-bit `blake3` `KIDX` v2 snapshot persistence
+//! - Zero-registry crash-safe `tempfile` + `FILE_SHARE_READ` streaming 256-bit `blake3` `KIDX` v2 snapshot persistence
 //! - Watcher overflow reconciliation controller (`DirectorySyncController`)
 //!
 //! ```

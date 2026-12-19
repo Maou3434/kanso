@@ -3,6 +3,7 @@ name = "kanso-notch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Pure-Rust Dynamic Notch domain model, configuration, and morphing state machine for Kanso"
 
 [dependencies]
 

@@ -1,6 +1,6 @@
 //! High-level dual-mode indexing orchestrator (Raw `$MFT` via `ntfs-reader` /
 //! `FSCTL_ENUM_USN_DATA` via `usn-journal-rs` / parallel unprivileged `FindFirstFileExW` crawler +
-//! zero-registry `memmap2` + `blake3` crash-safe snapshot persistence).
+//! zero-registry `FILE_SHARE_READ` streaming `blake3` crash-safe snapshot persistence).
 
 use crate::error::IndexerError;
 use crate::persistence::{load_snapshot_mmap, save_snapshot};
@@ -149,7 +149,7 @@ pub fn persist_index(index: &FileIndex, path: &Path) -> std::io::Result<u64> {
     save_snapshot(index, path)
 }
 
-/// Loads and strictly validates a previously persisted `KIDX` v2 index via `memmap2`.
+/// Loads and strictly validates a previously persisted `KIDX` v2 index via `FILE_SHARE_READ` streaming.
 pub fn load_persisted_index(path: &Path) -> std::io::Result<FileIndex> {
     load_snapshot_mmap(path)
 }

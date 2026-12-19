@@ -10,9 +10,9 @@
 ```powershell
 .\run-kanso.bat
 ```
-- Click **`⚙`** on the right island (or click the system tray icon, or launch with `.\run-kanso.bat --settings`) to open the dedicated two-pane **Kanso Studio** window (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`, `Modules`, `Diagnostics`). Closing Studio releases its window & GPU resources completely (`0 MB` idle overhead).
+- Click **`⚙`** on the right island (or click the system tray icon, or launch with `.\run-kanso.bat --settings`) to open the dedicated two-pane **Kanso Studio** window (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`, `Dynamic Notch`, `Modules`, `Diagnostics`). Closing Studio releases its window & GPU resources completely (`0 MB` idle overhead).
 - Hover any dock icon for a Liquid Glass tooltip pill with its `Win + 1..0` shortcut badge; drag icons horizontally to reorder (persisted locally to `%LOCALAPPDATA%\Kanso\taskbar_order.txt`, with automatic migration from legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`), or right-click a dock icon for per-app actions.
-- Optional CLI flags: `--settings`, `--auto-hide`, `--show-in-screenshots`, `--top`, `--layout split|dock|full`, `--glass liquid|frozen|prism|smoked`, `--theme obsidian|midnight|emerald|daylight`.
+- Optional CLI flags: `--settings`, `--no-notch`, `--no-watchdog`, `--restore`, `--auto-hide`, `--show-in-screenshots`, `--top`, `--layout split|dock|full`, `--glass liquid|frozen|prism|smoked`, `--theme obsidian|midnight|emerald|daylight`.
 
 ### Restore Native Windows Taskbar Anytime
 ```powershell
@@ -29,7 +29,8 @@
 - **`crates/kanso-core`** — Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`).
 - **`crates/kanso-win32`** — Pure in-memory Win32 backend: Per-Monitor V2 DPI, `Shell_TrayWnd` hide/restore, `SPI_SETWORKAREA` work-area reservation, `EnumWindows` + UWP `ApplicationFrameHost` resolution, `64×64` supersampled icon extraction, `DesktopStripCapturer`, global `Win+1..0` hook, raw `$MFT` (`ntfs-reader`) + USN (`usn-journal-rs`) reader, parallel directory crawler with completeness diagnostics, process metrics, and live CPU/RAM/battery/clock telemetry.
 - **`crates/kanso-taskbar`** — Pure domain logic: layouts, themes, optical glass presets, `AutoHideController`, `BackdropPacer`, and local icon ordering with automatic legacy migration.
-- **`crates/kanso-indexer`** — Ultra-fast encapsulated Structure-of-Arrays (SoA) file index with AVX2 signature pre-filtering, incremental keystroke prefix cache, watcher overflow reconciliation, and crash-safe zero-registry `tempfile` + `memmap2` + 256-bit `blake3` `KIDX` v2 snapshots.
+- **`crates/kanso-notch`** — Pure Dynamic Notch domain model: `NotchConfig`, `NotchStyle` (`MacBookNotch` / `FloatingIsland`), `NotchSurface` (`Obsidian` / `LiquidGlass`), `NotchController`, and DPI-scaled top-bezel trigger geometry.
+- **`crates/kanso-indexer`** — Ultra-fast encapsulated Structure-of-Arrays (SoA) file index with AVX2 signature pre-filtering, incremental keystroke prefix cache, watcher overflow reconciliation, and crash-safe zero-registry `tempfile` + `FILE_SHARE_READ` streaming `blake3` `KIDX` v2 snapshots.
 - **`legacy/`** — Standalone archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`; excluded from the root workspace).
 
 ---

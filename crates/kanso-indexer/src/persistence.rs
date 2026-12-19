@@ -1,4 +1,4 @@
-//! Zero-registry `memmap2` + `blake3` snapshot persistence (`%LOCALAPPDATA%\Kanso\file_index.bin`).
+//! Zero-registry `FILE_SHARE_READ` streaming `blake3` snapshot persistence (`%LOCALAPPDATA%\Kanso\file_index.bin`).
 //!
 //! Uses `tempfile::NamedTempFile` (Steven Allen, MIT/Apache-2.0) for crash-safe durable
 //! write -> `sync_all()` -> atomic replacement on Windows so interrupted writes or failed
@@ -730,7 +730,7 @@ fn validate_parent_graph_acyclic(parents: &[u32]) -> Result<(), PersistenceError
     Ok(())
 }
 
-/// Memory-maps `path` via `memmap2`, verifies full integrity digest and all structural invariants,
+/// Streams `path` via `FILE_SHARE_READ`, verifies full `blake3` integrity digest and all structural invariants,
 /// and hydrates a [`FileIndex`].
 pub fn load_snapshot_mmap(path: &Path) -> io::Result<FileIndex> {
     load_snapshot_checked(path).map_err(PersistenceError::into_io_error)
@@ -759,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_snapshot_via_memmap2_and_preserves_mft_mappings_for_usn_replay() {
+    fn round_trips_snapshot_via_streaming_read_and_preserves_mft_mappings_for_usn_replay() {
         let dir = unique_test_dir("roundtrip");
         let path = dir.join("test_index.bin");
 
