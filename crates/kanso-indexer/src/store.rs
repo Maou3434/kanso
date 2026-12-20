@@ -1179,12 +1179,13 @@ impl FileIndex {
                 let idx = slot as usize;
                 self.sizes[idx] = meta.size;
                 self.mtimes[idx] = meta.mtime_unix_secs;
+                self.clear_stale_slot(slot);
                 if let Some(attr_flags) = meta.flags {
                     let preserved = self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
-                    let safe_attrs = attr_flags & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
+                    let safe_attrs =
+                        attr_flags & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
                     self.flags[idx] = preserved | safe_attrs;
                 }
-                self.clear_stale_slot(slot);
                 true
             }
             Err(_) => {
@@ -2689,5 +2690,85 @@ mod tests {
         assert_eq!(idx.len(), before_len);
         assert_eq!(idx.volumes().len(), before_vols);
         assert!(idx.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn issue61_refresh_stale_slot_with_flags_preserves_invariants_and_snapshot() {
+        // 1. Mock provider returning `flags: Some(...)` on a `FLAG_METADATA_STALE` slot.
+        struct MockFlagsProvider;
+        impl MetadataProvider for MockFlagsProvider {
+            fn fetch_metadata(&self, _path: &str) -> Result<EntryMetadata, std::io::Error> {
+                Ok(EntryMetadata {
+                    size: 4096,
+                    mtime_unix_secs: 1_700_000_000,
+                    flags: Some(FLAG_HIDDEN | FLAG_SYSTEM),
+                })
+            }
+        }
+
+        let mut idx = FileIndex::new();
+        idx.try_add_mft_volume('C', Vec::new(), None, VolumeSyncState::InSync)
+            .unwrap();
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 10,
+                file_id: 42,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "stale.bin".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: USN_REASON_FILE_CREATE,
+                kind: UsnChangeKind::Create,
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(idx.stale_metadata_count(), 1);
+        let slot = idx.slots_for_file_id(0, 42)[0];
+
+        let report = idx.refresh_stale_metadata(&MockFlagsProvider);
+        assert_eq!(report.refreshed, 1);
+        assert_eq!(report.remaining_stale, 0);
+        assert_eq!(idx.stale_metadata_count(), 0);
+        let flags = idx.entry_flags(slot).unwrap();
+        assert_eq!(flags & FLAG_METADATA_STALE, 0);
+        assert_ne!(flags & FLAG_HIDDEN, 0);
+        assert_ne!(flags & FLAG_SYSTEM, 0);
+        assert_eq!(idx.entry_size(slot), Some(4096));
+        assert!(idx.validate_invariants().is_ok());
+
+        let base = std::env::temp_dir().join(format!("kanso_issue61_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let snap_mock = base.join("mock.kidx");
+        crate::persistence::save_snapshot_checked(&idx, &snap_mock)
+            .expect("snapshot save after mock flags refresh must succeed");
+
+        // 2. Real `FsMetadataProvider` against a real temp file.
+        let file_path = base.join("real_payload.txt");
+        let payload = b"hello kanso issue 61";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let tree = kanso_win32::crawl_directory_parallel(&base, 2).expect("crawl temp dir");
+        let mut real_idx = FileIndex::from_crawled_tree(tree);
+        let file_slot = (0..real_idx.len() as u32)
+            .find(|&s| real_idx.display_name(s) == "real_payload.txt")
+            .expect("real_payload.txt slot");
+        real_idx.sizes[file_slot as usize] = 0;
+        real_idx.mark_stale_slot(file_slot);
+        assert_eq!(real_idx.stale_metadata_count(), 1);
+
+        let real_report = real_idx.refresh_stale_metadata(&FsMetadataProvider);
+        assert_eq!(real_report.refreshed, 1);
+        assert_eq!(real_report.remaining_stale, 0);
+        assert_eq!(real_idx.stale_metadata_count(), 0);
+        assert_eq!(real_idx.entry_size(file_slot), Some(payload.len() as u64));
+        assert!(real_idx.validate_invariants().is_ok());
+
+        let snap_real = base.join("real.kidx");
+        crate::persistence::save_snapshot_checked(&real_idx, &snap_real)
+            .expect("snapshot save after FsMetadataProvider refresh must succeed");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
