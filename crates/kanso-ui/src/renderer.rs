@@ -1188,14 +1188,10 @@ impl D2dOverlayRenderer {
                             y_offset_pt,
                             opacity,
                         );
-                        // Draw border/fallback frosted fill for the glass run (or fallback tint when
-                        // no backdrop texture is uploaded yet) before subsequent layers paint over it.
-                        self.draw_d2d_batch(
-                            &commands[range],
-                            y_offset_pt,
-                            opacity,
-                            glass_drawn,
-                        )?;
+                        if !glass_drawn {
+                            // Fallback frosted fill/border only when HLSL glass did not draw.
+                            self.draw_d2d_batch(&commands[range], y_offset_pt, opacity, false)?;
+                        }
                     }
                     RenderPassRun::D2d(range) => {
                         self.draw_d2d_batch(&commands[range], y_offset_pt, opacity, true)?;
@@ -1564,6 +1560,54 @@ mod tests {
         assert_eq!(
             renderer.last_backdrop.as_ref().map(|(_, _, b)| b[0]),
             Some(0x42)
+        );
+    }
+
+    #[test]
+    fn issue79_zero_sized_glass_pill_emits_no_phantom_shadow_pixels() {
+        let win = crate::window::OverlayWindow::new_secondary(
+            "Kanso Zero Pill Test",
+            -32_000,
+            -32_000,
+            128,
+            64,
+            1.0,
+            true,
+        )
+        .expect("secondary test window");
+        let mut renderer =
+            D2dOverlayRenderer::new(win.hwnd(), 128, 64, 1.0).expect("renderer init");
+        let appearance = GlassAppearance {
+            blur_sigma_pt: 5.0,
+            bevel_pt: 12.0,
+            refraction: 0.6,
+            dispersion: 0.15,
+            vibrancy: 1.15,
+            tint: RgbaColor::new(20, 24, 34, 150),
+            specular_rim: RgbaColor::new(255, 255, 255, 110),
+            border: RgbaColor::new(255, 255, 255, 44),
+            border_width: 1.0,
+            shadow_alpha: 0.55,
+            is_dark: true,
+        };
+        let cmds = vec![
+            DrawCmd::GlassPill {
+                rect: Rect::new(64.0, 32.0, 0.0, 20.0),
+                radius: 10.0,
+                appearance,
+            },
+            DrawCmd::GlassPill {
+                rect: Rect::new(64.0, 32.0, 40.0, 0.0),
+                radius: 10.0,
+                appearance,
+            },
+        ];
+        let (_, _, pixels) = renderer
+            .render_and_capture_bgra(&cmds, 128.0, 64.0)
+            .expect("capture zero-sized glass pill render");
+        assert!(
+            pixels.iter().all(|&b| b == 0),
+            "zero-sized GlassPill must not render phantom drop shadow pixels"
         );
     }
 }

@@ -68,25 +68,25 @@ float2 sdRoundedBoxGrad(float2 p, float2 half_size, float r) {
 }
 
 float3 sampleBlurred(float2 uv, float blur_pt, float2 canvas_pt) {
-    if (blur_pt <= 0.35) {
-        return backdropTex.Sample(linearClamp, saturate(uv)).rgb;
-    }
-    float2 step_uv = blur_pt / max(canvas_pt, float2(1.0, 1.0));
-    float3 acc = backdropTex.Sample(linearClamp, saturate(uv)).rgb * 0.22;
+    float3 acc = backdropTex.SampleLevel(linearClamp, saturate(uv), 0.0).rgb;
+    if (blur_pt > 0.35) {
+        float2 step_uv = blur_pt / max(canvas_pt, float2(1.0, 1.0));
+        acc *= 0.22;
 
-    const float2 ring1[6] = {
-        float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
-        float2(-1.000,  0.000), float2(-0.500, -0.866), float2( 0.500, -0.866)
-    };
-    const float2 ring2[6] = {
-        float2( 0.866,  0.500), float2( 0.000,  1.000), float2(-0.866,  0.500),
-        float2(-0.866, -0.500), float2( 0.000, -1.000), float2( 0.866, -0.500)
-    };
+        const float2 ring1[6] = {
+            float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
+            float2(-1.000,  0.000), float2(-0.500, -0.866), float2( 0.500, -0.866)
+        };
+        const float2 ring2[6] = {
+            float2( 0.866,  0.500), float2( 0.000,  1.000), float2(-0.866,  0.500),
+            float2(-0.866, -0.500), float2( 0.000, -1.000), float2( 0.866, -0.500)
+        };
 
-    [unroll]
-    for (int i = 0; i < 6; i++) {
-        acc += backdropTex.Sample(linearClamp, saturate(uv + ring1[i] * step_uv * 0.55)).rgb * 0.08;
-        acc += backdropTex.Sample(linearClamp, saturate(uv + ring2[i] * step_uv * 1.15)).rgb * 0.05;
+        [unroll]
+        for (int i = 0; i < 6; i++) {
+            acc += backdropTex.SampleLevel(linearClamp, saturate(uv + ring1[i] * step_uv * 0.55), 0.0).rgb * 0.08;
+            acc += backdropTex.SampleLevel(linearClamp, saturate(uv + ring2[i] * step_uv * 1.15), 0.0).rgb * 0.05;
+        }
     }
     return acc;
 }
@@ -142,9 +142,9 @@ float4 ps_main(VSOut i) : SV_TARGET {
     // (15 texture fetches instead of 39 per bevel pixel) with identical optical prism caustics.
     float3 col = sampleBlurred(refract_uv, blur_pt, canvas_pt);
     if (disp_px > 0.08) {
-        float r_shift = backdropTex.Sample(linearClamp, saturate(refract_uv + disp_uv)).r;
-        float b_shift = backdropTex.Sample(linearClamp, saturate(refract_uv - disp_uv)).b;
-        float disp_mix = saturate(disp_px * 0.16 + 0.35);
+        float r_shift = backdropTex.SampleLevel(linearClamp, saturate(refract_uv + disp_uv), 0.0).r;
+        float b_shift = backdropTex.SampleLevel(linearClamp, saturate(refract_uv - disp_uv), 0.0).b;
+        float disp_mix = smoothstep(0.08, 2.5, disp_px) * 0.65;
         col.r = lerp(col.r, r_shift, disp_mix);
         col.b = lerp(col.b, b_shift, disp_mix);
     }
@@ -474,6 +474,9 @@ impl LiquidGlassPass {
             const SHADOW_PAD_PT: f32 = 22.0;
 
             for &(rect, radius, app) in pills {
+                if rect.w <= 0.0 || rect.h <= 0.0 {
+                    continue;
+                }
                 let py = rect.y + y_offset_pt;
                 let left = ((rect.x - SHADOW_PAD_PT) * sx).floor() as i32;
                 let top = ((py - SHADOW_PAD_PT) * sy).floor() as i32;
@@ -694,5 +697,44 @@ mod tests {
         assert!(NotSync::<u32>::IS_SYNC);
         assert!(!NotSend::<LiquidGlassPass>::IS_SEND);
         assert!(!NotSync::<LiquidGlassPass>::IS_SYNC);
+    }
+
+    #[test]
+    fn issue79_hlsl_uses_sample_level_continuous_dispersion_and_compiles_cleanly() {
+        assert!(!LIQUID_GLASS_HLSL.contains("backdropTex.Sample("));
+        assert!(LIQUID_GLASS_HLSL.contains("backdropTex.SampleLevel("));
+        assert!(LIQUID_GLASS_HLSL.contains("smoothstep(0.08,"));
+
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        // SAFETY: Compiling embedded ASCII HLSL source via `d3dcompiler_47.dll` and inspecting
+        // any warning/error diagnostics blob.
+        unsafe {
+            D3DCompile(
+                LIQUID_GLASS_HLSL.as_ptr().cast::<c_void>(),
+                LIQUID_GLASS_HLSL.len(),
+                PCSTR::null(),
+                None,
+                None,
+                PCSTR(b"ps_main\0".as_ptr()),
+                PCSTR(b"ps_5_0\0".as_ptr()),
+                0,
+                0,
+                &mut blob,
+                Some(&mut err),
+            )
+            .expect("ps_main must compile");
+            if let Some(err_blob) = err {
+                let msg_bytes = std::slice::from_raw_parts(
+                    err_blob.GetBufferPointer().cast::<u8>(),
+                    err_blob.GetBufferSize(),
+                );
+                let msg = String::from_utf8_lossy(msg_bytes);
+                assert!(
+                    msg.trim().is_empty(),
+                    "expected zero FXC warnings for ps_main, got: {msg}"
+                );
+            }
+        }
     }
 }
