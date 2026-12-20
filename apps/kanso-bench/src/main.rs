@@ -83,12 +83,42 @@ struct CliArgs {
     skip_gpu: bool,
 }
 
+fn default_release_dir_from(cargo_target_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    match cargo_target_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("release"),
+        _ => PathBuf::from("target").join("release"),
+    }
+}
+
+fn daemon_exe_size_budget(daemon_bytes: Option<u64>, check_budgets: bool) -> Option<BudgetCheck> {
+    match daemon_bytes {
+        Some(bytes) => {
+            let daemon_mb = mb(bytes);
+            Some(BudgetCheck {
+                name: "kanso_daemon_release_exe_mb",
+                actual: daemon_mb,
+                limit: 5.0,
+                unit: "MB",
+                passed: daemon_mb <= 5.0,
+            })
+        }
+        None if check_budgets => Some(BudgetCheck {
+            name: "kanso_daemon_release_exe_mb",
+            actual: -1.0,
+            limit: 5.0,
+            unit: "MB (missing)",
+            passed: false,
+        }),
+        None => None,
+    }
+}
+
 fn parse_args_from<'a>(raw_iter: impl IntoIterator<Item = &'a str>) -> Result<CliArgs, String> {
     let mut args = CliArgs {
         mode: BenchMode::Standard,
         json_path: None,
         check_budgets: false,
-        release_dir: PathBuf::from("target").join("release"),
+        release_dir: default_release_dir_from(std::env::var_os("CARGO_TARGET_DIR").as_deref()),
         skip_gpu: false,
     };
 
@@ -811,15 +841,15 @@ fn main() {
             passed: gpu_overlay_priv_delta_mb <= 128.0,
         });
     }
-    if let Some((_, Some(daemon_bytes))) = bin_sizes_bytes.first() {
-        let daemon_mb = mb(*daemon_bytes);
-        budgets.push(BudgetCheck {
-            name: "kanso_daemon_release_exe_mb",
-            actual: daemon_mb,
-            limit: 5.0,
-            unit: "MB",
-            passed: daemon_mb <= 5.0,
-        });
+    let daemon_bytes = bin_sizes_bytes.first().and_then(|(_, sz)| *sz);
+    if daemon_bytes.is_none() && args.check_budgets {
+        eprintln!(
+            "  [WARN] kanso-daemon.exe not found in '{}' — failing size budget check.",
+            args.release_dir.display()
+        );
+    }
+    if let Some(check) = daemon_exe_size_budget(daemon_bytes, args.check_budgets) {
+        budgets.push(check);
     }
 
     println!("\n[5/5 Resource Budget Verification]");
@@ -963,5 +993,33 @@ mod tests {
         let studio = build_bench_studio_tree(1, 940.0, 640.0);
         let studio_layout = compute_layout(&studio, 940.0, 640.0);
         assert!(!studio_layout.commands.is_empty());
+    }
+
+    #[test]
+    fn issue73_default_release_dir_and_missing_daemon_budget_gate() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            default_release_dir_from(None),
+            PathBuf::from("target").join("release")
+        );
+        assert_eq!(
+            default_release_dir_from(Some(OsStr::new(""))),
+            PathBuf::from("target").join("release")
+        );
+        assert_eq!(
+            default_release_dir_from(Some(OsStr::new("D:\\cargo-out"))),
+            PathBuf::from("D:\\cargo-out").join("release")
+        );
+
+        assert!(daemon_exe_size_budget(None, false).is_none());
+        let missing = daemon_exe_size_budget(None, true).expect("missing daemon must fail budget");
+        assert_eq!(missing.name, "kanso_daemon_release_exe_mb");
+        assert!(!missing.passed);
+        assert!(missing.actual.is_finite());
+
+        let pass = daemon_exe_size_budget(Some(3 * 1024 * 1024), true).expect("3 MB check");
+        assert!(pass.passed);
+        let fail = daemon_exe_size_budget(Some(6 * 1024 * 1024), true).expect("6 MB check");
+        assert!(!fail.passed);
     }
 }

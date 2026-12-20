@@ -29,8 +29,10 @@ try {
     cargo build --release --bin kanso-daemon --bin kanso-index-bench --bin kanso-bench
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $benchExe = Join-Path $repoRoot "target\release\kanso-bench.exe"
-    $benchArgs = @("--$Mode", "--release-dir", (Join-Path $repoRoot "target\release"), "--json", $JsonOut)
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
+    $releaseDir = Join-Path $targetDir "release"
+    $benchExe = Join-Path $releaseDir "kanso-bench.exe"
+    $benchArgs = @("--$Mode", "--release-dir", $releaseDir, "--json", $JsonOut)
     if ($CheckBudgets) { $benchArgs += "--check-budgets" }
     if ($SkipGpu) { $benchArgs += "--skip-gpu" }
 

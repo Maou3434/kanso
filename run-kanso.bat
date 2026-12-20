@@ -10,5 +10,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set "TARGET_DIR=%CARGO_TARGET_DIR%"
+if "%TARGET_DIR%"=="" set "TARGET_DIR=%~dp0target"
+
 echo Starting Kanso Daemon...
-start "" "%~dp0target\release\kanso-daemon.exe" %*
+start "" "%TARGET_DIR%\release\kanso-daemon.exe" %*

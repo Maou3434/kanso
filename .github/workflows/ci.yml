@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -53,9 +56,12 @@ jobs:
       - name: Run Workspace Tests & Coverage Gate (cargo-llvm-cov)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path target/coverage | Out-Null
           cargo llvm-cov --workspace --lcov --output-path target/coverage/lcov.info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov report -p kanso-core -p kanso-taskbar -p kanso-notch -p kanso-indexer --fail-under-lines 80
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Coverage Report (lcov.info)
         uses: actions/upload-artifact@v4
@@ -71,5 +77,18 @@ jobs:
       - name: Resource & Performance Benchmark Budget Check (Release)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+          $releaseDir = Join-Path $targetDir "release"
           cargo build --release --bin kanso-daemon --bin kanso-bench
-          .\target\release\kanso-bench.exe --quick --release-dir target\release --check-budgets --json target\benchmarks\ci-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $releaseDir "kanso-bench.exe") --quick --release-dir $releaseDir --check-budgets --json target/benchmarks/ci-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Benchmark Report (ci-report.json)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-report-windows
+          path: target/benchmarks/ci-report.json
+          if-no-files-found: warn
