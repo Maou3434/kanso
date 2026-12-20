@@ -2,17 +2,18 @@
 //! native Win32 popup menus, named-mutex single-instance guard, and system tray host.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateBitmap, CreateRectRgn, DeleteObject, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -47,36 +48,67 @@ const WM_KANSO_TRAY: u32 = WM_USER + 42;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_UID: u32 = 1;
 
+fn held_instance_mutexes() -> &'static Mutex<HashSet<String>> {
+    static HELD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Kernel named-mutex guard ensuring only one instance of a Kanso process runs at a time.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
+    name: String,
 }
 
 impl SingleInstanceGuard {
-    /// Attempts to acquire a named local Win32 mutex. Returns `None` if another instance already owns it.
+    /// Attempts to acquire a named local Win32 mutex using true ownership semantics
+    /// (`WaitForSingleObject(0)` returning `WAIT_OBJECT_0` or `WAIT_ABANDONED`).
+    /// Returns `None` if another process or this process already owns the mutex.
     #[must_use]
     pub fn acquire(name: &str) -> Option<Self> {
-        let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-        // SAFETY: Creating a named local mutex and checking `ERROR_ALREADY_EXISTS` atomically.
-        unsafe {
-            let Ok(handle) = CreateMutexW(None, false, PCWSTR(wide.as_ptr())) else {
-                return None;
-            };
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(handle);
+        if name.is_empty() {
+            return None;
+        }
+        {
+            let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            if !held.insert(name.to_owned()) {
                 return None;
             }
-            Some(Self { handle })
+        }
+        let release_tracking = || {
+            let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            held.remove(name);
+        };
+        let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        // SAFETY: Creating/opening a named local mutex and acquiring ownership via zero-timeout wait.
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, PCWSTR(wide.as_ptr())) else {
+                release_tracking();
+                return None;
+            };
+            let wait_res = WaitForSingleObject(handle, 0);
+            if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                Some(Self {
+                    handle,
+                    name: name.to_owned(),
+                })
+            } else {
+                let _ = CloseHandle(handle);
+                release_tracking();
+                None
+            }
         }
     }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        // SAFETY: Closing our owned mutex handle on process exit.
+        // SAFETY: Releasing mutex ownership held by this thread before closing the handle.
         unsafe {
+            let _ = ReleaseMutex(self.handle);
             let _ = CloseHandle(self.handle);
         }
+        let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&self.name);
     }
 }
 

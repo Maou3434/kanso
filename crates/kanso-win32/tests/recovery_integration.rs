@@ -291,8 +291,9 @@ fn watchdog_skips_recovery_when_competing_controller_holds_instance_mutex() {
     assert!(wait_for_file(&ready_path, Duration::from_secs(5)));
 
     let child_pid = child.id();
-    // Kill child first, then immediately acquire the instance mutex to simulate a brand-new
-    // daemon instance taking shell ownership before the watchdog enters recovery.
+    // Simulate a watchdog that already opened `clean_event` before the child crashed,
+    // then kill the child and acquire the instance mutex to model a competing daemon.
+    let _keep_event = CleanExitSignal::create(&event_name).expect("watchdog keeps event open");
     child.kill().expect("TerminateProcess on child");
     let _ = child.wait();
 
@@ -372,6 +373,61 @@ fn concurrent_watchdogs_on_forced_termination_never_double_restore_or_race() {
         1,
         "recovery callbacks must never execute concurrently"
     );
+
+    let _ = std::fs::remove_file(&ready_path);
+    let _ = std::fs::remove_file(&marker_path);
+}
+
+#[test]
+fn watchdog_skips_recovery_when_clean_event_is_missing_after_fast_exit() {
+    let (event_name, mutex_name, _ready_path, _marker_path) = unique_test_names("missing_ev");
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&recoveries);
+    let outcome = run_watchdog_wait(std::process::id(), &event_name, &mutex_name, move || {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(outcome, WatchdogOutcome::ParentExitedCleanly);
+    assert_eq!(recoveries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn shell_controller_lock_reacquires_abandoned_mutex_after_forced_termination() {
+    let (event_name, mutex_name, ready_path, marker_path) = unique_test_names("abandoned");
+    let mut child = spawn_child_scenario(
+        "forced_kill",
+        &event_name,
+        &mutex_name,
+        &ready_path,
+        &marker_path,
+        false,
+    );
+    assert!(wait_for_file(&ready_path, Duration::from_secs(5)));
+
+    // Child holds the mutex; killing it abandons the Win32 mutex cleanly.
+    child.kill().expect("TerminateProcess on child");
+    let _ = child.wait();
+
+    // Real mutex ownership via `WAIT_ABANDONED` lets the next controller acquire immediately.
+    let lock = ShellControllerLock::try_acquire(&mutex_name)
+        .expect("must acquire abandoned mutex after forced termination");
+    assert!(
+        ShellControllerLock::try_acquire(&mutex_name).is_none(),
+        "second in-process acquisition must fail while held"
+    );
+    let mx_clone = mutex_name.clone();
+    let other_thread_acquired = std::thread::spawn(move || {
+        ShellControllerLock::try_acquire(&mx_clone).is_some()
+    })
+    .join()
+    .expect("join contending thread");
+    assert!(
+        !other_thread_acquired,
+        "contending thread must not acquire held mutex"
+    );
+    drop(lock);
+
+    // Dropping releases ownership so a subsequent acquire succeeds.
+    assert!(ShellControllerLock::try_acquire(&mutex_name).is_some());
 
     let _ = std::fs::remove_file(&ready_path);
     let _ = std::fs::remove_file(&marker_path);

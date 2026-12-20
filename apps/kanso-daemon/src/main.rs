@@ -32,9 +32,7 @@ use kanso_taskbar::{
 use kanso_ui::Spring;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
 use kanso_ui::renderer::D2dOverlayRenderer;
-use kanso_ui::window::{
-    AppWindow, AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow, SingleInstanceGuard,
-};
+use kanso_ui::window::{AppWindow, AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow};
 use kanso_win32::{
     DesktopStripCapturer, ICON_EXPORT_SIZE, MediaCommand, MediaSessionPoller, MediaSnapshot,
     MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, actions,
@@ -1561,7 +1559,7 @@ fn main() {
         return;
     }
 
-    let Some(_single_instance) = SingleInstanceGuard::acquire(DAEMON_INSTANCE_MUTEX) else {
+    let Some(_single_instance) = shell::ShellControllerLock::try_acquire(DAEMON_INSTANCE_MUTEX) else {
         return;
     };
 
@@ -1652,6 +1650,7 @@ fn main() {
         Ok(w) => w,
         Err(_) => {
             shell::restore_native_taskbar_now();
+            shell::mark_process_clean_exit();
             return;
         }
     };
@@ -1665,6 +1664,7 @@ fn main() {
         Ok(r) => r,
         Err(_) => {
             shell::restore_native_taskbar_now();
+            shell::mark_process_clean_exit();
             return;
         }
     };
@@ -1681,7 +1681,7 @@ fn main() {
     });
 
     let shutdown = ShutdownSignal::new();
-    let mut shell_sync = ShellSyncWorker::spawn(running.clone());
+    let shell_sync = ShellSyncWorker::spawn(running.clone());
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let (media_cmd_tx, media_cmd_rx) = mpsc::channel::<MediaCommand>();
     let hwnd_raw = window.hwnd_raw();
@@ -1754,6 +1754,40 @@ fn main() {
     ) {
         worker_handles.push(h);
     }
+
+    // RAII guard ensures ALL background workers stop and join BEFORE unhooking the keyboard
+    // hook, restoring the native taskbar, and signaling clean exit — on both normal exit and
+    // any unwinding panic in the main UI loop.
+    struct DaemonShutdownGuard {
+        running: Arc<AtomicBool>,
+        shutdown: ShutdownSignal,
+        media_cmd_tx: Option<mpsc::Sender<MediaCommand>>,
+        shell_sync: ShellSyncWorker,
+        worker_handles: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for DaemonShutdownGuard {
+        fn drop(&mut self) {
+            self.running.store(false, Ordering::Release);
+            self.shutdown.signal();
+            self.media_cmd_tx.take();
+            self.shell_sync.shutdown();
+            let handles = std::mem::take(&mut self.worker_handles);
+            shutdown_workers_before_restore(&self.running, &self.shutdown, handles, || {
+                // Invariant #4: unhook keyboard hook strictly on process exit, then restore native
+                // taskbar and notify the passive watchdog so it exits cleanly without touching the shell.
+                hotkeys::stop_win_number_hook();
+                shell::restore_native_taskbar_now();
+                shell::mark_process_clean_exit();
+            });
+        }
+    }
+    let shutdown_guard = DaemonShutdownGuard {
+        running,
+        shutdown,
+        media_cmd_tx: Some(media_cmd_tx),
+        shell_sync,
+        worker_handles,
+    };
 
     let mut entries: Vec<TaskbarEntry> = Vec::new();
     let mut pending_entries: Option<Vec<TaskbarEntry>> = None;
@@ -1947,12 +1981,12 @@ fn main() {
                         let _ = st.renderer.handle_display_change();
                         st.dirty = true;
                     }
-                    shell_sync.request(&cfg, true);
+                    shutdown_guard.shell_sync.request(&cfg, true);
                     dirty = true;
                 }
                 OverlayEvent::TaskbarCreated => {
                     window.reinstall_tray_icon();
-                    shell_sync.request(&cfg, true);
+                    shutdown_guard.shell_sync.request(&cfg, true);
                     dirty = true;
                 }
                 OverlayEvent::MouseLeave => {
@@ -2157,13 +2191,19 @@ fn main() {
                         if let Some(cmd) = n.input.handle_left_up(x_pt, y_pt, &n.last_layout) {
                             match cmd {
                                 NotchCommand::MediaTogglePlayPause => {
-                                    let _ = media_cmd_tx.send(MediaCommand::TogglePlayPause);
+                                    if let Some(ref mtx) = shutdown_guard.media_cmd_tx {
+                                        let _ = mtx.send(MediaCommand::TogglePlayPause);
+                                    }
                                 }
                                 NotchCommand::MediaNext => {
-                                    let _ = media_cmd_tx.send(MediaCommand::Next);
+                                    if let Some(ref mtx) = shutdown_guard.media_cmd_tx {
+                                        let _ = mtx.send(MediaCommand::Next);
+                                    }
                                 }
                                 NotchCommand::MediaPrev => {
-                                    let _ = media_cmd_tx.send(MediaCommand::Prev);
+                                    if let Some(ref mtx) = shutdown_guard.media_cmd_tx {
+                                        let _ = mtx.send(MediaCommand::Prev);
+                                    }
                                 }
                                 NotchCommand::ToggleMute => actions::toggle_volume_mute(),
                                 NotchCommand::VolumeDown => actions::volume_down(),
@@ -2276,7 +2316,7 @@ fn main() {
                                 window: &window,
                                 renderer: &mut renderer,
                                 notch: notch.as_mut(),
-                                shell_sync: &shell_sync,
+                                shell_sync: &shutdown_guard.shell_sync,
                                 shared_config: &shared_config,
                                 shared_notch_config: &shared_notch_config,
                                 shared_order: &shared_order,
@@ -2432,20 +2472,7 @@ fn main() {
         }
     }
 
-    // Signal and join ALL background workers (especially shell-mutating `kanso-shell-sync` and
-    // `kanso-desktop-poller`) BEFORE restoring the native Windows taskbar so no in-flight worker
-    // can re-hide `Shell_TrayWnd` or re-apply `SPI_SETWORKAREA` after restoration.
-    running.store(false, Ordering::Release);
-    shutdown.signal();
-    drop(media_cmd_tx);
-    shell_sync.shutdown();
-    shutdown_workers_before_restore(&running, &shutdown, worker_handles, || {
-        // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar
-        // and notify the passive watchdog so it exits cleanly without touching the shell.
-        hotkeys::stop_win_number_hook();
-        shell::restore_native_taskbar_now();
-        shell::mark_process_clean_exit();
-    });
+    drop(shutdown_guard);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -290,16 +290,21 @@ impl Drop for CleanExitSignal {
 pub struct ShellControllerLock {
     #[cfg(target_os = "windows")]
     handle: isize,
+    #[cfg(target_os = "windows")]
+    name: String,
 }
 
 impl ShellControllerLock {
     /// Attempts to acquire a named local Win32 mutex without blocking.
-    /// Returns `None` if another process already owns the mutex.
+    /// Returns `None` if another process already owns the mutex or this process already holds it.
     #[must_use]
     pub fn try_acquire(name: &str) -> Option<Self> {
         #[cfg(target_os = "windows")]
         {
-            win_imp::try_acquire_named_mutex(name).map(|handle| Self { handle })
+            win_imp::try_acquire_named_mutex(name).map(|handle| Self {
+                handle,
+                name: name.to_owned(),
+            })
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -312,7 +317,7 @@ impl ShellControllerLock {
 #[cfg(target_os = "windows")]
 impl Drop for ShellControllerLock {
     fn drop(&mut self) {
-        win_imp::close_handle_raw(self.handle);
+        win_imp::release_and_close_named_mutex(self.handle, &self.name);
     }
 }
 
@@ -393,15 +398,17 @@ pub fn install_emergency_restore_hooks_with(on_restore: fn()) {
 mod win_imp {
     use super::*;
     use std::cell::Cell;
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::mem::{MaybeUninit, size_of};
     use std::path::Path;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, Once};
+    use std::sync::{Mutex, Once, OnceLock};
+    use std::thread::ThreadId;
     use windows_sys::Win32::Foundation::{
-        BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
-        WAIT_OBJECT_0,
+        BOOL, CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, POINT, RECT,
+        WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -412,8 +419,8 @@ mod win_imp {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
-        WaitForSingleObject,
+        QueryFullProcessImageNameW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -886,6 +893,12 @@ mod win_imp {
 
     static CLEAN_EXIT_SIGNAL: Mutex<Option<CleanExitSignal>> = Mutex::new(None);
     static EMERGENCY_RESTORE_FN: AtomicUsize = AtomicUsize::new(0);
+    static HOOK_INSTALLER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+    static HELD_MUTEXES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    fn held_mutexes() -> &'static Mutex<HashSet<String>> {
+        HELD_MUTEXES.get_or_init(|| Mutex::new(HashSet::new()))
+    }
 
     fn encode_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -929,19 +942,48 @@ mod win_imp {
         if name.is_empty() {
             return None;
         }
+        // Prevent same-thread recursive Win32 mutex acquisition inside the same process.
+        {
+            let mut held = held_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            if !held.insert(name.to_owned()) {
+                return None;
+            }
+        }
+        let release_tracking = || {
+            let mut held = held_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            held.remove(name);
+        };
         let wide = encode_wide_nul(name);
-        // SAFETY: Creating a named local mutex and atomically checking `ERROR_ALREADY_EXISTS`.
+        // SAFETY: Creating/opening a named local mutex and acquiring true Win32 mutex ownership
+        // with a zero-timeout wait (`WAIT_OBJECT_0` or `WAIT_ABANDONED`).
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             if handle.is_null() {
+                release_tracking();
                 return None;
             }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let wait_res = WaitForSingleObject(handle, 0);
+            if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                Some(handle as isize)
+            } else {
                 CloseHandle(handle);
-                return None;
+                release_tracking();
+                None
             }
-            Some(handle as isize)
         }
+    }
+
+    pub fn release_and_close_named_mutex(handle_raw: isize, name: &str) {
+        if handle_raw != 0 {
+            // SAFETY: Releasing mutex ownership held by this thread and closing the owned handle.
+            unsafe {
+                let handle = handle_raw as HANDLE;
+                let _ = ReleaseMutex(handle);
+                CloseHandle(handle);
+            }
+        }
+        let mut held = held_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(name);
     }
 
     pub fn register_process_clean_exit_signal(signal: CleanExitSignal) {
@@ -974,18 +1016,6 @@ mod win_imp {
             return WatchdogOutcome::InvalidConfiguration;
         }
 
-        let event_wide = encode_wide_nul(clean_event_name);
-        // SAFETY: Opening the parent's named clean-exit event and process handle for synchronization.
-        let clean_event: HANDLE = unsafe {
-            OpenEventW(
-                SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
-                0,
-                event_wide.as_ptr(),
-            )
-        };
-        // SAFETY: Opening the parent process handle with `PROCESS_SYNCHRONIZE` to wait for exit.
-        let parent_handle: HANDLE = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
-
         struct HandleGuard(HANDLE);
         impl Drop for HandleGuard {
             fn drop(&mut self) {
@@ -997,23 +1027,50 @@ mod win_imp {
                 }
             }
         }
+
+        // Open `clean_event` FIRST so a fast clean exit (where the parent already destroyed the
+        // event) or a missing event never falls through to spurious recovery or opens a recycled PID.
+        let event_wide = encode_wide_nul(clean_event_name);
+        // SAFETY: Opening the parent's named clean-exit event for synchronization and signaling.
+        let clean_event: HANDLE = unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
+                0,
+                event_wide.as_ptr(),
+            )
+        };
+        if clean_event.is_null() {
+            return WatchdogOutcome::ParentExitedCleanly;
+        }
         let _clean_guard = HandleGuard(clean_event);
+
+        if is_event_signaled(clean_event) {
+            return WatchdogOutcome::ParentExitedCleanly;
+        }
+
+        // SAFETY: Opening the parent process handle with `PROCESS_SYNCHRONIZE` to wait for exit.
+        let parent_handle: HANDLE = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
         let _parent_guard = HandleGuard(parent_handle);
 
-        if !parent_handle.is_null() && !clean_event.is_null() {
+        if !parent_handle.is_null() {
             let handles = [parent_handle, clean_event];
             // SAFETY: Waiting passively on two valid kernel handles (`parent_handle`, `clean_event`).
             let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait_res == WAIT_FAILED {
+                return WatchdogOutcome::InvalidConfiguration;
+            }
             if wait_res == WAIT_OBJECT_0 + 1 || is_event_signaled(clean_event) {
                 return WatchdogOutcome::ParentExitedCleanly;
             }
-        } else if !parent_handle.is_null() {
-            // SAFETY: Waiting passively on valid parent process handle.
-            unsafe {
-                WaitForSingleObject(parent_handle, INFINITE);
+        } else {
+            // SAFETY: Reading the error code from the immediately preceding `OpenProcess` failure.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                return WatchdogOutcome::InvalidConfiguration;
             }
-        } else if !clean_event.is_null() && is_event_signaled(clean_event) {
-            return WatchdogOutcome::ParentExitedCleanly;
+            if is_event_signaled(clean_event) {
+                return WatchdogOutcome::ParentExitedCleanly;
+            }
         }
 
         // Parent has terminated without signaling clean exit. Acquire exclusive shell ownership
@@ -1027,11 +1084,9 @@ mod win_imp {
         if is_event_signaled(clean_event) {
             return WatchdogOutcome::ParentExitedCleanly;
         }
-        if !clean_event.is_null() {
-            // SAFETY: Marking the session event handled under the exclusive mutex before releasing it.
-            unsafe {
-                SetEvent(clean_event);
-            }
+        // SAFETY: Marking the session event handled under the exclusive mutex before releasing it.
+        unsafe {
+            SetEvent(clean_event);
         }
 
         on_recover();
@@ -1065,6 +1120,12 @@ mod win_imp {
 
     pub fn install_emergency_restore_hooks_with(on_restore: fn()) {
         EMERGENCY_RESTORE_FN.store(on_restore as usize, Ordering::Release);
+        {
+            let mut tid = HOOK_INSTALLER_THREAD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *tid = Some(std::thread::current().id());
+        }
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             // SAFETY: Static extern "system" handler valid for the lifetime of the process.
@@ -1073,7 +1134,17 @@ mod win_imp {
             }
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                run_registered_emergency_restore();
+                // Only run emergency restore + disarm the watchdog when the installer (main UI)
+                // thread panics, so a non-fatal background worker panic cannot disarm recovery.
+                let is_installer = {
+                    let tid = HOOK_INSTALLER_THREAD
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *tid == Some(std::thread::current().id())
+                };
+                if is_installer {
+                    run_registered_emergency_restore();
+                }
                 prev(info);
             }));
         });
