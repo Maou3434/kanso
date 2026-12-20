@@ -1018,20 +1018,20 @@ fn build_tab_body(
                     setting_row(
                         p,
                         "Surface Material",
-                        "Deep obsidian black shell or live HLSL Liquid Glass",
+                        "Synced with taskbar Liquid Glass transparency or solid obsidian",
                         segmented_control(
                             p,
                             hovered_id,
                             &[
                                 (
-                                    "notch-surface-obsidian",
-                                    "Obsidian",
-                                    notch.surface == NotchSurface::Obsidian,
-                                ),
-                                (
                                     "notch-surface-glass",
                                     "Liquid Glass",
                                     notch.surface == NotchSurface::LiquidGlass,
+                                ),
+                                (
+                                    "notch-surface-obsidian",
+                                    "Obsidian",
+                                    notch.surface == NotchSurface::Obsidian,
                                 ),
                             ],
                         ),

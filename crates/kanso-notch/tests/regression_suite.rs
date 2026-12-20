@@ -12,25 +12,25 @@ fn cursor_in_expanded_notch_respects_style_scale_and_boundaries() {
     };
 
     // 1920x1080 @ 1.0x: center_x = 960, expanded width = 456 -> half = 228 + 12 pad = 240.
-    // expanded height = 164, top_offset = 0 -> bottom = 164 + 12 = 176.
+    // expanded height = 178, top_offset = 0 -> bottom = 178 + 12 = 190.
     assert!(!cursor_in_expanded_notch(None, 0, 0, 1920, 1.0, &cfg));
     assert!(cursor_in_expanded_notch(Some((960, 0)), 0, 0, 1920, 1.0, &cfg));
-    assert!(cursor_in_expanded_notch(Some((960 - 240, 176)), 0, 0, 1920, 1.0, &cfg));
-    assert!(cursor_in_expanded_notch(Some((960 + 240, 176)), 0, 0, 1920, 1.0, &cfg));
+    assert!(cursor_in_expanded_notch(Some((960 - 240, 190)), 0, 0, 1920, 1.0, &cfg));
+    assert!(cursor_in_expanded_notch(Some((960 + 240, 190)), 0, 0, 1920, 1.0, &cfg));
     assert!(!cursor_in_expanded_notch(Some((960 - 241, 80)), 0, 0, 1920, 1.0, &cfg));
     assert!(!cursor_in_expanded_notch(Some((960 + 241, 80)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960, 177)), 0, 0, 1920, 1.0, &cfg));
+    assert!(!cursor_in_expanded_notch(Some((960, 191)), 0, 0, 1920, 1.0, &cfg));
     assert!(!cursor_in_expanded_notch(Some((960, -1)), 0, 0, 1920, 1.0, &cfg));
 
-    // FloatingIsland adds 8 pt top offset -> bottom extends to 184 at 1.0x.
+    // FloatingIsland adds 8 pt top offset -> bottom extends to 198 at 1.0x.
     cfg.style = NotchStyle::FloatingIsland;
-    assert!(cursor_in_expanded_notch(Some((960, 184)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960, 185)), 0, 0, 1920, 1.0, &cfg));
+    assert!(cursor_in_expanded_notch(Some((960, 198)), 0, 0, 1920, 1.0, &cfg));
+    assert!(!cursor_in_expanded_notch(Some((960, 199)), 0, 0, 1920, 1.0, &cfg));
 
     // At 2.0x HiDPI on 3840x2160 with negative monitor origin (-3840, 0):
-    // center_x = -1920, half = 456 + 24 = 480, bottom = (8 + 164) * 2 + 24 = 368.
+    // center_x = -1920, half = 456 + 24 = 480, bottom = (8 + 178) * 2 + 24 = 396.
     assert!(cursor_in_expanded_notch(
-        Some((-1920 + 480, 368)),
+        Some((-1920 + 480, 396)),
         -3840,
         0,
         3840,
@@ -38,7 +38,7 @@ fn cursor_in_expanded_notch_respects_style_scale_and_boundaries() {
         &cfg
     ));
     assert!(!cursor_in_expanded_notch(
-        Some((-1920 + 481, 368)),
+        Some((-1920 + 481, 396)),
         -3840,
         0,
         3840,
@@ -46,7 +46,7 @@ fn cursor_in_expanded_notch_respects_style_scale_and_boundaries() {
         &cfg
     ));
     assert!(!cursor_in_expanded_notch(
-        Some((-1920, 369)),
+        Some((-1920, 397)),
         -3840,
         0,
         3840,
@@ -203,9 +203,9 @@ fn media_track_info_is_active_and_width_scale_clamping_and_labels() {
         max_cfg.dimensions_for(NotchMode::Expanded)
     );
 
-    // show_system_strip = false reduces expanded height from 164 to 126.
+    // show_system_strip = false reduces expanded height from 176 to 142.
     max_cfg.show_system_strip = false;
-    assert_eq!(max_cfg.dimensions_for(NotchMode::Expanded).height_pt, 126.0);
+    assert_eq!(max_cfg.dimensions_for(NotchMode::Expanded).height_pt, 142.0);
 
     // Trigger zone rejects None and honors clamped width_scale.
     assert!(!cursor_in_notch_trigger_zone(None, 0, 0, 1920, 1.0, 1.0));

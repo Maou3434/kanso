@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use interaction::{
-    NotchCommand, NotchInteractionState, StudioInteractionState, TaskbarCommand,
+    NotchCommand, NotchInteractionState, QuickSettingKind, StudioInteractionState, TaskbarCommand,
     TaskbarInteractionState,
 };
 use kanso_notch::{
@@ -356,7 +356,7 @@ impl NotchHost {
             self.capture_backdrop_if_glass(cfg, bar_cfg, shell::primary_monitor_geometry());
         }
 
-        let target = cfg.dimensions_for(mode);
+        let target = cfg.dimensions_for_slide(mode, self.controller.active_slide());
         self.spring_w.set_target(target.width_pt);
         self.spring_h.set_target(target.height_pt);
         self.spring_r.set_target(target.radius_pt);
@@ -409,6 +409,7 @@ impl NotchHost {
                 bar_cfg,
                 media,
                 telemetry,
+                self.controller.active_slide(),
                 self.input.hovered_id.as_deref(),
                 self.spring_w.value,
                 self.spring_h.value,
@@ -1817,7 +1818,7 @@ fn main() {
                         && cfg.position != BarPosition::Top
                         && let Some(ref mut n) = notch
                     {
-                        n.controller.toggle_pinned();
+                        n.controller.toggle_quick_controls();
                         n.dirty = true;
                     }
                 }
@@ -2116,6 +2117,21 @@ fn main() {
                                     let _ = media_cmd_tx.send(MediaCommand::Prev);
                                 }
                                 NotchCommand::ToggleMute => actions::toggle_volume_mute(),
+                                NotchCommand::VolumeDown => actions::volume_down(),
+                                NotchCommand::VolumeUp => actions::volume_up(),
+                                NotchCommand::SelectSlide(slide) => {
+                                    n.controller.set_slide(slide);
+                                    n.dirty = true;
+                                }
+                                NotchCommand::OpenQuickSetting(kind) => {
+                                    if let Some(uri) = kind.settings_uri() {
+                                        actions::open_settings_uri(uri);
+                                    } else if kind == QuickSettingKind::Project {
+                                        actions::open_project_flyout();
+                                    }
+                                    n.controller.collapse();
+                                    n.dirty = true;
+                                }
                                 NotchCommand::OpenStudioNotchTab => {
                                     open_studio_from_notch = true;
                                 }
@@ -3099,5 +3115,211 @@ mod tests {
         notch.surface = NotchSurface::LiquidGlass;
         notch.enabled = false;
         assert!(!should_dirty_notch_on_bar_config_change(true, &notch));
+    }
+
+    #[test]
+    fn render_visual_notch_and_taskbar_glass_parity_snapshot() {
+        let screen_w = 1280usize;
+        let screen_h = 400usize;
+        // Build a vivid synthetic desktop wallpaper (BGRA8) with distinct color bands so
+        // glass transparency and Snell refraction are clearly visible and measurable.
+        let mut wallpaper = vec![0u8; screen_w * screen_h * 4];
+        for y in 0..screen_h {
+            for x in 0..screen_w {
+                let fx = x as f32 / screen_w as f32;
+                let fy = y as f32 / screen_h as f32;
+                let wave = ((fx * 18.0 + fy * 8.0).sin() * 0.5 + 0.5) * 70.0;
+                let r = (38.0 + fx * 175.0 + wave * 0.5).clamp(0.0, 255.0) as u8;
+                let g = (52.0 + (1.0 - fy) * 140.0 + wave * 0.7).clamp(0.0, 255.0) as u8;
+                let b = (110.0 + (1.0 - fx) * 125.0).clamp(0.0, 255.0) as u8;
+                let idx = (y * screen_w + x) * 4;
+                wallpaper[idx] = b;
+                wallpaper[idx + 1] = g;
+                wallpaper[idx + 2] = r;
+                wallpaper[idx + 3] = 255;
+            }
+        }
+
+        let crop_bgra = |rx: usize, ry: usize, rw: usize, rh: usize| -> Vec<u8> {
+            let mut sub = Vec::with_capacity(rw * rh * 4);
+            for y in ry..(ry + rh) {
+                let start = (y * screen_w + rx) * 4;
+                sub.extend_from_slice(&wallpaper[start..start + rw * 4]);
+            }
+            sub
+        };
+
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let notch_cfg = NotchConfig::default();
+        let telemetry = SystemMetricsSnapshot::deterministic_default();
+        let entries = sample_taskbar_entries();
+        let media = MediaTrackInfo {
+            title: "Midnight City".to_owned(),
+            artist: "M83".to_owned(),
+            app_name: "Spotify".to_owned(),
+            is_playing: true,
+            has_session: true,
+        };
+
+        // 1. Render Expanded Notch at top center using real D3D11 + Direct2D + HLSL Liquid Glass.
+        let (ncw_f, nch_f) = notch_cfg.canvas_size_pt();
+        let (nw, nh) = (ncw_f.round() as usize, nch_f.round() as usize);
+        let nx = (screen_w - nw) / 2;
+        let n_win = OverlayWindow::new_secondary(
+            "Kanso Notch Visual Snap",
+            -32_000,
+            -32_000,
+            nw as i32,
+            nh as i32,
+            1.0,
+            true,
+        )
+        .expect("notch snap window");
+        let mut n_ren =
+            D2dOverlayRenderer::new(n_win.hwnd(), nw as u32, nh as u32, 1.0).expect("notch ren");
+        let n_bd = crop_bgra(nx, 0, nw, nh);
+        n_ren.upload_backdrop_bgra(nw as u32, nh as u32, &n_bd);
+        // 1a. Render Hidden MinimalIndicator at top edge (y = 0) using real HLSL Liquid Glass.
+        let min_dims = notch_cfg.dimensions_for(NotchMode::MinimalIndicator);
+        let min_tree = notch_view::build_notch_tree(
+            &notch_cfg,
+            &bar_cfg,
+            &media,
+            &telemetry,
+            kanso_notch::NotchSlide::MediaHub,
+            None,
+            min_dims.width_pt,
+            min_dims.height_pt,
+            min_dims.radius_pt,
+            0.0,
+            0.0,
+            ncw_f,
+            nch_f,
+        );
+        let min_layout = compute_layout_with_measure(&min_tree, ncw_f, nch_f, |s, st| {
+            n_ren.measure_text(s, st)
+        });
+        let (_, _, min_pixels) = n_ren
+            .render_and_capture_bgra(&min_layout.commands, ncw_f, nch_f)
+            .expect("capture minimal indicator");
+
+        // 1b. Render Expanded Quick Controls Slide at y = 26 using real HLSL Liquid Glass.
+        let exp_y = 26usize;
+        let exp_bd = crop_bgra(nx, exp_y, nw, nh);
+        n_ren.upload_backdrop_bgra(nw as u32, nh as u32, &exp_bd);
+        let exp = notch_cfg
+            .dimensions_for_slide(NotchMode::Expanded, kanso_notch::NotchSlide::QuickControls);
+        let n_tree = notch_view::build_notch_tree(
+            &notch_cfg,
+            &bar_cfg,
+            &media,
+            &telemetry,
+            kanso_notch::NotchSlide::QuickControls,
+            Some("notch-qs-wifi"),
+            exp.width_pt,
+            exp.height_pt,
+            exp.radius_pt,
+            1.0,
+            0.6,
+            ncw_f,
+            nch_f,
+        );
+        let n_layout =
+            compute_layout_with_measure(&n_tree, ncw_f, nch_f, |s, st| n_ren.measure_text(s, st));
+        let (_, _, n_pixels) = n_ren
+            .render_and_capture_bgra(&n_layout.commands, ncw_f, nch_f)
+            .expect("capture notch");
+
+        // 2. Render Taskbar at bottom using real D3D11 + Direct2D + HLSL Liquid Glass.
+        let bh_f = bar_cfg.canvas_height_pt();
+        let (bw, bh) = (screen_w, bh_f.round() as usize);
+        let by = screen_h - bh;
+        let b_win = OverlayWindow::new_secondary(
+            "Kanso Bar Visual Snap",
+            -32_000,
+            -32_000,
+            bw as i32,
+            bh as i32,
+            1.0,
+            true,
+        )
+        .expect("bar snap window");
+        let mut b_ren =
+            D2dOverlayRenderer::new(b_win.hwnd(), bw as u32, bh as u32, 1.0).expect("bar ren");
+        let b_bd = crop_bgra(0, by, bw, bh);
+        b_ren.upload_backdrop_bgra(bw as u32, bh as u32, &b_bd);
+        let b_tree = bar_view::build_taskbar_tree(
+            &bar_cfg,
+            &entries,
+            &telemetry,
+            None,
+            None,
+            true,
+            bw as f32,
+            bh_f,
+        );
+        let b_layout = compute_layout_with_measure(&b_tree, bw as f32, bh_f, |s, st| {
+            b_ren.measure_text(s, st)
+        });
+        let (_, _, b_pixels) = b_ren
+            .render_and_capture_bgra(&b_layout.commands, bw as f32, bh_f)
+            .expect("capture bar");
+
+        // Premultiplied-BGRA over-composite helper.
+        let mut composite = wallpaper.clone();
+        let mut blend_over = |ox: usize, oy: usize, ow: usize, oh: usize, src: &[u8]| {
+            for y in 0..oh {
+                for x in 0..ow {
+                    let si = (y * ow + x) * 4;
+                    let sa = u16::from(src[si + 3]);
+                    if sa == 0 {
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    let di = ((oy + y) * screen_w + (ox + x)) * 4;
+                    for c in 0..3 {
+                        let out_c = u16::from(src[si + c]) + (u16::from(composite[di + c]) * inv + 127) / 255;
+                        composite[di + c] = out_c.min(255) as u8;
+                    }
+                    composite[di + 3] = 255;
+                }
+            }
+        };
+        blend_over(nx, 0, nw, nh, &min_pixels);
+        blend_over(nx, exp_y, nw, nh, &n_pixels);
+        blend_over(0, by, bw, bh, &b_pixels);
+
+        // Verify the Notch interior is genuinely translucent glass (transmitting colorful backdrop
+        // luminance well above opaque Obsidian's ~10/255 black!).
+        let sample_px = (((exp_y + 100) * screen_w) + (screen_w / 2 + 60)) * 4;
+        let notch_luma = (u16::from(composite[sample_px])
+            + u16::from(composite[sample_px + 1])
+            + u16::from(composite[sample_px + 2]))
+            / 3;
+        assert!(
+            notch_luma > 60,
+            "expected translucent Liquid Glass notch transmitting wallpaper, got luma={notch_luma}"
+        );
+
+        // Optionally export 32-bit BMP when KANSO_VISUAL_SNAP_BMP is set for visual inspection.
+        if let Ok(out_bmp) = std::env::var("KANSO_VISUAL_SNAP_BMP") {
+            let img_bytes = (screen_w * screen_h * 4) as u32;
+            let file_size = 54 + img_bytes;
+            let mut bmp = Vec::with_capacity(file_size as usize);
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&file_size.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(screen_w as i32).to_le_bytes());
+            bmp.extend_from_slice(&(-(screen_h as i32)).to_le_bytes()); // top-down
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&img_bytes.to_le_bytes());
+            bmp.extend_from_slice(&[0u8; 16]);
+            bmp.extend_from_slice(&composite);
+            std::fs::write(out_bmp, bmp).expect("write visual snapshot bmp");
+        }
     }
 }
