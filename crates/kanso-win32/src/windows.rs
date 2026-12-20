@@ -350,8 +350,8 @@ mod win_imp {
         DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON,
         GCLP_HICONSM, GW_OWNER, GetClassLongPtrW, GetForegroundWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        GWL_EXSTYLE, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindowVisible,
-        PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+        GWL_EXSTYLE, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow,
+        IsWindowVisible, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::GUID;
@@ -983,6 +983,16 @@ mod win_imp {
         )
     }
 
+    /// Rejects null, `HWND_BROADCAST` (`0xFFFF`), sentinel pseudo-handles, and stale/invalid HWNDs.
+    fn is_valid_icon_hwnd(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 || hwnd_val == 0xFFFF || hwnd_val == -1 || hwnd_val == -2 {
+            return false;
+        }
+        let hwnd = hwnd_val as HWND;
+        // SAFETY: `IsWindow` safely validates whether `hwnd` refers to a live window handle.
+        unsafe { IsWindow(hwnd) != 0 }
+    }
+
     pub fn extract_window_icon_rgba(hwnd_val: isize, exe_path: &str) -> Option<Vec<u8>> {
         // For normal desktop apps (Chrome, Zen, Explorer, VS Code, Terminal, Antigravity),
         // prefer the crisp 128×128 file icon over tiny 16×16/32×32 `WM_GETICON` handles.
@@ -993,8 +1003,8 @@ mod win_imp {
             return Some(rgba);
         }
 
-        let hwnd = hwnd_val as HWND;
-        if !hwnd.is_null() {
+        if is_valid_icon_hwnd(hwnd_val) {
+            let hwnd = hwnd_val as HWND;
             for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
                 let mut result: usize = 0;
                 // SAFETY: `SendMessageTimeoutW` safely aborts if window doesn't respond in 40ms.
@@ -1333,6 +1343,21 @@ mod tests {
             // Center pixel must match drawn RGB/alpha (not folded back to bg_color_u32 = 0).
             let center = (8 * 16 + 8) * 4;
             assert_eq!(&rgba[center..center + 4], &[0xEE, 0x88, 0x11, 0xFF]);
+        }
+
+        #[test]
+        fn issue84_extract_window_icon_rejects_broadcast_and_invalid_hwnds() {
+            for bad_hwnd in [0_isize, 0xFFFF, -1, -2, 0x7FFF_FFE1_isize] {
+                assert!(
+                    extract_window_icon_rgba(bad_hwnd, "").is_none(),
+                    "expected None for invalid hwnd {bad_hwnd:#x}"
+                );
+            }
+            // Fallback to `exe_path` must remain intact when `hwnd` is invalid.
+            let explorer = r"C:\Windows\explorer.exe";
+            if Path::new(explorer).exists() {
+                assert!(extract_window_icon_rgba(0xFFFF, explorer).is_some());
+            }
         }
     }
 }
