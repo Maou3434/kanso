@@ -902,7 +902,13 @@ unsafe fn handle_pointer_message<S: PointerSink>(
                 Some(LRESULT(0))
             }
             WM_CANCELMODE => {
-                shared.borrow_mut().push_capture_lost();
+                shared.borrow_mut().set_releasing_capture(true);
+                // SAFETY: Releasing mouse capture on system cancel mode without holding any `RefCell`
+                // borrow across the synchronous `WM_CAPTURECHANGED` callback (Invariant #6).
+                let _ = ReleaseCapture();
+                let mut st = shared.borrow_mut();
+                st.set_releasing_capture(false);
+                st.push_capture_lost();
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1762,6 +1768,59 @@ mod tests {
             mmi.ptMinTrackSize.y >= 480,
             "ptMinTrackSize.y {} < 480",
             mmi.ptMinTrackSize.y
+        );
+    }
+
+    #[test]
+    fn issue77_wm_cancelmode_releases_os_mouse_capture_and_emits_single_capture_lost() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lp = LPARAM(((10i32 & 0xFFFF) | ((10i32 & 0xFFFF) << 16)) as isize);
+
+        let overlay = OverlayWindow::new("Kanso CancelMode Overlay", 0, 0, 300, 60, 1.0, true)
+            .expect("create OverlayWindow");
+        let _ = overlay.poll_events();
+        // SAFETY: Exercising `WM_LBUTTONDOWN` -> `WM_CANCELMODE` on our owned test overlay HWND.
+        unsafe {
+            let _ = SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+            let _ = SendMessageW(overlay.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(
+                GetCapture().0.is_null(),
+                "WM_CANCELMODE must release OS mouse capture on OverlayWindow"
+            );
+        }
+        assert!(!overlay.shared().borrow().releasing_capture);
+        let ov_events = overlay.poll_events();
+        assert_eq!(
+            ov_events
+                .iter()
+                .filter(|e| matches!(e, OverlayEvent::CaptureLost))
+                .count(),
+            1,
+            "expected single CaptureLost on OverlayWindow, got {ov_events:?}"
+        );
+
+        let app = AppWindow::new("Kanso CancelMode App", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let _ = app.take_events();
+        // SAFETY: Exercising `WM_LBUTTONDOWN` -> `WM_CANCELMODE` on our owned test app HWND.
+        unsafe {
+            let _ = SendMessageW(app.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+            let _ = SendMessageW(app.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(
+                GetCapture().0.is_null(),
+                "WM_CANCELMODE must release OS mouse capture on AppWindow"
+            );
+        }
+        assert!(!app.shared().borrow().releasing_capture);
+        let app_events = app.take_events();
+        assert_eq!(
+            app_events
+                .iter()
+                .filter(|e| matches!(e, AppWindowEvent::CaptureLost))
+                .count(),
+            1,
+            "expected single CaptureLost on AppWindow, got {app_events:?}"
         );
     }
 }
