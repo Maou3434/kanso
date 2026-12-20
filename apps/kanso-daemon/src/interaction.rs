@@ -67,6 +67,7 @@ impl TaskbarInteractionState {
         x_pt: f32,
         y_pt: f32,
         cfg: &ReplacementTaskbarConfig,
+        canvas_w_pt: f32,
         layout: &LayoutResult,
         entries: &mut Vec<TaskbarEntry>,
         custom_order: &mut Vec<String>,
@@ -79,7 +80,8 @@ impl TaskbarInteractionState {
             }
             if drag.moved {
                 let tile_stride = crate::bar_view::dock_tile_stride_pt(cfg.bar_height);
-                let max_idx = entries.len().min(15).saturating_sub(1);
+                let max_vis = crate::bar_view::max_visible_entries(canvas_w_pt, cfg);
+                let max_idx = entries.len().min(max_vis).saturating_sub(1);
                 let delta_slots = (dx / tile_stride).round() as isize;
                 let target =
                     (drag.original_idx as isize + delta_slots).clamp(0, max_idx as isize) as usize;
@@ -964,6 +966,7 @@ mod tests {
                         cx + 2.0,
                         cy,
                         &cfg,
+                        1707.0,
                         &layout,
                         &mut entries_copy,
                         &mut order,
@@ -1031,7 +1034,8 @@ mod tests {
             vec![TaskbarCommand::HoldOpenInc, TaskbarCommand::MarkDirty]
         );
 
-        let move_cmds = st.handle_mouse_move(cx + 52.0, cy, &cfg, &layout, &mut entries, &mut order);
+        let move_cmds =
+            st.handle_mouse_move(cx + 52.0, cy, &cfg, 1707.0, &layout, &mut entries, &mut order);
         assert!(move_cmds.contains(&TaskbarCommand::SyncSharedEntries));
         assert_eq!(entries[1].id, "sample-explorer");
         assert_eq!(st.active_drag_entry_id(), Some("sample-explorer"));

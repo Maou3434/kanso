@@ -2033,6 +2033,7 @@ fn main() {
                             x_pt,
                             y_pt,
                             &cfg,
+                            canvas_w_pt,
                             &last_layout,
                             &mut entries,
                             &mut order,
@@ -2092,7 +2093,9 @@ fn main() {
 
                     if let Some((idx, entry)) = picked_entry {
                         hold_open_count.fetch_add(1, Ordering::AcqRel);
-                        let menu = build_entry_context_menu(&entry, idx, entries.len().min(15));
+                        let max_vis = bar_view::max_visible_entries(canvas_w_pt, &cfg);
+                        let visible_total = entries.len().min(max_vis);
+                        let menu = build_entry_context_menu(&entry, idx, visible_total);
                         let picked = window.show_popup_menu(&menu, screen_x, screen_y);
                         decrement_hold_open(&hold_open_count);
                         let hwnd = active_window_for_entry(&entry).map(|w| w.hwnd);
@@ -2131,8 +2134,10 @@ fn main() {
                                 }
                             }
                             Some(CMD_ENTRY_MOVE_RIGHT) => {
+                                let max_vis = bar_view::max_visible_entries(canvas_w_pt, &cfg);
+                                let visible_total = entries.len().min(max_vis);
                                 if let Some(pos) = entries.iter().position(|e| e.id == entry.id)
-                                    && pos + 1 < entries.len()
+                                    && pos + 1 < visible_total
                                     && let Ok(mut order) = shared_order.lock()
                                     && reorder_entry(&mut entries, &mut order, pos, pos + 1)
                                 {

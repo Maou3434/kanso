@@ -135,6 +135,9 @@ fn build_left_cluster(pal: BarThemePalette, hovered_id: Option<&str>) -> UiNode 
 /// Horizontal gap between adjacent app tiles in the dock.
 const DOCK_TILE_GAP_PT: f32 = 6.0;
 
+/// Hard upper bound on visible dock app entries.
+pub const MAX_DOCK_ENTRIES: usize = 15;
+
 /// Logical square size of a dock app tile for a given bar height.
 #[must_use]
 pub fn dock_tile_size_pt(bar_height: f32) -> f32 {
@@ -147,9 +150,32 @@ pub fn dock_tile_stride_pt(bar_height: f32) -> f32 {
     dock_tile_size_pt(bar_height) + DOCK_TILE_GAP_PT
 }
 
+/// Computes the maximum number of dock entries that fit inside `canvas_w_pt` without clipping
+/// the left/right shell clusters (Start, Search, Clock, Settings gear, Show Desktop).
+#[must_use]
+pub fn max_visible_entries(canvas_w_pt: f32, cfg: &ReplacementTaskbarConfig) -> usize {
+    let stride = dock_tile_stride_pt(cfg.bar_height);
+    let margin = cfg.effective_margin();
+    let left_cluster_w = 165.0;
+    let right_cluster_w = if cfg.show_system_metrics {
+        360.0
+    } else {
+        205.0
+    };
+    let chrome_w = match cfg.layout {
+        BarLayout::SplitIslands => 2.0 * margin + 88.0,
+        BarLayout::FloatingDock => 2.0 * margin.max(8.0) + 70.0,
+        BarLayout::FullBar => 52.0,
+    };
+    let avail = (canvas_w_pt - left_cluster_w - right_cluster_w - chrome_w).max(0.0);
+    let fit = ((avail + DOCK_TILE_GAP_PT) / stride).floor() as usize;
+    fit.clamp(1, MAX_DOCK_ENTRIES)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_center_dock(
     entries: &[TaskbarEntry],
+    max_entries: usize,
     hovered_id: Option<&str>,
     dragging_id: Option<&str>,
     pal: BarThemePalette,
@@ -168,7 +194,7 @@ fn build_center_dock(
     let icon_sz = (bar_h * 0.54).clamp(24.0, 30.0);
     let tile_radius = (outer_radius - 6.0).clamp(9.0, 13.0);
 
-    for entry in entries.iter().take(15) {
+    for entry in entries.iter().take(max_entries) {
         let hit = format!("entry:{}", entry.id);
         let is_running = !entry.windows.is_empty();
         let is_focused = entry.is_focused;
@@ -377,8 +403,10 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tooltip_band(
     entries: &[TaskbarEntry],
+    max_entries: usize,
     hovered_id: Option<&str>,
     dragging_id: Option<&str>,
     cfg: &ReplacementTaskbarConfig,
@@ -400,7 +428,7 @@ fn build_tooltip_band(
         .and_then(|entry_id| {
             entries
                 .iter()
-                .take(15)
+                .take(max_entries)
                 .enumerate()
                 .find(|(_, e)| e.id == entry_id)
         });
@@ -473,9 +501,11 @@ pub fn build_taskbar_tree(
     let margin = cfg.effective_margin();
     let bar_h = cfg.bar_height.clamp(42.0, 64.0);
     let radius = cfg.effective_radius();
+    let max_entries = max_visible_entries(canvas_w_pt, cfg);
 
     let tooltip_band = build_tooltip_band(
         entries,
+        max_entries,
         hovered_id,
         dragging_id,
         cfg,
@@ -484,7 +514,15 @@ pub fn build_taskbar_tree(
         canvas_w_pt,
     );
     let left_cluster = build_left_cluster(pal, hovered_id);
-    let center_dock = build_center_dock(entries, hovered_id, dragging_id, pal, bar_h, radius);
+    let center_dock = build_center_dock(
+        entries,
+        max_entries,
+        hovered_id,
+        dragging_id,
+        pal,
+        bar_h,
+        radius,
+    );
     let right_cluster = build_right_cluster(telemetry, cfg, pal, hovered_id);
 
     let strip = match cfg.layout {
@@ -990,5 +1028,98 @@ mod tests {
         assert!(is_covered(island_r, &kept_islands));
 
         assert!(collapse_contained_rects(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn issue85_narrow_displays_cap_dock_entries_and_never_clip_shell_controls() {
+        let entries: Vec<TaskbarEntry> = (0..15)
+            .map(|i| TaskbarEntry {
+                id: format!("app-{i}"),
+                label: format!("App {i}"),
+                tooltip: format!("Application {i}"),
+                icon_key: format!("icon-{i}"),
+                launch_path: None,
+                windows: Vec::new(),
+                is_focused: i == 0,
+                is_minimized: false,
+                accent_hue: (i * 20) as f32,
+            })
+            .collect();
+        let telemetry = sample_telemetry();
+        let required_controls = [
+            "btn-win-start",
+            "btn-win-search",
+            "btn-clock-notify",
+            "btn-open-settings",
+            "btn-show-desktop",
+        ];
+
+        let default_cfg = ReplacementTaskbarConfig::default();
+        assert_eq!(max_visible_entries(1707.0, &default_cfg), 15);
+        assert!(max_visible_entries(1280.0, &default_cfg) < 15);
+        assert!(
+            max_visible_entries(1097.0, &default_cfg) < max_visible_entries(1280.0, &default_cfg)
+        );
+
+        for canvas_w_pt in [1280.0_f32, 1097.0_f32] {
+            for layout in BarLayout::ALL {
+                for bar_height in [52.0_f32, 64.0_f32] {
+                    let cfg = ReplacementTaskbarConfig {
+                        layout,
+                        bar_height,
+                        show_system_metrics: true,
+                        ..ReplacementTaskbarConfig::default()
+                    };
+                    let expected_cap = max_visible_entries(canvas_w_pt, &cfg);
+                    let h = cfg.canvas_height_pt();
+                    let tree = build_taskbar_tree(
+                        &cfg,
+                        &entries,
+                        &telemetry,
+                        None,
+                        None,
+                        true,
+                        canvas_w_pt,
+                        h,
+                    );
+                    let res = compute_layout(&tree, canvas_w_pt, h);
+                    let regions = compute_window_region_rects(&res, 0.0, canvas_w_pt, h);
+
+                    let rendered_entries = res
+                        .hit_regions
+                        .iter()
+                        .filter(|r| r.id.starts_with("entry:"))
+                        .count();
+                    assert_eq!(
+                        rendered_entries, expected_cap,
+                        "expected {expected_cap} rendered entries for {layout:?} w={canvas_w_pt} h={bar_height}"
+                    );
+
+                    for id in required_controls {
+                        let hr = res
+                            .hit_regions
+                            .iter()
+                            .find(|r| r.id == id)
+                            .unwrap_or_else(|| panic!("missing {id} for {layout:?} w={canvas_w_pt}"));
+                        assert!(
+                            hr.rect.x >= 0.0 && hr.rect.x + hr.rect.w <= canvas_w_pt + 0.01,
+                            "{id} clipped ({:?}) for {layout:?} w={canvas_w_pt} h={bar_height}",
+                            hr.rect
+                        );
+                        let cx = hr.rect.x + hr.rect.w * 0.5;
+                        let cy = hr.rect.y + hr.rect.h * 0.5;
+                        assert_eq!(
+                            res.hit_test(cx, cy).map(|r| r.id.as_str()),
+                            Some(id),
+                            "{id} obstructed for {layout:?} w={canvas_w_pt} h={bar_height}"
+                        );
+                        assert!(
+                            regions.iter().any(|rr| rr.contains(cx, cy)),
+                            "{id} outside window region for {layout:?} w={canvas_w_pt} h={bar_height}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
