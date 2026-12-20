@@ -635,6 +635,41 @@ fn sequence_screenshot_exclusion_toggle(
     }
 }
 
+/// Returns `true` when `AutoHideTransition::Reveal` may safely pre-capture the desktop strip
+/// behind the taskbar overlay (either screenshot exclusion is active, or the taskbar HWND is
+/// physically confirmed hidden).
+const fn can_precapture_on_reveal(capture_allowed: bool, bar_hwnd_visible: bool) -> bool {
+    capture_allowed || !bar_hwnd_visible
+}
+
+/// Synchronizes physical taskbar overlay HWND visibility with `bar_hwnd_visible` under
+/// `capture_gate` so background `Reveal` pre-capture never races `ShowWindow` when `WDA_NONE` is set:
+/// - `false -> true`: mark visible under `capture_gate` BEFORE calling `ShowWindow(SW_SHOWNOACTIVATE)`.
+/// - `true -> false`: hide and flush DWM FIRST, then clear visible under `capture_gate`.
+fn sync_bar_hwnd_visibility(
+    visible: bool,
+    bar_hwnd_visible: &AtomicBool,
+    capture_gate: &Mutex<()>,
+    mut apply_visible: impl FnMut(bool),
+    mut flush_after_hide: impl FnMut(),
+) {
+    if bar_hwnd_visible.load(Ordering::Acquire) == visible {
+        return;
+    }
+    if visible {
+        {
+            let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+            bar_hwnd_visible.store(true, Ordering::Release);
+        }
+        apply_visible(true);
+    } else {
+        apply_visible(false);
+        flush_after_hide();
+        let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+        bar_hwnd_visible.store(false, Ordering::Release);
+    }
+}
+
 /// Joins all daemon background workers cleanly before running the shell-restoration callback
 /// so no worker thread can re-hide `Shell_TrayWnd` or re-apply `SPI_SETWORKAREA` after exit.
 fn shutdown_workers_before_restore(
@@ -1147,6 +1182,7 @@ fn spawn_auto_hide_monitor(
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_notch_config: Arc<Mutex<NotchConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
+    bar_hwnd_visible: Arc<AtomicBool>,
     hold_open_count: Arc<AtomicUsize>,
     capture_allowed: Arc<AtomicBool>,
     capture_gate: Arc<Mutex<()>>,
@@ -1256,9 +1292,10 @@ fn spawn_auto_hide_monitor(
                         // synchronized with `capture_gate` so we never race `WDA_NONE`.
                         {
                             let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
-                            if capture_allowed.load(Ordering::Acquire)
-                                || !auto_hide_revealed.load(Ordering::Acquire)
-                            {
+                            if can_precapture_on_reveal(
+                                capture_allowed.load(Ordering::Acquire),
+                                bar_hwnd_visible.load(Ordering::Acquire),
+                            ) {
                                 reveal_scratch.clear();
                                 let _ = capture_strip_into(
                                     &mut reveal_capturer,
@@ -1548,6 +1585,7 @@ fn main() {
     ));
     let notch_glass_visible = Arc::new(AtomicBool::new(false));
     let auto_hide_revealed = Arc::new(AtomicBool::new(!cfg.auto_hide));
+    let bar_hwnd_visible = Arc::new(AtomicBool::new(true));
     let capture_allowed = Arc::new(AtomicBool::new(cfg.hide_in_screenshots));
     let capture_gate = Arc::new(Mutex::new(()));
     let hold_open_count = Arc::new(AtomicUsize::new(0));
@@ -1699,6 +1737,7 @@ fn main() {
         shared_config.clone(),
         shared_notch_config.clone(),
         auto_hide_revealed.clone(),
+        bar_hwnd_visible.clone(),
         hold_open_count.clone(),
         capture_allowed.clone(),
         capture_gate.clone(),
@@ -1889,6 +1928,8 @@ fn main() {
                         &mut canvas_h_pt,
                         &mut last_overlay_bounds,
                         bar_visible,
+                        &bar_hwnd_visible,
+                        &capture_gate,
                     );
                     let m = shell::primary_monitor_geometry();
                     monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
@@ -2240,6 +2281,7 @@ fn main() {
                                 notch_hotkey_enabled: &notch_hotkey_enabled,
                                 notch_media_enabled: &notch_media_enabled,
                                 auto_hide_revealed: &auto_hide_revealed,
+                                bar_hwnd_visible: &bar_hwnd_visible,
                                 capture_allowed: &capture_allowed,
                                 capture_gate: &capture_gate,
                                 bar_visible: &mut bar_visible,
@@ -2299,13 +2341,29 @@ fn main() {
             let visible_for_draw = progress > 0.005 || bar_visible;
             if !visible_for_draw {
                 window.set_interactive_regions(Vec::new(), &[], false);
-                window.set_visible(false);
+                sync_bar_hwnd_visibility(
+                    false,
+                    &bar_hwnd_visible,
+                    &capture_gate,
+                    |v| window.set_visible(v),
+                    || {
+                        if !capture_allowed.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    },
+                );
                 last_bar_interactive = false;
                 dirty = false;
                 repaint_dirty = false;
                 continue;
             }
-            window.set_visible(true);
+            sync_bar_hwnd_visibility(
+                true,
+                &bar_hwnd_visible,
+                &capture_gate,
+                |v| window.set_visible(v),
+                || {},
+            );
 
             let layout_rebuilt = dirty;
             if dirty {
@@ -2448,6 +2506,8 @@ fn reposition_overlay_and_recapture(
     canvas_h_pt: &mut f32,
     last_overlay_bounds: &mut (i32, i32, i32, i32, i32),
     bar_visible: bool,
+    bar_hwnd_visible: &AtomicBool,
+    capture_gate: &Mutex<()>,
 ) {
     let monitor = shell::primary_monitor_geometry();
     let (x, y, w, h, cw, ch) = compute_overlay_bounds_px(cfg, monitor);
@@ -2462,6 +2522,12 @@ fn reposition_overlay_and_recapture(
     *canvas_h_pt = ch;
 
     let resize_ok = if !cfg.hide_in_screenshots {
+        // Keep `bar_hwnd_visible == true` under `capture_gate` across the temporary hide/re-show
+        // so background `Reveal` pre-capture cannot race the reposition sequence.
+        {
+            let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+            bar_hwnd_visible.store(true, Ordering::Release);
+        }
         // Hide overlay briefly before recapturing the new edge strip so it never captures itself,
         // and reposition + resize BEFORE showing again so the bar never flashes at the old edge.
         window.set_visible(false);
@@ -2482,7 +2548,12 @@ fn reposition_overlay_and_recapture(
         } else {
             true
         };
-        window.set_visible(bar_visible);
+        if bar_visible {
+            window.set_visible(true);
+        } else {
+            let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+            bar_hwnd_visible.store(false, Ordering::Release);
+        }
         ok
     } else {
         window.set_bounds(x, y, w, h, monitor.scale);
@@ -2515,6 +2586,7 @@ struct StudioEffectCtx<'a> {
     notch_hotkey_enabled: &'a Arc<AtomicBool>,
     notch_media_enabled: &'a Arc<AtomicBool>,
     auto_hide_revealed: &'a Arc<AtomicBool>,
+    bar_hwnd_visible: &'a Arc<AtomicBool>,
     capture_allowed: &'a Arc<AtomicBool>,
     capture_gate: &'a Arc<Mutex<()>>,
     bar_visible: &'a mut bool,
@@ -2651,6 +2723,8 @@ fn apply_studio_side_effects(act: &studio_view::StudioAction, ctx: &mut StudioEf
             ctx.canvas_h_pt,
             ctx.last_overlay_bounds,
             *ctx.bar_visible,
+            ctx.bar_hwnd_visible,
+            ctx.capture_gate,
         );
     }
     *ctx.bar_dirty = true;
@@ -3323,5 +3397,80 @@ mod tests {
             bmp.extend_from_slice(&composite);
             std::fs::write(out_bmp, bmp).expect("write visual snapshot bmp");
         }
+    }
+
+    #[test]
+    fn issue63_reveal_precapture_gates_on_physical_hwnd_visibility() {
+        // Mid-hide-animation with `WDA_NONE` (`capture_allowed == false`, HWND still visible)
+        // must skip pre-capture to prevent self-capture feedback loops.
+        assert!(!can_precapture_on_reveal(false, true));
+        assert!(can_precapture_on_reveal(false, false));
+        assert!(can_precapture_on_reveal(true, true));
+        assert!(can_precapture_on_reveal(true, false));
+
+        // Verify synchronization order on show/hide transitions and no-op on redundant state.
+        let bar_hwnd_visible = AtomicBool::new(true);
+        let capture_gate = Mutex::new(());
+        let trace = std::cell::RefCell::new(Vec::new());
+
+        // Redundant show is a strict no-op.
+        sync_bar_hwnd_visibility(
+            true,
+            &bar_hwnd_visible,
+            &capture_gate,
+            |v| {
+                trace
+                    .borrow_mut()
+                    .push(("apply", v, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+            || {
+                trace
+                    .borrow_mut()
+                    .push(("flush", false, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+        );
+        assert!(trace.borrow().is_empty());
+
+        // Hide must call apply(false) and flush BEFORE clearing `bar_hwnd_visible`.
+        sync_bar_hwnd_visibility(
+            false,
+            &bar_hwnd_visible,
+            &capture_gate,
+            |v| {
+                trace
+                    .borrow_mut()
+                    .push(("apply", v, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+            || {
+                trace
+                    .borrow_mut()
+                    .push(("flush", false, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+        );
+        assert_eq!(
+            *trace.borrow(),
+            vec![("apply", false, true), ("flush", false, true)]
+        );
+        assert!(!bar_hwnd_visible.load(Ordering::Acquire));
+
+        // Show must publish `bar_hwnd_visible = true` BEFORE calling apply(true).
+        trace.borrow_mut().clear();
+        sync_bar_hwnd_visibility(
+            true,
+            &bar_hwnd_visible,
+            &capture_gate,
+            |v| {
+                trace
+                    .borrow_mut()
+                    .push(("apply", v, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+            || {
+                trace
+                    .borrow_mut()
+                    .push(("flush", false, bar_hwnd_visible.load(Ordering::Acquire)))
+            },
+        );
+        assert_eq!(*trace.borrow(), vec![("apply", true, true)]);
+        assert!(bar_hwnd_visible.load(Ordering::Acquire));
     }
 }
