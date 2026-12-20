@@ -52,6 +52,8 @@ pub enum WatcherError {
     OpenDirectoryFailed { os_error: Option<u32> },
     #[error("failed to create IOCP handle (os_error={os_error:?})")]
     CreateIocpFailed { os_error: Option<u32> },
+    #[error("failed to spawn watcher thread: {0}")]
+    SpawnThreadFailed(String),
 }
 
 /// Explicit completeness classification for an unprivileged directory crawl.
@@ -236,7 +238,9 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
         let state = Arc::clone(&state);
         let active = Arc::clone(&active_workers);
         let panicked = Arc::clone(&panicked_workers);
-        handles.push(thread::spawn(move || {
+        let spawn_res = thread::Builder::new()
+            .name("kanso-fs-crawl".to_owned())
+            .spawn(move || {
             let mut local_entries: Vec<CrawledEntry> = Vec::with_capacity(256);
             let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
             let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
@@ -330,7 +334,12 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
                 guard.done = true;
                 cvar.notify_all();
             }
-        }));
+        });
+        match spawn_res {
+            Ok(h) => handles.push(h),
+            Err(e) if handles.is_empty() => return Err(CrawlError::Io(e.to_string())),
+            Err(_) => break,
+        }
     }
 
     for h in handles {
@@ -507,7 +516,8 @@ mod win_imp {
     use std::ptr;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-        ERROR_NOTIFY_ENUM_DIR, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
+        ERROR_NOT_FOUND, ERROR_NOTIFY_ENUM_DIR, ERROR_PATH_NOT_FOUND, GetLastError,
+        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
@@ -536,7 +546,7 @@ mod win_imp {
         }
     }
 
-    fn to_extended_pattern(dir: &Path) -> Vec<u16> {
+    fn to_extended_wide_path(dir: &Path) -> Vec<u16> {
         let mut raw_wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
         // Resolve relative paths and normalize `/` -> `\` in UTF-16 without `to_string_lossy`
         // (preserving any unpaired UTF-16 surrogates cleanly).
@@ -599,8 +609,23 @@ mod win_imp {
             out.extend("\\\\?\\".encode_utf16());
             out.extend_from_slice(trimmed);
         }
+        out
+    }
+
+    fn to_extended_pattern(dir: &Path) -> Vec<u16> {
+        let mut out = to_extended_wide_path(dir);
         out.push(b'\\' as u16);
         out.push(b'*' as u16);
+        out.push(0);
+        out
+    }
+
+    pub(super) fn to_extended_wide_nul(dir: &Path) -> Vec<u16> {
+        let mut out = to_extended_wide_path(dir);
+        // `\\?\C:` opens the raw volume device instead of the root directory; append `\`.
+        if out.last().copied() == Some(b':' as u16) {
+            out.push(b'\\' as u16);
+        }
         out.push(0);
         out
     }
@@ -646,7 +671,8 @@ mod win_imp {
 
             let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
             if !is_dot && name_len > 0 {
-                let name = OsString::from_wide(slice).to_string_lossy().into_owned();
+                let os_name = OsString::from_wide(slice);
+                let name = os_name.to_string_lossy().into_owned();
                 let attrs = find_data.dwFileAttributes;
                 let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -683,9 +709,9 @@ mod win_imp {
                 // Never descend into symlinks/junctions to prevent infinite directory cycles.
                 if is_dir {
                     if is_reparse {
-                        out_reparse_skips.push(dir.join(name));
+                        out_reparse_skips.push(dir.join(&os_name));
                     } else {
-                        out_subdirs.push((rel_idx, dir.join(name)));
+                        out_subdirs.push((rel_idx, dir.join(&os_name)));
                     }
                 }
             }
@@ -722,23 +748,41 @@ mod win_imp {
         }
     }
 
-    fn drain_pending_irp(
+    pub(super) fn drain_pending_irp(
         dir_h: windows_sys::Win32::Foundation::HANDLE,
         iocp_h: windows_sys::Win32::Foundation::HANDLE,
         overlapped: &mut OVERLAPPED,
     ) {
         // SAFETY: `dir_h` is owned exclusively by this worker until after draining, and
         // `overlapped` remains at its stable heap address until its completion packet arrives.
-        unsafe {
-            let _ = CancelIoEx(dir_h, (&raw mut *overlapped).cast());
+        let cancel_ok = unsafe { CancelIoEx(dir_h, (&raw mut *overlapped).cast()) };
+        if cancel_ok == 0 {
+            // SAFETY: Thread-local Win32 error code immediately after failed `CancelIoEx`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NOT_FOUND {
+                let mut transferred = 0u32;
+                let mut key = 0usize;
+                let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
+                // SAFETY: Non-blocking drain in case the IRP completion packet was already queued.
+                let _ = unsafe {
+                    GetQueuedCompletionStatus(
+                        iocp_h,
+                        &raw mut transferred,
+                        &raw mut key,
+                        &raw mut ov_ptr,
+                        0,
+                    )
+                };
+                return;
+            }
         }
-        loop {
+        for _ in 0..40 {
             let mut transferred = 0u32;
             let mut key = 0usize;
             let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
             // SAFETY: `iocp_h` is open and both `overlapped` and the watcher buffer outlive
             // this wait until a completion packet referencing the IRP is dequeued.
-            let _ok = unsafe {
+            let ok = unsafe {
                 GetQueuedCompletionStatus(
                     iocp_h,
                     &raw mut transferred,
@@ -748,11 +792,22 @@ mod win_imp {
                 )
             };
             if !ov_ptr.is_null() {
-                break;
+                return;
+            }
+            if ok == 0 {
+                // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
+                let err = unsafe { GetLastError() };
+                if err != WAIT_TIMEOUT {
+                    return;
+                }
             }
             // SAFETY: Re-issue cancellation in case of a kernel-side race while still pending.
-            unsafe {
-                let _ = CancelIoEx(dir_h, (&raw mut *overlapped).cast());
+            let retry_ok = unsafe { CancelIoEx(dir_h, (&raw mut *overlapped).cast()) };
+            if retry_ok == 0 {
+                // SAFETY: Thread-local Win32 error code immediately after failed `CancelIoEx`.
+                if unsafe { GetLastError() } == ERROR_NOT_FOUND {
+                    return;
+                }
             }
         }
     }
@@ -762,11 +817,7 @@ mod win_imp {
         tx: Sender<DirectoryWatchEvent>,
         buffer_bytes: usize,
     ) -> Result<DirectoryWatcher, WatcherError> {
-        let wide: Vec<u16> = root
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = to_extended_wide_nul(&root);
         // SAFETY: Opens directory handle for overlapped change notifications.
         let dir_handle = unsafe {
             CreateFileW(
@@ -808,11 +859,16 @@ mod win_imp {
         let dir_handle_bg = Arc::clone(&dir_handle_slot);
         let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-        let thread = thread::spawn(move || {
+        let thread = match thread::Builder::new()
+            .name("kanso-dir-watcher".to_owned())
+            .spawn(move || {
             let mut armed_tx = Some(armed_tx);
             let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
             let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
-            let mut buf = vec![0u8; buffer_bytes];
+            // `ReadDirectoryChangesW` requires a DWORD-aligned (4-byte-aligned) notification buffer.
+            let word_count = buffer_bytes.div_ceil(4);
+            let mut buf = vec![0u32; word_count];
+            let buf_byte_len = buf.len() * std::mem::size_of::<u32>();
             // Heap-allocate `OVERLAPPED` outside the loop so its address stays stable and
             // alive until any pending overlapped IRP has been cancelled and drained.
             // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zeroes is valid.
@@ -832,13 +888,13 @@ mod win_imp {
                     if stop_bg.load(Ordering::Acquire) || guard.is_none() {
                         break 'outer;
                     }
-                    // SAFETY: `dir_h` is valid while `guard` holds `Some`, and both `buf` and
-                    // `overlapped` outlive the IRP until dequeued from `iocp_h`.
+                    // SAFETY: `dir_h` is valid while `guard` holds `Some`, and both `buf`
+                    // (4-byte aligned `Vec<u32>`) and `overlapped` outlive the IRP until dequeued.
                     unsafe {
                         ReadDirectoryChangesW(
                             dir_h,
                             buf.as_mut_ptr().cast(),
-                            buf.len() as u32,
+                            buf_byte_len as u32,
                             1,
                             notify_mask,
                             &raw mut bytes_dummy,
@@ -902,15 +958,30 @@ mod win_imp {
                                 break 'outer;
                             }
                         } else {
-                            let valid_len = (transferred as usize).min(buf.len());
-                            if !parse_notify_buffer(&buf[..valid_len], &tx) {
+                            let valid_len = (transferred as usize).min(buf_byte_len);
+                            // SAFETY: `buf` is an initialized `Vec<u32>` of `buf_byte_len` bytes
+                            // and no IRP is pending after GQCS returned completion.
+                            let raw = unsafe {
+                                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_len)
+                            };
+                            if !parse_notify_buffer(raw, &tx) {
                                 break 'outer;
                             }
                         }
                         break;
                     } else if ov_ptr.is_null() {
-                        // WAIT_TIMEOUT — check stop_bg and continue waiting.
-                        continue;
+                        // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
+                        let err = unsafe { GetLastError() };
+                        if err == WAIT_TIMEOUT {
+                            continue;
+                        }
+                        if !stop_bg.load(Ordering::Acquire) {
+                            let _ = tx.send(DirectoryWatchEvent {
+                                kind: WatchEventKind::Error,
+                                rel_path: String::new(),
+                            });
+                        }
+                        break 'outer;
                     } else {
                         // Overlapped operation completed with error (e.g. overflow, cancellation, or fatal I/O).
                         irp_pending = false;
@@ -960,7 +1031,17 @@ mod win_imp {
                 let _ = CloseHandle(iocp_h);
                 let _ = CloseHandle(dir_h);
             }
-        });
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: Spawn failed before the worker took ownership of `iocp` and `dir_handle`.
+                unsafe {
+                    let _ = CloseHandle(iocp);
+                    let _ = CloseHandle(dir_handle);
+                }
+                return Err(WatcherError::SpawnThreadFailed(e.to_string()));
+            }
+        };
 
         // Wait until the worker thread has armed its initial ReadDirectoryChangesW IRP
         // so callers never lose filesystem events created immediately after `start()` returns.
@@ -1213,5 +1294,92 @@ mod tests {
         let tree_rel = crawl_directory_parallel(Path::new("."), 2)
             .expect("crawl with relative path '.' must succeed");
         assert!(!tree_rel.entries.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn issue80_extended_wide_paths_preserve_drive_root_long_paths_and_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let drive_wide = win_imp::to_extended_wide_nul(Path::new("C:\\"));
+        let drive_str = String::from_utf16_lossy(&drive_wide[..drive_wide.len() - 1]);
+        assert_eq!(drive_str, r"\\?\C:\");
+
+        // Unpaired UTF-16 surrogate must survive without U+FFFD replacement.
+        let mut raw_units: Vec<u16> = r"\\?\C:\dir\".encode_utf16().collect();
+        raw_units.push(0xD800);
+        let os_path = PathBuf::from(OsString::from_wide(&raw_units));
+        let converted = win_imp::to_extended_wide_nul(&os_path);
+        assert_eq!(converted.last().copied(), Some(0));
+        assert!(converted.contains(&0xD800));
+
+        // Paths exceeding MAX_PATH (260 chars) get the `\\?\` extended-length prefix.
+        let long_seg = "a".repeat(280);
+        let long_path = PathBuf::from(format!(r"C:\{long_seg}"));
+        let long_wide = win_imp::to_extended_wide_nul(&long_path);
+        assert!(long_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]));
+        assert!(long_wide.len() > 280);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn issue80_watcher_handles_long_path_gt_max_path_and_aligned_buffer() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("kanso_long_watch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _guard = TempDirGuard(base.clone());
+
+        let seg = "long_segment_1234567890_abcdefghij";
+        let mut deep = base;
+        while deep.as_os_str().len() < 280 {
+            deep = deep.join(seg);
+        }
+        assert!(deep.as_os_str().len() >= 280);
+
+        // Use extended-length prefix for creating > MAX_PATH directories reliably on Windows.
+        let ext_deep = PathBuf::from(format!(r"\\?\{}", deep.display()));
+        std::fs::create_dir_all(&ext_deep).expect("create > MAX_PATH dir");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher =
+            DirectoryWatcher::start_with_buffer_size(deep.clone(), tx, MIN_WATCHER_BUFFER_BYTES + 3)
+                .expect("start watcher on > MAX_PATH dir with odd buffer size");
+        std::fs::write(ext_deep.join("probe.txt"), b"ok").expect("write probe file");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                if ev.rel_path.contains("probe.txt") {
+                    saw = true;
+                    break;
+                }
+            }
+        }
+        watcher.stop();
+        assert!(saw, "expected watcher event inside > MAX_PATH directory");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn issue80_drain_pending_irp_terminates_promptly_on_invalid_handles() {
+        use std::mem::MaybeUninit;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: Zeroed POD `OVERLAPPED` and invalid handles verify bounded error exit.
+        let mut ov: OVERLAPPED = unsafe { MaybeUninit::zeroed().assume_init() };
+        let start = std::time::Instant::now();
+        win_imp::drain_pending_irp(INVALID_HANDLE_VALUE, std::ptr::null_mut(), &mut ov);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "drain_pending_irp must exit promptly on invalid handles"
+        );
     }
 }
