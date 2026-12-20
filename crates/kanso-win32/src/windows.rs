@@ -1195,8 +1195,23 @@ mod tests {
             assert!(studio_min.is_minimized);
 
             crate::actions::focus_window(studio.hwnd_raw());
-            // SAFETY: `studio.hwnd` is a live test HWND owned by `studio`.
+            // Pump queued messages briefly because `focus_window` uses `ShowWindowAsync`.
+            // SAFETY: `studio.hwnd` is a live test HWND owned by `studio` on this thread.
             unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+                };
+                let start = std::time::Instant::now();
+                let mut msg: MSG = std::mem::zeroed();
+                while start.elapsed() < std::time::Duration::from_millis(200) {
+                    while PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&raw const msg);
+                    }
+                    if IsIconic(studio.hwnd) == 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 assert_eq!(IsIconic(studio.hwnd), 0);
             }
 

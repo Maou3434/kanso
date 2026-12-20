@@ -183,9 +183,10 @@ mod win_imp {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, PostMessageW, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_CLOSE,
+        AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOP,
+        IsHungAppWindow, IsIconic, IsWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+        SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+        ShowWindowAsync, SwitchToThisWindow, WM_CLOSE,
     };
 
     /// Rejects null, `HWND_BROADCAST` (`0xFFFF`), sentinel pseudo-handles, and stale/invalid HWNDs.
@@ -203,13 +204,11 @@ mod win_imp {
             return;
         }
         let hwnd = hwnd_val as HWND;
-        // SAFETY: Validating live HWND and performing standard Win32 restore/foreground activation.
+        // SAFETY: Validating live HWND and performing non-blocking async restore/foreground activation.
         unsafe {
             if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
-
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
 
             let fg = GetForegroundWindow();
             let cur_tid = GetCurrentThreadId();
@@ -218,9 +217,14 @@ mod win_imp {
             } else {
                 0
             };
-            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            let mut target_pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, &raw mut target_pid);
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
+            }
 
-            // Never call `AttachThreadInput` against a hung window, which would stall our UI thread.
+            // Never call `AttachThreadInput`, `SetWindowPos`, or `SwitchToThisWindow` synchronously
+            // against a hung window, which would stall our UI thread.
             let fg_hung = !fg.is_null() && IsHungAppWindow(fg) != 0;
             let target_hung = IsHungAppWindow(hwnd) != 0;
 
@@ -234,7 +238,17 @@ mod win_imp {
                 && target_tid != fg_tid
                 && AttachThreadInput(cur_tid, target_tid, 1) != 0;
 
-            BringWindowToTop(hwnd);
+            if !target_hung {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                );
+            }
             let ok = SetForegroundWindow(hwnd) != 0;
 
             if attached_target {
@@ -244,7 +258,7 @@ mod win_imp {
                 AttachThreadInput(cur_tid, fg_tid, 0);
             }
 
-            if !ok || GetForegroundWindow() != hwnd {
+            if !target_hung && (!ok || GetForegroundWindow() != hwnd) {
                 SwitchToThisWindow(hwnd, 1);
             }
         }
@@ -259,7 +273,7 @@ mod win_imp {
         unsafe {
             let fg = GetForegroundWindow();
             if fg == hwnd && IsIconic(hwnd) == 0 {
-                ShowWindow(hwnd, SW_MINIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
                 return;
             }
         }
@@ -271,9 +285,9 @@ mod win_imp {
             return;
         }
         let hwnd = hwnd_val as HWND;
-        // SAFETY: Valid live window handle verified by `IsWindow`.
+        // SAFETY: Valid live window handle verified by `IsWindow`; async call avoids blocking on hung apps.
         unsafe {
-            ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
         }
     }
 
@@ -370,5 +384,83 @@ mod tests {
         close_window(0xFFFF);
         minimize_window(0);
         minimize_window(0xFFFF);
+    }
+
+    #[test]
+    fn issue69_async_minimize_and_focus_complete_on_live_test_window() {
+        use std::ptr::null_mut;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            IsIconic, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
+            ShowWindow, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        };
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: Default window procedure forwarding for isolated test HWND.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let pump_until = |hwnd: HWND, expect_iconic: bool| {
+            let start = Instant::now();
+            // SAFETY: Draining queued async window messages on the test thread.
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while start.elapsed() < Duration::from_millis(250) {
+                    while PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&raw const msg);
+                    }
+                    if (IsIconic(hwnd) != 0) == expect_iconic {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (IsIconic(hwnd) != 0) == expect_iconic
+            }
+        };
+
+        let class_name: Vec<u16> = "KansoActionsAsyncTestClass\0".encode_utf16().collect();
+        let title_w: Vec<u16> = "Kanso Async Action Test\0".encode_utf16().collect();
+        // SAFETY: Creating and destroying an isolated test HWND owned by this test.
+        unsafe {
+            let hinstance = GetModuleHandleW(null_mut());
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(test_wnd_proc);
+            wc.hInstance = hinstance;
+            wc.lpszClassName = class_name.as_ptr();
+            let _ = RegisterClassExW(&raw const wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title_w.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                240,
+                160,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            minimize_window(hwnd as isize);
+            assert!(pump_until(hwnd, true), "ShowWindowAsync(SW_MINIMIZE) must minimize HWND");
+
+            focus_window(hwnd as isize);
+            assert!(pump_until(hwnd, false), "ShowWindowAsync(SW_RESTORE) must restore HWND");
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
