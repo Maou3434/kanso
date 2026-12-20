@@ -137,11 +137,20 @@ pub fn invalidate_work_area_cache() {
     }
 }
 
-/// Restores the original screen work area captured before [`reserve_work_area`].
+/// Restores the original screen work area captured before [`reserve_work_area`],
+/// forcing recalculation from `Shell_TrayWnd` if no saved work area matches.
 pub fn restore_work_area() {
     #[cfg(target_os = "windows")]
     {
-        win_imp::restore_work_area();
+        win_imp::restore_work_area_inner(true);
+    }
+}
+
+/// Restores the original screen work area only if Kanso previously modified or captured it.
+pub fn restore_work_area_if_modified() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::restore_work_area_inner(false);
     }
 }
 
@@ -149,7 +158,16 @@ pub fn restore_work_area() {
 pub fn restore_native_taskbar_now() {
     #[cfg(target_os = "windows")]
     {
-        win_imp::restore_native_taskbar_now();
+        win_imp::restore_native_taskbar_inner(true);
+    }
+}
+
+/// Restores the native Windows taskbar and/or screen work area only if Kanso previously
+/// hid the taskbar or modified the work area (used by in-process cleanup and runtime toggles).
+pub fn restore_native_taskbar_if_modified() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::restore_native_taskbar_inner(false);
     }
 }
 
@@ -819,13 +837,24 @@ mod win_imp {
         ok
     }
 
-    pub fn restore_work_area() {
-        init_dpi_awareness();
-        let (saved_work, saved_mon) = {
+    pub fn restore_work_area_inner(force_recalculate: bool) {
+        let (work_area_modified, saved_work, saved_mon) = {
             let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            if !should_restore_work_area(
+                guard.work_area_modified,
+                guard.original_work_area,
+                force_recalculate,
+            ) {
+                return;
+            }
+            let saved_work = guard.original_work_area.take();
+            let saved_mon = guard.original_monitor_bounds.take();
             guard.work_area_modified = false;
-            (guard.original_work_area, guard.original_monitor_bounds)
+            guard.last_applied_work_area = None;
+            (true, saved_work, saved_mon)
         };
+        let _ = work_area_modified;
+        init_dpi_awareness();
 
         let cur_info = query_primary_monitor_info();
         let cur_mon = cur_info.map(|(info, _)| {
@@ -874,21 +903,35 @@ mod win_imp {
         }
     }
 
-    pub fn restore_native_taskbar_now() {
-        init_dpi_awareness();
-        let hwnds = discover_taskbars(true);
-        for hwnd in hwnds {
-            // SAFETY: Re-show native taskbar without stealing focus.
-            unsafe {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+    pub fn restore_native_taskbar_inner(force_recalculate: bool) {
+        let (was_hidden, should_wa) = {
+            let guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.native_hidden,
+                should_restore_work_area(
+                    guard.work_area_modified,
+                    guard.original_work_area,
+                    force_recalculate,
+                ),
+            )
+        };
+        if !force_recalculate && !was_hidden && !should_wa {
+            return;
         }
-        {
+        if force_recalculate || was_hidden {
+            init_dpi_awareness();
+            let hwnds = discover_taskbars(true);
+            for hwnd in hwnds {
+                // SAFETY: Re-show native taskbar without stealing focus.
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
             let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.native_hidden = false;
             guard.last_applied_work_area = None;
         }
-        restore_work_area();
+        restore_work_area_inner(force_recalculate);
     }
 
     static CLEAN_EXIT_SIGNAL: Mutex<Option<CleanExitSignal>> = Mutex::new(None);
@@ -1100,7 +1143,7 @@ mod win_imp {
             let callback: fn() = unsafe { std::mem::transmute(ptr) };
             callback();
         } else {
-            restore_native_taskbar_now();
+            restore_native_taskbar_if_modified();
         }
         mark_process_clean_exit();
     }
@@ -1111,7 +1154,7 @@ mod win_imp {
     }
 
     fn restore_native_taskbar_callback() {
-        restore_native_taskbar_now();
+        restore_native_taskbar_if_modified();
     }
 
     pub fn install_emergency_restore_hooks() {
@@ -1165,8 +1208,8 @@ pub fn compute_work_area_excluding_tray(monitor: [i32; 4], tray: [i32; 4]) -> [i
     if tray_w >= tray_h {
         // Horizontal taskbar (top or bottom).
         let clamped_h = tray_h.clamp(0, mon_h / 3);
-        let dist_top = (tt - mt).abs();
-        let dist_bottom = (mb - tb).abs();
+        let dist_top = tt.abs_diff(mt);
+        let dist_bottom = mb.abs_diff(tb);
         if dist_top < dist_bottom {
             [ml, mt.saturating_add(clamped_h), mr, mb]
         } else {
@@ -1175,14 +1218,27 @@ pub fn compute_work_area_excluding_tray(monitor: [i32; 4], tray: [i32; 4]) -> [i
     } else {
         // Vertical taskbar (left or right).
         let clamped_w = tray_w.clamp(0, mon_w / 3);
-        let dist_left = (tl - ml).abs();
-        let dist_right = (mr - tr).abs();
+        let dist_left = tl.abs_diff(ml);
+        let dist_right = mr.abs_diff(tr);
         if dist_left < dist_right {
             [ml.saturating_add(clamped_w), mt, mr, mb]
         } else {
             [ml, mt, mr.saturating_sub(clamped_w), mb]
         }
     }
+}
+
+/// Returns `true` when work-area restoration should invoke `SPI_SETWORKAREA`.
+///
+/// In-process cleanup (`force_recalculate == false`) skips desktop mutation if Kanso
+/// never modified the work area and never saved original work-area bounds.
+#[must_use]
+pub const fn should_restore_work_area(
+    work_area_modified: bool,
+    original_work_area: Option<[i32; 4]>,
+    force_recalculate: bool,
+) -> bool {
+    force_recalculate || work_area_modified || original_work_area.is_some()
 }
 
 /// Pure helper: returns `true` only when `target` differs from `last_applied`, avoiding
@@ -1256,6 +1312,47 @@ mod tests {
         assert_eq!(
             compute_work_area_excluding_tray([0, 0, 2560, 1440], [0, 1368, 2560, 1440]),
             [0, 0, 2560, 1368]
+        );
+    }
+
+    #[test]
+    fn issue83_should_restore_work_area_skips_unmodified_in_process_cleanup() {
+        assert!(!should_restore_work_area(false, None, false));
+        assert!(should_restore_work_area(true, None, false));
+        assert!(should_restore_work_area(false, Some([0, 0, 1920, 1032]), false));
+        assert!(should_restore_work_area(true, Some([0, 0, 1920, 1032]), false));
+        // Forced recovery (`--restore` / `--watchdog`) always recalculates.
+        assert!(should_restore_work_area(false, None, true));
+    }
+
+    #[test]
+    fn issue83_compute_work_area_excluding_tray_handles_extreme_i32_bounds_without_overflow() {
+        let mon = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+        // Bottom extreme horizontal tray
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [i32::MIN, i32::MAX - 40, i32::MAX, i32::MAX]),
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX - 40]
+        );
+        // Top extreme horizontal tray
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [i32::MIN, i32::MIN, i32::MAX, i32::MIN + 40]),
+            [i32::MIN, i32::MIN + 40, i32::MAX, i32::MAX]
+        );
+        // Left extreme vertical tray
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [i32::MIN, i32::MIN, i32::MIN + 60, i32::MAX]),
+            [i32::MIN + 60, i32::MIN, i32::MAX, i32::MAX]
+        );
+        // Right extreme vertical tray
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [i32::MAX - 60, i32::MIN, i32::MAX, i32::MAX]),
+            [i32::MIN, i32::MIN, i32::MAX - 60, i32::MAX]
+        );
+        // Opposite-edge extreme coordinates that previously overflowed `(a - b).abs()`.
+        let _ = compute_work_area_excluding_tray(mon, [i32::MAX, i32::MAX, i32::MIN, i32::MIN]);
+        let _ = compute_work_area_excluding_tray(
+            [i32::MIN, i32::MIN, 0, 0],
+            [i32::MAX - 10, i32::MAX - 10, i32::MAX, i32::MAX],
         );
     }
 }

@@ -510,7 +510,7 @@ fn sync_shell_visibility_and_work_area(cfg: &ReplacementTaskbarConfig) {
     if cfg.hide_native_taskbar {
         shell::hide_native_taskbar(cfg.include_secondary_monitors);
     } else {
-        shell::restore_native_taskbar_now();
+        shell::restore_native_taskbar_if_modified();
     }
 
     if cfg.effective_reserve_work_area() {
@@ -1670,7 +1670,7 @@ fn main() {
     ) {
         Ok(w) => w,
         Err(_) => {
-            shell::restore_native_taskbar_now();
+            shell::restore_native_taskbar_if_modified();
             shell::mark_process_clean_exit();
             return;
         }
@@ -1684,7 +1684,7 @@ fn main() {
     ) {
         Ok(r) => r,
         Err(_) => {
-            shell::restore_native_taskbar_now();
+            shell::restore_native_taskbar_if_modified();
             shell::mark_process_clean_exit();
             return;
         }
@@ -1799,7 +1799,7 @@ fn main() {
                 // Invariant #4: unhook keyboard hook strictly on process exit, then restore native
                 // taskbar and notify the passive watchdog so it exits cleanly without touching the shell.
                 hotkeys::stop_win_number_hook();
-                shell::restore_native_taskbar_now();
+                shell::restore_native_taskbar_if_modified();
                 shell::mark_process_clean_exit();
             });
         }
