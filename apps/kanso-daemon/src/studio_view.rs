@@ -52,6 +52,19 @@ impl StudioTab {
     }
 
     #[must_use]
+    pub const fn icon_glyph(self) -> &'static str {
+        match self {
+            Self::Appearance => "\u{E790}",
+            Self::Dimensions => "\u{E9E9}",
+            Self::ShellPrivacy => "\u{E72E}",
+            Self::Shortcuts => "\u{E765}",
+            Self::Notch => "\u{E8D6}",
+            Self::Modules => "\u{E74C}",
+            Self::Diagnostics => "\u{E9D9}",
+        }
+    }
+
+    #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Appearance => "Taskbar layout, Liquid Glass material, color theme, and screen edge",
@@ -633,6 +646,11 @@ fn nav_item(
         .align_items(Align::Center)
         .fill(bg)
         .child(indicator)
+        .child(UiNode::fluent_icon(
+            tab.icon_glyph(),
+            12.0,
+            if selected { p.accent } else { p.text_muted },
+        ))
         .child(UiNode::label(
             label,
             TextStyle::new(11.5, if selected { 650 } else { 500 }, if selected { p.text } else { p.text_muted }),

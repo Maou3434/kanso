@@ -5,7 +5,7 @@
 use kanso_core::RgbaColor;
 use kanso_notch::{MediaTrackInfo, NotchConfig, NotchSlide, NotchStyle, NotchSurface};
 use kanso_taskbar::ReplacementTaskbarConfig;
-use kanso_ui::{Align, GlassAppearance, Insets, TextStyle, UiNode};
+use kanso_ui::{Align, GlassAppearance, Insets, TextStyle, UiNode, VectorShape};
 use kanso_win32::SystemMetricsSnapshot;
 
 use crate::bar_view::glass_for_config;
@@ -211,6 +211,28 @@ pub fn build_notch_tree(
         NotchStyle::FloatingIsland => top_pad,
     };
 
+    let notch_body = if cfg.style == NotchStyle::MacBookNotch && clamped_h >= 22.0 && !use_glass {
+        let ear_col = RgbaColor::new(8, 10, 15, 246);
+        UiNode::row()
+            .align_items(Align::Start)
+            .justify(Align::Center)
+            .child(UiNode::vector_shape(
+                VectorShape::NotchEarLeft,
+                12.0,
+                12.0,
+                ear_col,
+            ))
+            .child(pill)
+            .child(UiNode::vector_shape(
+                VectorShape::NotchEarRight,
+                12.0,
+                12.0,
+                ear_col,
+            ))
+    } else {
+        pill
+    };
+
     UiNode::col()
         .size(canvas_w_pt, canvas_h_pt)
         .pad(Insets {
@@ -221,7 +243,7 @@ pub fn build_notch_tree(
         })
         .align_items(Align::Center)
         .justify(Align::Start)
-        .child(pill)
+        .child(notch_body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -455,31 +477,24 @@ fn build_slide_header(
             .child(UiNode::label(label, TextStyle::new(10.0, 650, fg)))
     };
 
-    let media_icon = UiNode::label(
-        "♪",
-        TextStyle::new(
-            10.0,
-            700,
-            if active_slide == NotchSlide::MediaHub {
-                text_primary
-            } else {
-                text_muted
-            },
-        )
-        .centered(),
+    let media_icon = UiNode::fluent_icon(
+        "\u{E8D6}",
+        10.5,
+        if active_slide == NotchSlide::MediaHub {
+            text_primary
+        } else {
+            text_muted
+        },
     );
-    let grid_col = if active_slide == NotchSlide::QuickControls {
-        text_primary
-    } else {
-        text_muted
-    };
-    let dot = || UiNode::row().size(3.5, 3.5).radius(1.0).fill(grid_col);
-    let controls_icon = UiNode::col()
-        .gap(1.5)
-        .align_items(Align::Center)
-        .justify(Align::Center)
-        .child(UiNode::row().gap(1.5).child(dot()).child(dot()))
-        .child(UiNode::row().gap(1.5).child(dot()).child(dot()));
+    let controls_icon = UiNode::fluent_icon(
+        "\u{E80A}",
+        10.5,
+        if active_slide == NotchSlide::QuickControls {
+            text_primary
+        } else {
+            text_muted
+        },
+    );
 
     let switcher = UiNode::row()
         .gap(3.0)
@@ -528,18 +543,15 @@ fn build_slide_header(
                 .border(0.5, bdr)
                 .justify(Align::Center)
                 .align_items(Align::Center)
-                .child(UiNode::label(
-                    label,
-                    TextStyle::new(10.0, 650, text_primary).centered(),
-                ))
+                .child(UiNode::fluent_icon(label, 10.5, text_primary))
         };
         UiNode::row()
             .gap(4.0)
             .align_items(Align::Center)
-            .child(small_btn("notch-vol-down", "−", 22.0, false))
-            .child(small_btn("notch-mute", "Mute", 40.0, false))
-            .child(small_btn("notch-vol-up", "+", 22.0, false))
-            .child(small_btn("notch-studio", "Studio", 48.0, true))
+            .child(small_btn("notch-vol-down", "\u{E992}", 24.0, false))
+            .child(small_btn("notch-mute", "\u{E74F}", 26.0, false))
+            .child(small_btn("notch-vol-up", "\u{E995}", 24.0, false))
+            .child(small_btn("notch-studio", "\u{E713}", 26.0, true))
     } else {
         UiNode::row()
             .gap(6.0)
@@ -624,9 +636,10 @@ fn build_media_slide_body(
             .border(0.75, art_accent.with_alpha(0.65))
             .justify(Align::Center)
             .align_items(Align::Center)
-            .child(UiNode::label(
-                if is_playing { "♫" } else { "♪" },
-                TextStyle::new(18.0, 700, art_accent).centered(),
+            .child(UiNode::fluent_icon(
+                if is_playing { "\u{EC4F}" } else { "\u{E8D6}" },
+                17.0,
+                art_accent,
             ));
 
         let track_meta = UiNode::col()
@@ -644,38 +657,14 @@ fn build_media_slide_body(
                 TextStyle::new(10.5, 550, text_muted),
             ));
 
-        // Monochrome geometric transport glyphs (avoids DirectWrite color-emoji blue keycap boxes).
-        let prev_glyph = UiNode::row()
-            .gap(1.5)
-            .align_items(Align::Center)
-            .justify(Align::Center)
-            .child(UiNode::row().size(2.0, 10.0).radius(1.0).fill(text_primary))
-            .child(UiNode::label(
-                "◀\u{FE0E}",
-                TextStyle::new(10.0, 700, text_primary).centered(),
-            ));
-        let play_pause_glyph = if is_playing {
-            UiNode::row()
-                .gap(3.0)
-                .align_items(Align::Center)
-                .justify(Align::Center)
-                .child(UiNode::row().size(3.0, 11.0).radius(1.5).fill(text_primary))
-                .child(UiNode::row().size(3.0, 11.0).radius(1.5).fill(text_primary))
-        } else {
-            UiNode::label(
-                "▶\u{FE0E}",
-                TextStyle::new(12.0, 700, text_primary).centered(),
-            )
-        };
-        let next_glyph = UiNode::row()
-            .gap(1.5)
-            .align_items(Align::Center)
-            .justify(Align::Center)
-            .child(UiNode::label(
-                "▶\u{FE0E}",
-                TextStyle::new(10.0, 700, text_primary).centered(),
-            ))
-            .child(UiNode::row().size(2.0, 10.0).radius(1.0).fill(text_primary));
+        // Native Segoe Fluent Icons / MDL2 transport glyphs (crisp vector outlines at all DPIs).
+        let prev_glyph = UiNode::fluent_icon("\u{E892}", 11.5, text_primary);
+        let play_pause_glyph = UiNode::fluent_icon(
+            if is_playing { "\u{E769}" } else { "\u{E768}" },
+            13.0,
+            text_primary,
+        );
+        let next_glyph = UiNode::fluent_icon("\u{E893}", 11.5, text_primary);
 
         let transport = UiNode::row()
             .gap(6.0)
@@ -774,17 +763,23 @@ fn build_media_slide_body(
         .child(top_row);
 
     if cfg.show_system_strip {
+        let cpu_frac = (telemetry.cpu_usage_pct / 100.0).clamp(0.0, 1.0);
+        let ram_frac = (telemetry.memory_load_pct as f32 / 100.0).clamp(0.0, 1.0);
         let mut sys_chips = UiNode::row()
             .gap(6.0)
             .align_items(Align::Center)
-            .child(metric_pill(
+            .child(metric_ring_pill(
                 format!("CPU {:>2.0}%", telemetry.cpu_usage_pct.clamp(0.0, 100.0)),
+                cpu_frac,
+                accent,
                 chip_bg,
                 border_col,
                 text_muted,
             ))
-            .child(metric_pill(
+            .child(metric_ring_pill(
                 format!("RAM {}%", telemetry.memory_load_pct),
+                ram_frac,
+                emerald,
                 chip_bg,
                 border_col,
                 text_muted,
@@ -907,37 +902,43 @@ fn build_quick_controls_slide(
             ))
     };
 
+    let battery_glyph = if telemetry.battery_charging {
+        "\u{EA93}"
+    } else {
+        "\u{E83F}"
+    };
+
     let row1 = UiNode::row()
         .w(inner_w)
         .gap(gap)
         .align_items(Align::Center)
         .child(tile(
             "notch-qs-wifi",
-            qs_icon_wifi(text_primary),
+            UiNode::fluent_icon("\u{E701}", 13.5, text_primary),
             "Wi-Fi".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-bluetooth",
-            qs_icon_bluetooth(text_primary),
+            UiNode::fluent_icon("\u{E702}", 13.5, text_primary),
             "Bluetooth".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-airplane",
-            qs_icon_airplane(text_primary),
+            UiNode::fluent_icon("\u{E709}", 13.5, text_primary),
             "Airplane".to_owned(),
             text_primary,
         ))
         .child(tile(
             "notch-qs-nightlight",
-            qs_icon_nightlight(text_primary),
+            UiNode::fluent_icon("\u{E793}", 13.5, text_primary),
             "Night Light".to_owned(),
             amber,
         ))
         .child(tile(
             "notch-qs-focus",
-            qs_icon_focus(text_primary),
+            UiNode::fluent_icon("\u{E708}", 13.5, text_primary),
             "Focus".to_owned(),
             violet,
         ));
@@ -948,31 +949,31 @@ fn build_quick_controls_slide(
         .align_items(Align::Center)
         .child(tile(
             "notch-qs-battery",
-            qs_icon_battery(text_primary, telemetry.battery_pct),
+            UiNode::fluent_icon(battery_glyph, 13.5, text_primary),
             battery_label,
             battery_col,
         ))
         .child(tile(
             "notch-qs-display",
-            qs_icon_display(text_primary),
+            UiNode::fluent_icon("\u{E706}", 13.5, text_primary),
             "Display".to_owned(),
             amber,
         ))
         .child(tile(
             "notch-qs-project",
-            qs_icon_project(text_primary),
+            UiNode::fluent_icon("\u{EC15}", 13.5, text_primary),
             "Project".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-accessibility",
-            qs_icon_accessibility(text_primary),
+            UiNode::fluent_icon("\u{E776}", 13.5, text_primary),
             "Access".to_owned(),
             emerald,
         ))
         .child(tile(
             "notch-qs-sound",
-            qs_icon_sound(text_primary),
+            UiNode::fluent_icon("\u{E767}", 13.5, text_primary),
             "Sound".to_owned(),
             violet,
         ));
@@ -985,114 +986,32 @@ fn build_quick_controls_slide(
         .child(row2)
 }
 
-fn qs_icon_wifi(col: RgbaColor) -> UiNode {
+fn metric_ring_pill(
+    label: String,
+    fraction: f32,
+    ring_col: RgbaColor,
+    bg: RgbaColor,
+    border: RgbaColor,
+    fg: RgbaColor,
+) -> UiNode {
     UiNode::row()
-        .gap(2.0)
-        .h(12.0)
-        .align_items(Align::End)
-        .child(UiNode::row().size(2.5, 4.0).radius(1.0).fill(col))
-        .child(UiNode::row().size(2.5, 7.5).radius(1.0).fill(col))
-        .child(UiNode::row().size(2.5, 11.0).radius(1.0).fill(col))
-}
-
-fn qs_icon_bluetooth(col: RgbaColor) -> UiNode {
-    UiNode::label("BT", TextStyle::new(9.5, 700, col).centered())
-}
-
-fn qs_icon_airplane(col: RgbaColor) -> UiNode {
-    UiNode::col()
-        .gap(1.5)
+        .h(26.0)
+        .pad(Insets::xy(7.0, 0.0))
+        .gap(5.0)
+        .radius(8.0)
+        .fill(bg)
+        .border(0.5, border)
         .align_items(Align::Center)
-        .justify(Align::Center)
-        .child(UiNode::row().size(2.5, 4.0).radius(1.0).fill(col))
-        .child(UiNode::row().size(13.0, 2.5).radius(1.25).fill(col))
-        .child(UiNode::row().size(6.0, 2.0).radius(1.0).fill(col.with_alpha(0.8)))
-}
-
-fn qs_icon_nightlight(col: RgbaColor) -> UiNode {
-    UiNode::row()
-        .size(11.0, 11.0)
-        .radius(5.5)
-        .border(1.8, col)
-        .justify(Align::Center)
-        .align_items(Align::Center)
-        .child(UiNode::row().size(4.0, 4.0).radius(2.0).fill(col))
-}
-
-fn qs_icon_focus(col: RgbaColor) -> UiNode {
-    UiNode::row()
-        .size(11.0, 11.0)
-        .radius(5.5)
-        .border(1.5, col)
-        .justify(Align::Center)
-        .align_items(Align::Center)
-        .child(UiNode::row().size(3.5, 3.5).radius(1.75).fill(col))
-}
-
-fn qs_icon_battery(col: RgbaColor, pct: Option<u8>) -> UiNode {
-    let fill_w = (f32::from(pct.unwrap_or(80).min(100)) / 100.0 * 10.0).clamp(2.0, 10.0);
-    UiNode::row()
-        .gap(1.5)
-        .align_items(Align::Center)
-        .child(
-            UiNode::row()
-                .size(14.0, 9.0)
-                .radius(2.0)
-                .border(1.2, col)
-                .pad(Insets::all(1.5))
-                .align_items(Align::Center)
-                .child(UiNode::row().size(fill_w, 5.0).radius(1.0).fill(col)),
-        )
-        .child(UiNode::row().size(1.8, 4.0).radius(0.9).fill(col))
-}
-
-fn qs_icon_display(col: RgbaColor) -> UiNode {
-    UiNode::col()
-        .gap(1.5)
-        .align_items(Align::Center)
-        .child(
-            UiNode::row()
-                .size(13.0, 8.5)
-                .radius(2.0)
-                .border(1.3, col),
-        )
-        .child(UiNode::row().size(6.0, 1.5).radius(0.75).fill(col))
-}
-
-fn qs_icon_project(col: RgbaColor) -> UiNode {
-    UiNode::row()
-        .gap(2.0)
-        .align_items(Align::Center)
-        .child(UiNode::row().size(6.5, 9.0).radius(1.5).border(1.2, col))
-        .child(
-            UiNode::row()
-                .size(6.5, 9.0)
-                .radius(1.5)
-                .fill(col.with_alpha(0.75)),
-        )
-}
-
-fn qs_icon_accessibility(col: RgbaColor) -> UiNode {
-    UiNode::col()
-        .gap(1.5)
-        .align_items(Align::Center)
-        .child(UiNode::row().size(3.5, 3.5).radius(1.75).fill(col))
-        .child(UiNode::row().size(11.0, 2.0).radius(1.0).fill(col))
-        .child(
-            UiNode::row()
-                .gap(2.5)
-                .child(UiNode::row().size(2.0, 4.5).radius(1.0).fill(col))
-                .child(UiNode::row().size(2.0, 4.5).radius(1.0).fill(col)),
-        )
-}
-
-fn qs_icon_sound(col: RgbaColor) -> UiNode {
-    UiNode::row()
-        .gap(2.0)
-        .align_items(Align::Center)
-        .child(UiNode::row().size(4.5, 7.0).radius(1.5).fill(col))
-        .child(UiNode::row().size(2.0, 6.0).radius(1.0).fill(col.with_alpha(0.85)))
-        .child(UiNode::row().size(2.0, 10.0).radius(1.0).fill(col.with_alpha(0.65)))
+        .child(UiNode::vector_shape(
+            VectorShape::ArcRing {
+                fraction,
+                stroke_width: 1.75,
+            },
+            11.0,
+            11.0,
+            ring_col,
+        ))
+        .child(UiNode::label(label, TextStyle::new(10.5, 600, fg).tabular()))
 }
 
 fn metric_pill(label: String, bg: RgbaColor, border: RgbaColor, fg: RgbaColor) -> UiNode {
@@ -1395,8 +1314,8 @@ mod tests {
             })
             .collect();
         assert!(texts.contains(&"Nothing Playing"));
-        assert!(texts.contains(&"▶\u{FE0E}"));
-        assert!(!texts.contains(&"⏸"));
+        assert!(texts.contains(&"\u{E768}"));
+        assert!(!texts.contains(&"\u{E769}"));
     }
 
     #[test]

@@ -92,12 +92,7 @@ fn build_left_cluster(pal: BarThemePalette, hovered_id: Option<&str>) -> UiNode 
         .align_items(Align::Center)
         .fill(btn_fill("btn-win-search", pal.chip_bg))
         .border(0.5, pal.border.with_alpha(0.6))
-        .child(
-            UiNode::row()
-                .size(10.0, 10.0)
-                .radius(5.0)
-                .border(1.3, pal.text_muted),
-        )
+        .child(UiNode::fluent_icon("\u{E721}", 11.5, pal.text_muted))
         .child(UiNode::label(
             "Search",
             TextStyle::new(11.0, 500, pal.text_muted),
@@ -109,20 +104,8 @@ fn build_left_cluster(pal: BarThemePalette, hovered_id: Option<&str>) -> UiNode 
         .radius(9.5)
         .justify(Align::Center)
         .align_items(Align::Center)
-        .gap(2.0)
         .fill(btn_fill("btn-win-taskview", RgbaColor::new(0, 0, 0, 0)))
-        .child(
-            UiNode::row()
-                .size(6.0, 10.0)
-                .radius(1.5)
-                .border(1.1, pal.text_muted),
-        )
-        .child(
-            UiNode::row()
-                .size(6.0, 10.0)
-                .radius(1.5)
-                .fill(pal.text_muted.with_alpha(0.75)),
-        );
+        .child(UiNode::fluent_icon("\u{E7C4}", 13.0, pal.text_muted));
 
     UiNode::row()
         .gap(5.0)
@@ -333,17 +316,40 @@ fn build_right_cluster(
         Some(pct) => format!("{pct}%"),
         None => "AC".to_owned(),
     };
-    let quick_btn = UiNode::row()
+    let bat_glyph = if telemetry.battery_charging {
+        "\u{EA93}"
+    } else {
+        "\u{E83F}"
+    };
+    let mut quick_btn = UiNode::row()
         .hit_id("btn-quick-settings")
         .h(30.0)
-        .pad(Insets::xy(7.0, 0.0))
+        .pad(Insets::xy(8.0, 0.0))
+        .gap(6.0)
         .radius(8.0)
         .align_items(Align::Center)
         .fill(btn_fill("btn-quick-settings"))
-        .child(UiNode::label(
-            bat_label,
-            TextStyle::new(10.5, 600, pal.text).tabular(),
+        .child(UiNode::fluent_icon(
+            "\u{E701}",
+            11.0,
+            pal.text.with_alpha(0.88),
+        ))
+        .child(UiNode::fluent_icon(
+            "\u{E767}",
+            11.0,
+            pal.text.with_alpha(0.88),
         ));
+    if telemetry.battery_pct.is_some() {
+        quick_btn = quick_btn.child(UiNode::fluent_icon(
+            bat_glyph,
+            11.5,
+            pal.text.with_alpha(0.9),
+        ));
+    }
+    let quick_btn = quick_btn.child(UiNode::label(
+        bat_label,
+        TextStyle::new(10.5, 600, pal.text).tabular(),
+    ));
 
     let clock_btn = UiNode::col()
         .hit_id("btn-clock-notify")
@@ -369,9 +375,10 @@ fn build_right_cluster(
         .justify(Align::Center)
         .align_items(Align::Center)
         .fill(btn_fill("btn-open-settings"))
-        .child(UiNode::label(
-            "⚙",
-            TextStyle::new(13.0, 600, pal.text.with_alpha(0.85)).centered(),
+        .child(UiNode::fluent_icon(
+            "\u{E713}",
+            13.0,
+            pal.text.with_alpha(0.88),
         ));
 
     let show_desktop = UiNode::row()
