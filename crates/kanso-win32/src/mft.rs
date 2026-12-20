@@ -197,7 +197,7 @@ impl MftError {
     pub const fn is_recoverable(&self) -> bool {
         matches!(
             self,
-            Self::AccessDenied { .. }
+            Self::InvalidVolumeGeometry { .. }
                 | Self::TruncatedRead { .. }
                 | Self::Io { .. }
                 | Self::MalformedRunlist { .. }
@@ -268,6 +268,11 @@ pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), MftE
             details: "mft record or sector size invalid".to_owned(),
         });
     }
+    if record.len() % sector_size != 0 {
+        return Err(MftError::MalformedRecord {
+            details: "mft record length is not a multiple of sector size".to_owned(),
+        });
+    }
     if &record[0..4] != b"FILE" {
         return Err(MftError::MalformedRecord {
             details: "missing FILE signature".to_owned(),
@@ -276,10 +281,16 @@ pub fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> Result<(), MftE
 
     let usa_offset = u16::from_le_bytes([record[4], record[5]]) as usize;
     let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+    let expected_usa_count = (record.len() / sector_size) + 1;
 
     if usa_count < 2 || usa_offset < 42 {
         return Err(MftError::MalformedRecord {
             details: "invalid USA header".to_owned(),
+        });
+    }
+    if usa_count != expected_usa_count {
+        return Err(MftError::MalformedRecord {
+            details: "USA count does not cover all sectors in record".to_owned(),
         });
     }
     let Some(usa_bytes) = usa_count.checked_mul(2) else {
@@ -717,20 +728,41 @@ pub fn parse_mft_record_checked(
                         record[off + 17],
                         record[off + 18],
                         record[off + 19],
-                    ]) as u64;
-                    data_size = Some(val_len);
+                    ]) as usize;
+                    let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
+                    if val_off < 24 || val_off.checked_add(val_len).is_none_or(|end| end > attr_len)
+                    {
+                        return Err(MftError::MalformedRecord {
+                            details: "resident $DATA value exceeds attribute bounds".to_owned(),
+                        });
+                    }
+                    data_size = Some(val_len as u64);
                 } else if non_resident != 0 && attr_len >= 56 {
-                    let real_size = u64::from_le_bytes([
-                        record[off + 48],
-                        record[off + 49],
-                        record[off + 50],
-                        record[off + 51],
-                        record[off + 52],
-                        record[off + 53],
-                        record[off + 54],
-                        record[off + 55],
+                    // Per NTFS spec, only the first non-resident $DATA extent (LowestVcn == 0)
+                    // carries the logical RealSize; continuation extents store 0.
+                    let lowest_vcn = i64::from_le_bytes([
+                        record[off + 16],
+                        record[off + 17],
+                        record[off + 18],
+                        record[off + 19],
+                        record[off + 20],
+                        record[off + 21],
+                        record[off + 22],
+                        record[off + 23],
                     ]);
-                    data_size = Some(real_size);
+                    if lowest_vcn == 0 {
+                        let real_size = u64::from_le_bytes([
+                            record[off + 48],
+                            record[off + 49],
+                            record[off + 50],
+                            record[off + 51],
+                            record[off + 52],
+                            record[off + 53],
+                            record[off + 54],
+                            record[off + 55],
+                        ]);
+                        data_size = Some(real_size);
+                    }
                 }
             }
             _ => {}
@@ -948,10 +980,58 @@ pub fn scan_volume_usn_enum(drive_letter: char) -> Result<MftScanResult, MftErro
     }
 }
 
-/// Polls incremental `$UsnJrnl` change events since `checkpoint` via `ntfs-reader::Journal`.
+/// Default maximum number of USN journal records returned by a single bounded poll.
+pub const DEFAULT_MAX_USN_POLL_EVENTS: usize = 65_536;
+
+/// Bounded batch returned by [`poll_usn_journal_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsnPollBatch {
+    pub events: Vec<UsnChangeEvent>,
+    pub next_usn: i64,
+    pub caught_up: bool,
+}
+
+/// Validates a saved [`UsnJournalCheckpoint`] against the live volume's journal bounds.
+///
+/// Rejects journal ID mismatches, wrapped checkpoints (`next_usn < live.first_usn`), and
+/// corrupted/future checkpoints (`next_usn > live.next_usn`).
+pub fn validate_usn_checkpoint_against_live(
+    checkpoint: &UsnJournalCheckpoint,
+    live: &UsnJournalCheckpoint,
+) -> Result<(), UsnPollError> {
+    if checkpoint.journal_id != live.journal_id {
+        return Err(UsnPollError::JournalIdMismatch);
+    }
+    if checkpoint.next_usn < live.first_usn || checkpoint.next_usn > live.next_usn {
+        return Err(UsnPollError::JournalWrapped);
+    }
+    Ok(())
+}
+
+/// Polls up to `max_events` incremental `$UsnJrnl` change events since `checkpoint` via
+/// `FSCTL_READ_USN_JOURNAL` (`usn-journal-rs`), working uniformly on both NTFS and ReFS volumes
+/// without requiring NTFS boot-sector parsing.
+pub fn poll_usn_journal_bounded(
+    drive_letter: char,
+    checkpoint: &UsnJournalCheckpoint,
+    max_events: usize,
+) -> Result<UsnPollBatch, UsnPollError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::poll_usn_journal_bounded(drive_letter, checkpoint, max_events)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (drive_letter, checkpoint, max_events);
+        Err(UsnPollError::Io("NTFS/ReFS USN journal requires Windows".to_owned()))
+    }
+}
+
+/// Polls incremental `$UsnJrnl` change events since `checkpoint` (bounded to
+/// [`DEFAULT_MAX_USN_POLL_EVENTS`] records per call).
 ///
 /// Validates `checkpoint.journal_id` against the live volume (`UsnPollError::JournalIdMismatch`)
-/// and detects journal wraparound (`UsnPollError::JournalWrapped`).
+/// and detects journal wraparound or future checkpoints (`UsnPollError::JournalWrapped`).
 ///
 /// Note: Returns `(events, next_usn)` without prematurely mutating `checkpoint` — callers should
 /// advance `checkpoint.next_usn = next_usn` only **after** committing the events to the index.
@@ -959,15 +1039,8 @@ pub fn poll_usn_journal_lossless(
     drive_letter: char,
     checkpoint: &UsnJournalCheckpoint,
 ) -> Result<(Vec<UsnChangeEvent>, i64), UsnPollError> {
-    #[cfg(target_os = "windows")]
-    {
-        win_imp::poll_usn_journal_lossless(drive_letter, checkpoint)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (drive_letter, checkpoint);
-        Err(UsnPollError::Io("NTFS USN journal requires Windows".to_owned()))
-    }
+    let batch = poll_usn_journal_bounded(drive_letter, checkpoint, DEFAULT_MAX_USN_POLL_EVENTS)?;
+    Ok((batch.events, batch.next_usn))
 }
 
 /// Convenience wrapper that polls incremental `$UsnJrnl` events and updates `checkpoint.next_usn`.
@@ -989,15 +1062,16 @@ pub fn poll_usn_journal(
 #[cfg(target_os = "windows")]
 mod win_imp {
     use super::*;
-    use ntfs_reader::{
-        HistorySize, Journal, JournalOptions, JournalPosition, MftScan, NextUsn, NtfsReaderError,
-        Reason, Volume as NtfsVolume,
-    };
+    use ntfs_reader::{MftScan, NtfsReaderError, Volume as NtfsVolume};
     use std::num::NonZeroUsize;
     use std::ptr;
+    use usn_journal_rs::journal::JournalIterOptions;
     use usn_journal_rs::mft::MftIterOptions;
     use usn_journal_rs::volume::Volume as UsnVolume;
-    use usn_journal_rs::{Usn, UsnError};
+    use usn_journal_rs::{Usn, UsnError, UsnReason};
+    use windows::Win32::Foundation::{
+        ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
@@ -1103,24 +1177,20 @@ mod win_imp {
             UsnPollError::AccessDenied
         } else if matches!(err, UsnError::JournalNotActive) {
             UsnPollError::JournalNotActive
+        } else if let UsnError::WinApiError(ref we) = err {
+            if we.code() == ERROR_JOURNAL_NOT_ACTIVE.into() {
+                UsnPollError::JournalNotActive
+            } else if we.code() == ERROR_JOURNAL_DELETE_IN_PROGRESS.into() {
+                UsnPollError::JournalDeleteInProgress
+            } else if we.code() == ERROR_JOURNAL_ENTRY_DELETED.into() {
+                UsnPollError::JournalWrapped
+            } else {
+                UsnPollError::Io(err.to_string())
+            }
         } else if err.is_parse_error() {
             UsnPollError::InvalidRecord(err.to_string())
         } else {
             UsnPollError::Io(err.to_string())
-        }
-    }
-
-    fn map_ntfs_journal_err(err: NtfsReaderError) -> UsnPollError {
-        match err {
-            NtfsReaderError::AccessDenied => UsnPollError::AccessDenied,
-            NtfsReaderError::JournalNotActive => UsnPollError::JournalNotActive,
-            NtfsReaderError::JournalEntryDeleted => UsnPollError::JournalWrapped,
-            NtfsReaderError::JournalIdMismatch => UsnPollError::JournalIdMismatch,
-            NtfsReaderError::JournalDeleteInProgress => UsnPollError::JournalDeleteInProgress,
-            NtfsReaderError::InvalidUsnRecord { details } => {
-                UsnPollError::InvalidRecord(details.to_owned())
-            }
-            other => UsnPollError::Io(other.to_string()),
         }
     }
 
@@ -1377,55 +1447,81 @@ mod win_imp {
         }
     }
 
-    pub fn poll_usn_journal_lossless(
+    pub fn poll_usn_journal_bounded(
         drive_letter: char,
         checkpoint: &UsnJournalCheckpoint,
-    ) -> Result<(Vec<UsnChangeEvent>, i64), UsnPollError> {
+        max_events: usize,
+    ) -> Result<UsnPollBatch, UsnPollError> {
         let drive = drive_letter.to_ascii_uppercase();
-        let vol_path = format!(r"\\.\{drive}:");
-        let volume = NtfsVolume::new(&vol_path).map_err(map_ntfs_journal_err)?;
-
-        let options = JournalOptions {
-            reason_mask: Reason::ALL,
-            next_usn: NextUsn::Custom(JournalPosition {
-                journal_id: checkpoint.journal_id,
-                usn: checkpoint.next_usn,
-            }),
-            max_history_size: HistorySize::Limited(4096),
+        let vol = UsnVolume::from_drive_letter(drive).map_err(map_usn_rs_err_to_poll)?;
+        // Query first so inactive journals fail cleanly instead of auto-creating a journal.
+        let live_data = vol.journal().query().map_err(map_usn_rs_err_to_poll)?;
+        let live_cp = UsnJournalCheckpoint {
+            journal_id: live_data.journal_id,
+            first_usn: live_data.first_usn.get(),
+            next_usn: live_data.next_usn.get(),
         };
-        let mut journal = Journal::new(volume, options).map_err(map_ntfs_journal_err)?;
-        if checkpoint.next_usn < journal.first_usn() {
-            return Err(UsnPollError::JournalWrapped);
-        }
+        validate_usn_checkpoint_against_live(checkpoint, &live_cp)?;
+
+        let limit = max_events.max(1);
+        let opts = JournalIterOptions::builder()
+            .start_usn(Usn::new(checkpoint.next_usn))
+            .reason_mask(UsnReason::ALL)
+            .wait_for_more(false)
+            .buffer_bytes(NonZeroUsize::new(64 * 1024).expect("non-zero buffer"))
+            .build()
+            .map_err(map_usn_rs_err_to_poll)?;
+
+        let iter = vol
+            .journal()
+            .try_iter_with_options(opts)
+            .map_err(map_usn_rs_err_to_poll)?;
 
         let mut events = Vec::new();
-        loop {
-            let page = journal
-                .read_sized(64 * 1024)
-                .map_err(map_ntfs_journal_err)?;
-            for rec in page.records {
-                let reason_bits = rec.reason.bits();
-                let is_dir = (rec.file_attributes & 0x0010) != 0;
-                let flags = dos_attrs_to_record_flags(rec.file_attributes, is_dir);
-                let file_id = (rec.file_id.as_u128() as u64) & RECORD_NUMBER_MASK;
-                let parent_id = (rec.parent_id.as_u128() as u64) & RECORD_NUMBER_MASK;
-                events.push(UsnChangeEvent {
-                    usn: rec.usn,
-                    file_id,
-                    parent_id,
-                    name: rec.name.to_string_lossy().into_owned(),
-                    is_dir,
-                    flags,
-                    reason: reason_bits,
-                    kind: classify_reason(reason_bits),
-                });
-            }
-            if page.caught_up {
+        let mut last_usn: Option<i64> = None;
+        let mut caught_up = true;
+
+        for item in iter {
+            let entry = item.map_err(map_usn_rs_err_to_poll)?;
+            let ev_usn = entry.usn.get();
+            let reason_bits = entry.reason.bits();
+            let is_dir = entry.is_dir();
+            let flags = dos_attrs_to_record_flags(entry.file_attributes.bits(), is_dir);
+            let file_id = (entry.fid.as_u128() as u64) & RECORD_NUMBER_MASK;
+            let parent_id = (entry.parent_fid.as_u128() as u64) & RECORD_NUMBER_MASK;
+            events.push(UsnChangeEvent {
+                usn: ev_usn,
+                file_id,
+                parent_id,
+                name: entry.file_name.to_string_lossy().into_owned(),
+                is_dir,
+                flags,
+                reason: reason_bits,
+                kind: classify_reason(reason_bits),
+            });
+            last_usn = Some(ev_usn);
+            if events.len() >= limit {
+                caught_up = false;
                 break;
             }
         }
 
-        Ok((events, journal.next_usn()))
+        let post_data = vol.journal().query().map_err(map_usn_rs_err_to_poll)?;
+        if post_data.journal_id != checkpoint.journal_id {
+            return Err(UsnPollError::JournalIdMismatch);
+        }
+
+        let next_usn = if caught_up {
+            last_usn.map_or(live_cp.next_usn, |u| u.saturating_add(1).max(live_cp.next_usn))
+        } else {
+            last_usn.map_or(checkpoint.next_usn, |u| u.saturating_add(1))
+        };
+
+        Ok(UsnPollBatch {
+            events,
+            next_usn,
+            caught_up,
+        })
     }
 }
 
@@ -1654,5 +1750,176 @@ mod tests {
             parse_mft_record_checked(&mut bad2, 43, 512, &mut out),
             Err(MftError::MalformedRecord { .. })
         ));
+    }
+
+    #[test]
+    fn issue81_multi_extent_nonresident_data_preserves_lowest_vcn_zero_size_and_validates_resident() {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes());
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // 1024 / 512 + 1
+        rec[20..22].copy_from_slice(&56u16.to_le_bytes());
+        rec[22..24].copy_from_slice(&1u16.to_le_bytes()); // IN_USE file
+        let usn: u16 = 0x1234;
+        rec[48..50].copy_from_slice(&usn.to_le_bytes());
+        rec[510..512].copy_from_slice(&usn.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&usn.to_le_bytes());
+
+        let mut off = 56usize;
+        // $FILE_NAME
+        let name = "fragmented.bin";
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let val_len = 66 + utf16.len() * 2;
+        let attr_len = ((24 + val_len) + 7) & !7;
+        rec[off..off + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        rec[off + 8] = 0;
+        rec[off + 16..off + 20].copy_from_slice(&(val_len as u32).to_le_bytes());
+        rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+        rec[off + 24..off + 32].copy_from_slice(&5u64.to_le_bytes());
+        rec[off + 24 + 64] = utf16.len() as u8;
+        rec[off + 24 + 65] = 1;
+        for (i, u) in utf16.iter().enumerate() {
+            rec[off + 24 + 66 + i * 2..off + 24 + 66 + i * 2 + 2]
+                .copy_from_slice(&u.to_le_bytes());
+        }
+        off += attr_len;
+
+        // First non-resident $DATA extent (LowestVcn == 0, RealSize == 123_456)
+        rec[off..off + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&64u32.to_le_bytes());
+        rec[off + 8] = 1; // non-resident
+        rec[off + 16..off + 24].copy_from_slice(&0i64.to_le_bytes()); // LowestVcn = 0
+        rec[off + 48..off + 56].copy_from_slice(&123_456u64.to_le_bytes());
+        off += 64;
+
+        // Continuation non-resident $DATA extent (LowestVcn == 16, RealSize == 0)
+        rec[off..off + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&64u32.to_le_bytes());
+        rec[off + 8] = 1; // non-resident
+        rec[off + 16..off + 24].copy_from_slice(&16i64.to_le_bytes()); // LowestVcn = 16
+        rec[off + 48..off + 56].copy_from_slice(&0u64.to_le_bytes());
+        off += 64;
+
+        rec[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let bytes_in_use = (off + 8) as u32;
+        rec[24..28].copy_from_slice(&bytes_in_use.to_le_bytes());
+
+        let mut out = Vec::new();
+        let outcome = parse_mft_record_checked(&mut rec, 99, 512, &mut out).expect("valid parse");
+        assert_eq!(outcome, MftRecordParseOutcome::Parsed { emitted: 1 });
+        assert_eq!(out[0].size, 123_456);
+
+        // Resident $DATA with val_off + val_len > attr_len must be rejected.
+        let mut bad_res = make_synthetic_mft_record("bad.bin", 5, 10, false);
+        let mut scan_off = u16::from_le_bytes([bad_res[20], bad_res[21]]) as usize;
+        let mut data_off = None;
+        while scan_off + 16 <= bad_res.len() {
+            let at = u32::from_le_bytes(bad_res[scan_off..scan_off + 4].try_into().unwrap());
+            if at == 0xFFFF_FFFF {
+                break;
+            }
+            if at == 0x80 {
+                data_off = Some(scan_off);
+                break;
+            }
+            scan_off +=
+                u32::from_le_bytes(bad_res[scan_off + 4..scan_off + 8].try_into().unwrap())
+                    as usize;
+        }
+        let d_off = data_off.expect("synthetic record has $DATA");
+        bad_res[d_off + 8] = 0; // resident
+        bad_res[d_off + 16..d_off + 20].copy_from_slice(&999u32.to_le_bytes());
+        bad_res[d_off + 20..d_off + 22].copy_from_slice(&24u16.to_le_bytes());
+        out.clear();
+        assert!(matches!(
+            parse_mft_record_checked(&mut bad_res, 100, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn issue81_apply_usa_fixup_rejects_short_usa_and_non_multiple_record_len() {
+        let mut rec = make_synthetic_mft_record("usa.txt", 5, 10, false);
+        // Short USA count (2 instead of 3 for 1024 / 512 + 1)
+        rec[6..8].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            apply_usa_fixup(&mut rec, 512),
+            Err(MftError::MalformedRecord { .. })
+        ));
+
+        // Non-multiple record length (768 bytes with 512-byte sectors)
+        let mut odd = vec![0u8; 768];
+        odd[0..4].copy_from_slice(b"FILE");
+        assert!(matches!(
+            apply_usa_fixup(&mut odd, 512),
+            Err(MftError::MalformedRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn issue81_invalid_volume_geometry_is_recoverable_and_access_denied_is_not() {
+        assert!(
+            MftError::InvalidVolumeGeometry {
+                drive: 'D',
+                details: "ReFS".to_owned(),
+            }
+            .is_recoverable()
+        );
+        assert!(!MftError::AccessDenied { drive: 'C' }.is_recoverable());
+    }
+
+    #[test]
+    fn issue81_usn_checkpoint_validation_rejects_future_wrapped_and_mismatched_journal() {
+        let live = UsnJournalCheckpoint {
+            journal_id: 42,
+            first_usn: 100,
+            next_usn: 500,
+        };
+        assert_eq!(validate_usn_checkpoint_against_live(&live, &live), Ok(()));
+        assert_eq!(
+            validate_usn_checkpoint_against_live(
+                &UsnJournalCheckpoint {
+                    journal_id: 42,
+                    first_usn: 0,
+                    next_usn: 100,
+                },
+                &live
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_usn_checkpoint_against_live(
+                &UsnJournalCheckpoint {
+                    journal_id: 42,
+                    first_usn: 0,
+                    next_usn: 501,
+                },
+                &live
+            ),
+            Err(UsnPollError::JournalWrapped)
+        );
+        assert_eq!(
+            validate_usn_checkpoint_against_live(
+                &UsnJournalCheckpoint {
+                    journal_id: 42,
+                    first_usn: 0,
+                    next_usn: 99,
+                },
+                &live
+            ),
+            Err(UsnPollError::JournalWrapped)
+        );
+        assert_eq!(
+            validate_usn_checkpoint_against_live(
+                &UsnJournalCheckpoint {
+                    journal_id: 99,
+                    first_usn: 100,
+                    next_usn: 200,
+                },
+                &live
+            ),
+            Err(UsnPollError::JournalIdMismatch)
+        );
     }
 }
