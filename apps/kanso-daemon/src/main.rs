@@ -815,9 +815,15 @@ fn entry_signature_hash(entries: &[TaskbarEntry]) -> u64 {
     for e in entries {
         e.id.hash(&mut hasher);
         e.tooltip.hash(&mut hasher);
+        e.icon_key.hash(&mut hasher);
         e.is_focused.hash(&mut hasher);
         e.is_minimized.hash(&mut hasher);
         e.windows.len().hash(&mut hasher);
+        for w in &e.windows {
+            w.hwnd.hash(&mut hasher);
+            w.is_focused.hash(&mut hasher);
+            w.is_minimized.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -3472,5 +3478,66 @@ mod tests {
         );
         assert_eq!(*trace.borrow(), vec![("apply", true, true)]);
         assert!(bar_hwnd_visible.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn issue65_entry_signature_hash_detects_per_window_hwnd_focus_minimize_and_icon_changes() {
+        let mk_win = |hwnd: isize, is_focused: bool, is_minimized: bool| kanso_win32::DesktopWindow {
+            hwnd,
+            pid: 100,
+            title: "PowerShell".to_owned(),
+            exe_path: "C:\\pwsh.exe".to_owned(),
+            exe_stem: "pwsh".to_owned(),
+            is_focused,
+            is_minimized,
+        };
+        let base_multi = vec![TaskbarEntry {
+            id: "exe:pwsh".to_owned(),
+            label: "Pwsh".to_owned(),
+            tooltip: "PowerShell".to_owned(),
+            icon_key: "C:\\pwsh.exe".to_owned(),
+            launch_path: None,
+            accent_hue: 210.0,
+            is_focused: true,
+            is_minimized: false,
+            windows: vec![mk_win(1001, true, false), mk_win(1002, false, false)],
+        }];
+        let h_base = entry_signature_hash(&base_multi);
+
+        // 1. Swapping focus between two identically titled windows must change the hash.
+        let mut swapped_focus = base_multi.clone();
+        swapped_focus[0].windows[0].is_focused = false;
+        swapped_focus[0].windows[1].is_focused = true;
+        assert_ne!(h_base, entry_signature_hash(&swapped_focus));
+
+        // 2. Minimizing one of two windows (while entry.is_minimized stays false) must change hash.
+        let mut one_minimized = base_multi.clone();
+        one_minimized[0].windows[1].is_minimized = true;
+        assert_ne!(h_base, entry_signature_hash(&one_minimized));
+
+        // 3. Changing entry.icon_key must change the hash.
+        let mut icon_changed = base_multi.clone();
+        icon_changed[0].icon_key = "C:\\alt\\pwsh.exe".to_owned();
+        assert_ne!(h_base, entry_signature_hash(&icon_changed));
+
+        // 4. Replacing a single window's HWND with identical id/title/count (e.g., Studio reopen)
+        // must change the hash so shared_entries never retains a destroyed HWND.
+        let studio_old = vec![TaskbarEntry {
+            id: "exe:kanso-daemon".to_owned(),
+            label: "Kanso Studio".to_owned(),
+            tooltip: "Kanso Studio".to_owned(),
+            icon_key: "kanso-studio".to_owned(),
+            launch_path: None,
+            accent_hue: 210.0,
+            is_focused: true,
+            is_minimized: false,
+            windows: vec![mk_win(5001, true, false)],
+        }];
+        let mut studio_new = studio_old.clone();
+        studio_new[0].windows[0].hwnd = 5002;
+        assert_ne!(
+            entry_signature_hash(&studio_old),
+            entry_signature_hash(&studio_new)
+        );
     }
 }
