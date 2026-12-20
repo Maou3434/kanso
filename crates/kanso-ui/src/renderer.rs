@@ -468,7 +468,7 @@ impl D2dOverlayRenderer {
             && let Some(ref mut gpu) = self.gpu
             && let Some(ref mut lg) = gpu.liquid_glass
         {
-            lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, w, h, bgra);
+            let _ = lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, w, h, bgra);
         }
         let stored: Vec<(String, u32, Vec<u8>)> = self
             .icon_recovery_store
@@ -675,6 +675,12 @@ impl D2dOverlayRenderer {
         if width == 0 || height == 0 || bgra.len() < needed {
             return;
         }
+        if let Some(ref mut gpu) = self.gpu
+            && let Some(ref mut lg) = gpu.liquid_glass
+            && !lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, width, height, bgra)
+        {
+            return;
+        }
         if let Some((ref mut prev_w, ref mut prev_h, ref mut buf)) = self.last_backdrop {
             *prev_w = width;
             *prev_h = height;
@@ -682,11 +688,6 @@ impl D2dOverlayRenderer {
             buf.extend_from_slice(&bgra[..needed]);
         } else {
             self.last_backdrop = Some((width, height, bgra[..needed].to_vec()));
-        }
-        if let Some(ref mut gpu) = self.gpu
-            && let Some(ref mut lg) = gpu.liquid_glass
-        {
-            lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, width, height, bgra);
         }
     }
 
@@ -984,13 +985,13 @@ impl D2dOverlayRenderer {
         if self.pill_scratch.is_empty() {
             return true;
         }
-        let Some(ref gpu) = self.gpu else {
+        let Some(ref mut gpu) = self.gpu else {
             return false;
         };
         let Some(ref rtv) = gpu.rtv else {
             return false;
         };
-        let Some(ref lg) = gpu.liquid_glass else {
+        let Some(ref mut lg) = gpu.liquid_glass else {
             return false;
         };
         lg.draw_pills(
@@ -1529,5 +1530,40 @@ mod tests {
             assert!((renderer.scale() - s).abs() < 1e-4);
             assert!(renderer.is_device_ready());
         }
+    }
+
+    #[test]
+    fn issue78_failed_backdrop_upload_preserves_last_backdrop_state() {
+        let win = crate::window::OverlayWindow::new_secondary(
+            "Kanso Backdrop Preserve Test",
+            -32_000,
+            -32_000,
+            160,
+            48,
+            1.0,
+            true,
+        )
+        .expect("secondary test window");
+        let mut renderer =
+            D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0).expect("renderer init");
+
+        let valid = vec![0x42u8; 64 * 16 * 4];
+        renderer.upload_backdrop_bgra(64, 16, &valid);
+        assert_eq!(
+            renderer.last_backdrop.as_ref().map(|(w, h, _)| (*w, *h)),
+            Some((64, 16))
+        );
+
+        // Oversized width (> 16384 D3D11 limit) must fail cleanly without overwriting `last_backdrop`.
+        let oversized = vec![0x99u8; 32_768 * 4];
+        renderer.upload_backdrop_bgra(32_768, 1, &oversized);
+        assert_eq!(
+            renderer.last_backdrop.as_ref().map(|(w, h, _)| (*w, *h)),
+            Some((64, 16))
+        );
+        assert_eq!(
+            renderer.last_backdrop.as_ref().map(|(_, _, b)| b[0]),
+            Some(0x42)
+        );
     }
 }

@@ -213,6 +213,9 @@ fn synthesize_fallback_bgra(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// D3D11 optical Liquid Glass shader pass sharing the renderer's `ID3D11Device`.
+///
+/// `!Send + !Sync` because `draw_pills` mutates the dynamic constant buffer and interacts with
+/// the non-thread-safe D3D11 immediate context.
 pub struct LiquidGlassPass {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -221,6 +224,7 @@ pub struct LiquidGlassPass {
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
     backdrop_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
 fn compile_hlsl(entry: &[u8], target: &[u8]) -> WinResult<ID3DBlob> {
@@ -328,16 +332,21 @@ impl LiquidGlassPass {
                 blend,
                 rasterizer,
                 backdrop_tex: None,
+                _not_send_sync: std::marker::PhantomData,
             }
         };
 
         // Pre-seed an ambient fallback strip so glass pills are never invisible before capture.
         let fallback = synthesize_fallback_bgra(64, 16);
-        this.upload_backdrop(device, ctx, 64, 16, &fallback);
+        let _ = this.upload_backdrop(device, ctx, 64, 16, &fallback);
         Ok(this)
     }
 
     /// Uploads raw top-down `BGRA8` desktop pixels into the D3D11 shader resource texture.
+    ///
+    /// Returns `true` if the upload succeeded. On failure, any previously valid backdrop texture
+    /// is left intact so transient VRAM pressure or oversized dimensions never poison live glass.
+    #[must_use]
     pub fn upload_backdrop(
         &mut self,
         device: &ID3D11Device,
@@ -345,15 +354,15 @@ impl LiquidGlassPass {
         width: u32,
         height: u32,
         bgra: &[u8],
-    ) {
+    ) -> bool {
         let Some(row_pitch) = width.checked_mul(4) else {
-            return;
+            return false;
         };
         let Some(needed) = (row_pitch as usize).checked_mul(height as usize) else {
-            return;
+            return false;
         };
         if width == 0 || height == 0 || bgra.len() < needed {
-            return;
+            return false;
         }
         let reuse = self
             .backdrop_tex
@@ -363,10 +372,6 @@ impl LiquidGlassPass {
         // SAFETY: Creating or updating our single reusable BGRA8 desktop strip texture.
         unsafe {
             if !reuse {
-                // Drop any previously cached mismatched-dimension texture before attempting
-                // recreation so a failed CreateTexture2D/CreateShaderResourceView can NEVER
-                // fall through into `UpdateSubresource` with a stale texture size.
-                self.backdrop_tex = None;
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
@@ -383,22 +388,28 @@ impl LiquidGlassPass {
                     MiscFlags: 0,
                 };
                 let mut tex: Option<ID3D11Texture2D> = None;
-                if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok()
-                    && let Some(tex) = tex
-                {
-                    let mut srv: Option<ID3D11ShaderResourceView> = None;
-                    if device
-                        .CreateShaderResourceView(&tex, None, Some(&mut srv))
-                        .is_ok()
-                        && let Some(srv) = srv
-                    {
-                        self.backdrop_tex = Some((width, height, tex, srv));
-                    }
+                if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                    return false;
                 }
+                let Some(tex) = tex else {
+                    return false;
+                };
+                let mut srv: Option<ID3D11ShaderResourceView> = None;
+                if device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                    .is_err()
+                {
+                    return false;
+                }
+                let Some(srv) = srv else {
+                    return false;
+                };
+                // Replace the live texture ONLY after both texture and SRV creation succeeded.
+                self.backdrop_tex = Some((width, height, tex, srv));
             }
             if let Some((tex_w, tex_h, ref tex, _)) = self.backdrop_tex {
                 if tex_w != width || tex_h != height {
-                    return;
+                    return false;
                 }
                 ctx.UpdateSubresource(
                     tex,
@@ -408,14 +419,16 @@ impl LiquidGlassPass {
                     row_pitch,
                     0,
                 );
+                return true;
             }
         }
+        false
     }
 
     /// Draws all Liquid Glass islands directly onto `rtv`. Returns `true` if pills were rendered.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_pills(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         rtv: &ID3D11RenderTargetView,
         width_px: u32,
@@ -632,18 +645,54 @@ mod tests {
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
 
         // Invalid/zero/truncated backdrop uploads must be ignored cleanly without clearing fallback.
-        pass.upload_backdrop(&dev, &ctx, 0, 32, &[0u8; 64]);
-        pass.upload_backdrop(&dev, &ctx, 32, 0, &[0u8; 64]);
-        pass.upload_backdrop(&dev, &ctx, 32, 32, &[0u8; 16]);
+        assert!(!pass.upload_backdrop(&dev, &ctx, 0, 32, &[0u8; 64]));
+        assert!(!pass.upload_backdrop(&dev, &ctx, 32, 0, &[0u8; 64]));
+        assert!(!pass.upload_backdrop(&dev, &ctx, 32, 32, &[0u8; 16]));
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
 
         // Valid backdrop upload enables drawing (empty pills, zero opacity, nominal, and offscreen).
         let bgra = vec![0x80u8; 64 * 32 * 4];
-        pass.upload_backdrop(&dev, &ctx, 64, 32, &bgra);
+        assert!(pass.upload_backdrop(&dev, &ctx, 64, 32, &bgra));
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[]));
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 0.0, &[pill]));
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
         let offscreen = (Rect::new(-500.0, -500.0, 40.0, 40.0), 8.0, pill.2);
         assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[offscreen]));
+
+        // Failed oversized texture creation (> 16384 max D3D11 dimension) must preserve prior
+        // valid backdrop texture instead of poisoning `backdrop_tex` to None.
+        let oversized = vec![0u8; 32_768 * 4];
+        assert!(!pass.upload_backdrop(&dev, &ctx, 32_768, 1, &oversized));
+        assert_eq!(
+            pass.backdrop_tex.as_ref().map(|(w, h, _, _)| (*w, *h)),
+            Some((64, 32))
+        );
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
+    }
+
+    #[test]
+    fn issue78_liquid_glass_pass_is_neither_send_nor_sync() {
+        struct NotSend<T>(std::marker::PhantomData<T>);
+        impl<T: Send> NotSend<T> {
+            const IS_SEND: bool = true;
+        }
+        trait DefaultNotSend {
+            const IS_SEND: bool = false;
+        }
+        impl<T> DefaultNotSend for NotSend<T> {}
+
+        struct NotSync<T>(std::marker::PhantomData<T>);
+        impl<T: Sync> NotSync<T> {
+            const IS_SYNC: bool = true;
+        }
+        trait DefaultNotSync {
+            const IS_SYNC: bool = false;
+        }
+        impl<T> DefaultNotSync for NotSync<T> {}
+
+        assert!(NotSend::<u32>::IS_SEND);
+        assert!(NotSync::<u32>::IS_SYNC);
+        assert!(!NotSend::<LiquidGlassPass>::IS_SEND);
+        assert!(!NotSync::<LiquidGlassPass>::IS_SYNC);
     }
 }
