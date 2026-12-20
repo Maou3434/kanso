@@ -1055,7 +1055,13 @@ mod win_imp {
         instance_mutex_name: &str,
         on_recover: F,
     ) -> WatchdogOutcome {
-        if parent_pid == 0 || clean_event_name.is_empty() || instance_mutex_name.is_empty() {
+        if parent_pid == 0
+            || parent_pid == std::process::id()
+            || clean_event_name.is_empty()
+            || clean_event_name.contains('\0')
+            || instance_mutex_name.is_empty()
+            || instance_mutex_name.contains('\0')
+        {
             return WatchdogOutcome::InvalidConfiguration;
         }
 

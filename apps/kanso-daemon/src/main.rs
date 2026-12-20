@@ -1443,6 +1443,8 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
     items
 }
 
+const WATCHDOG_CLEAN_EVENT_PREFIX: &str = "Local\\KansoDaemonCleanExit_";
+
 #[derive(Clone, Debug, PartialEq)]
 struct ParsedCliArgs {
     config: ReplacementTaskbarConfig,
@@ -1450,7 +1452,16 @@ struct ParsedCliArgs {
     no_notch: bool,
     no_watchdog: bool,
     open_studio: bool,
+    watchdog_requested: bool,
     watchdog: Option<(u32, String)>,
+}
+
+fn is_valid_watchdog_args(pid: u32, event_name: &str, self_pid: u32) -> bool {
+    pid > 0
+        && pid != self_pid
+        && !event_name.contains('\0')
+        && event_name.starts_with(WATCHDOG_CLEAN_EVENT_PREFIX)
+        && event_name.len() > WATCHDOG_CLEAN_EVENT_PREFIX.len()
 }
 
 fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs {
@@ -1459,6 +1470,7 @@ fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs 
     let mut no_notch = false;
     let mut no_watchdog = false;
     let mut open_studio = false;
+    let mut watchdog_requested = false;
     let mut watchdog: Option<(u32, String)> = None;
     let list: Vec<&'a str> = args.into_iter().collect();
     let mut i = 0usize;
@@ -1468,14 +1480,21 @@ fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs 
             "--no-notch" => no_notch = true,
             "--no-watchdog" => no_watchdog = true,
             "--settings" => open_studio = true,
-            "--watchdog" if i + 2 < list.len() => {
-                if let Ok(pid) = list[i + 1].parse::<u32>()
-                    && pid > 0
-                    && !list[i + 2].is_empty()
-                {
-                    watchdog = Some((pid, list[i + 2].to_owned()));
+            "--watchdog" => {
+                watchdog_requested = true;
+                if i + 2 < list.len() {
+                    if let Ok(pid) = list[i + 1].parse::<u32>()
+                        && is_valid_watchdog_args(pid, list[i + 2], std::process::id())
+                    {
+                        watchdog = Some((pid, list[i + 2].to_owned()));
+                    } else {
+                        watchdog = None;
+                    }
+                    i += 2;
+                } else {
+                    watchdog = None;
+                    i = list.len();
                 }
-                i += 2;
             }
             "--auto-hide" => cfg.auto_hide = true,
             "--show-in-screenshots" => cfg.hide_in_screenshots = false,
@@ -1517,6 +1536,7 @@ fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs 
         no_notch,
         no_watchdog,
         open_studio,
+        watchdog_requested,
         watchdog,
     }
 }
@@ -1530,7 +1550,7 @@ fn spawn_recovery_watchdog() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let event_name = format!("Local\\KansoDaemonCleanExit_{pid}_{nonce}");
+    let event_name = format!("{WATCHDOG_CLEAN_EVENT_PREFIX}{pid}_{nonce}");
     let Some(signal) = shell::CleanExitSignal::create(&event_name) else {
         return;
     };
@@ -1563,7 +1583,11 @@ fn main() {
     // or any monitor/cursor/work-area query so HiDPI displays always use physical pixels.
     shell::init_dpi_awareness();
 
-    if let Some((parent_pid, clean_event_name)) = cli.watchdog {
+    if cli.watchdog_requested {
+        let Some((parent_pid, clean_event_name)) = cli.watchdog else {
+            eprintln!("Invalid --watchdog arguments.");
+            std::process::exit(2);
+        };
         let _ = shell::run_watchdog_wait(
             parent_pid,
             &clean_event_name,
@@ -3145,20 +3169,36 @@ mod tests {
 
     #[test]
     fn issue20_watchdog_cli_flags_parse_safely_and_reject_zero_pid() {
-        let valid = parse_cli_args(["--watchdog", "4242", "Local\\KansoClean_4242"]);
-        assert_eq!(
-            valid.watchdog,
-            Some((4242, "Local\\KansoClean_4242".to_owned()))
-        );
+        let non_self_pid = std::process::id().wrapping_add(1).max(1);
+        let non_self_str = non_self_pid.to_string();
+        let valid_ev = format!("{WATCHDOG_CLEAN_EVENT_PREFIX}{non_self_pid}_1");
+        let valid = parse_cli_args(["--watchdog", &non_self_str, &valid_ev]);
+        assert!(valid.watchdog_requested);
+        assert_eq!(valid.watchdog, Some((non_self_pid, valid_ev)));
         assert!(!valid.restore);
         assert!(!valid.no_watchdog);
 
-        // Zero PID or missing event name must be rejected cleanly.
-        assert_eq!(
-            parse_cli_args(["--watchdog", "0", "Local\\Bad"]).watchdog,
-            None
-        );
-        assert_eq!(parse_cli_args(["--watchdog", "1234"]).watchdog, None);
+        // Malformed invocations must fail closed (`watchdog_requested == true`, `watchdog == None`)
+        // so `--watchdog` never falls through into normal daemon startup.
+        let self_pid_str = std::process::id().to_string();
+        let invalid_cases: Vec<Vec<&str>> = vec![
+            vec!["--watchdog"],
+            vec!["--watchdog", &non_self_str],
+            vec!["--watchdog", "0", "Local\\KansoDaemonCleanExit_0_1"],
+            vec!["--watchdog", &self_pid_str, "Local\\KansoDaemonCleanExit_self_1"],
+            vec!["--watchdog", &non_self_str, "Local\\KansoClean_4242"],
+            vec!["--watchdog", &non_self_str, "Global\\KansoDaemonCleanExit_4242_1"],
+            vec!["--watchdog", &non_self_str, "Local\\KansoDaemonCleanExit_"],
+            vec!["--watchdog", &non_self_str, "Local\\KansoDaemonCleanExit_4242\0bad"],
+        ];
+        for args in invalid_cases {
+            let parsed = parse_cli_args(args.iter().copied());
+            assert!(
+                parsed.watchdog_requested,
+                "expected watchdog_requested=true for {args:?}"
+            );
+            assert_eq!(parsed.watchdog, None, "expected rejection for {args:?}");
+        }
         assert!(parse_cli_args(["--no-watchdog"]).no_watchdog);
     }
 

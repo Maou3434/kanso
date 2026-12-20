@@ -381,12 +381,25 @@ fn concurrent_watchdogs_on_forced_termination_never_double_restore_or_race() {
 #[test]
 fn watchdog_skips_recovery_when_clean_event_is_missing_after_fast_exit() {
     let (event_name, mutex_name, _ready_path, _marker_path) = unique_test_names("missing_ev");
+    let non_self_pid = std::process::id().wrapping_add(1).max(1);
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&recoveries);
+    let outcome = run_watchdog_wait(non_self_pid, &event_name, &mutex_name, move || {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(outcome, WatchdogOutcome::ParentExitedCleanly);
+    assert_eq!(recoveries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn watchdog_rejects_self_pid_as_invalid_configuration() {
+    let (event_name, mutex_name, _ready_path, _marker_path) = unique_test_names("self_pid");
     let recoveries = Arc::new(AtomicUsize::new(0));
     let count_clone = Arc::clone(&recoveries);
     let outcome = run_watchdog_wait(std::process::id(), &event_name, &mutex_name, move || {
         count_clone.fetch_add(1, Ordering::SeqCst);
     });
-    assert_eq!(outcome, WatchdogOutcome::ParentExitedCleanly);
+    assert_eq!(outcome, WatchdogOutcome::InvalidConfiguration);
     assert_eq!(recoveries.load(Ordering::SeqCst), 0);
 }
 
