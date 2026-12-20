@@ -649,6 +649,9 @@ pub fn merge_taskbar_entries(
                     matched.push(win.clone());
                 }
             }
+            // Keep per-entry window ordering deterministic regardless of EnumWindows Z-order so
+            // multi-window cycling visits every window instead of ping-ponging the top two.
+            matched.sort_unstable_by_key(|w| w.hwnd);
             let is_focused = matched.iter().any(|w| w.is_focused);
             let is_minimized = !matched.is_empty() && matched.iter().all(|w| w.is_minimized);
             let tooltip = matched
@@ -708,7 +711,12 @@ pub fn merge_taskbar_entries(
         }
     }
 
-    for (key, wins) in groups {
+    // Keep unpinned group order and intra-group window order deterministic regardless of
+    // EnumWindows Z-order so Alt-Tab never shuffles taskbar tiles or breaks cycling.
+    groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    for (key, mut wins) in groups {
+        wins.sort_unstable_by_key(|w| w.hwnd);
         let primary = &wins[0];
         let is_focused = wins.iter().any(|w| w.is_focused);
         let is_minimized = wins.iter().all(|w| w.is_minimized);

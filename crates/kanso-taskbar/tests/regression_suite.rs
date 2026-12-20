@@ -385,3 +385,94 @@ fn entry_activation_and_shortcut_labels_exhaustive() {
         assert_eq!(shortcut_label_for_index(idx), exp);
     }
 }
+
+#[test]
+fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows() {
+    let pinned = vec![PinnedShortcut {
+        name: "Notepad".to_owned(),
+        lnk_path: "C:\\Pins\\Notepad.lnk".to_owned(),
+        target_exe_stem: Some("notepad".to_owned()),
+    }];
+
+    // 1. All 6 permutations of 3 windows yield identical ordered `windows` vecs for both
+    //    pinned and unpinned entries.
+    let perms = [
+        [100, 200, 300],
+        [100, 300, 200],
+        [200, 100, 300],
+        [200, 300, 100],
+        [300, 100, 200],
+        [300, 200, 100],
+    ];
+    for p in perms {
+        let wins: Vec<_> = p
+            .iter()
+            .map(|&h| mk_win(h, &format!("Doc {h}"), "notepad", false, false))
+            .collect();
+        let pinned_merged = merge_taskbar_entries(&pinned, &wins, true);
+        let pinned_hwnds: Vec<isize> = pinned_merged[0].windows.iter().map(|w| w.hwnd).collect();
+        assert_eq!(pinned_hwnds, vec![100, 200, 300]);
+
+        let unpinned_merged = merge_taskbar_entries(&[], &wins, false);
+        let unpinned_hwnds: Vec<isize> = unpinned_merged[0].windows.iter().map(|w| w.hwnd).collect();
+        assert_eq!(unpinned_hwnds, vec![100, 200, 300]);
+    }
+
+    // 2. Simulated EnumWindows Z-order promotion cycles through all 3 windows (100 -> 200 -> 300 -> 100).
+    let poll1 = merge_taskbar_entries(
+        &pinned,
+        &[
+            mk_win(100, "W1", "notepad", true, false),
+            mk_win(200, "W2", "notepad", false, false),
+            mk_win(300, "W3", "notepad", false, false),
+        ],
+        true,
+    );
+    assert_eq!(resolve_entry_activation(&poll1[0], false), EntryAction::Focus(200));
+
+    let poll2 = merge_taskbar_entries(
+        &pinned,
+        &[
+            mk_win(200, "W2", "notepad", true, false),
+            mk_win(100, "W1", "notepad", false, false),
+            mk_win(300, "W3", "notepad", false, false),
+        ],
+        true,
+    );
+    assert_eq!(resolve_entry_activation(&poll2[0], false), EntryAction::Focus(300));
+
+    let poll3 = merge_taskbar_entries(
+        &pinned,
+        &[
+            mk_win(300, "W3", "notepad", true, false),
+            mk_win(200, "W2", "notepad", false, false),
+            mk_win(100, "W1", "notepad", false, false),
+        ],
+        true,
+    );
+    assert_eq!(resolve_entry_activation(&poll3[0], false), EntryAction::Focus(100));
+
+    // 3. Unpinned app groups stay in deterministic order regardless of which window is on top.
+    let order_a = merge_taskbar_entries(
+        &[],
+        &[
+            mk_win(1, "Alpha", "alpha", true, false),
+            mk_win(2, "Beta", "beta", false, false),
+            mk_win(3, "Gamma", "gamma", false, false),
+        ],
+        false,
+    );
+    let order_b = merge_taskbar_entries(
+        &[],
+        &[
+            mk_win(3, "Gamma", "gamma", true, false),
+            mk_win(2, "Beta", "beta", false, false),
+            mk_win(1, "Alpha", "alpha", false, false),
+        ],
+        false,
+    );
+    let ids_a: Vec<&str> = order_a.iter().map(|e| e.id.as_str()).collect();
+    let ids_b: Vec<&str> = order_b.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids_a, vec!["exe:alpha", "exe:beta", "exe:gamma"]);
+    assert_eq!(ids_a, ids_b);
+}
