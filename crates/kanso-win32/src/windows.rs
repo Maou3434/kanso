@@ -333,7 +333,8 @@ mod win_imp {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+        SelectObject,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx,
@@ -771,9 +772,13 @@ mod win_imp {
         hbitmap_to_rgba64(hbm_guard.0)
     }
 
-    fn render_hicon_dib(hicon: HICON, size: i32, bg_color_u32: u32) -> Option<Vec<u8>> {
+    pub(super) fn render_hicon_dib(hicon: HICON, size: i32, bg_color_u32: u32) -> Option<Vec<u8>> {
+        let px_count = usize::try_from(size)
+            .ok()
+            .filter(|&s| s > 0)
+            .and_then(|s| s.checked_mul(s))?;
         // SAFETY: Creates a temporary memory DC + 32-bit top-down DIB section, draws `hicon`,
-        // copies bytes out, and frees every GDI handle before returning.
+        // flushes GDI, copies bytes out, and frees every GDI handle before returning.
         unsafe {
             let hdc = CreateCompatibleDC(null_mut());
             if hdc.is_null() {
@@ -812,12 +817,27 @@ mod win_imp {
                 return None;
             }
             let prev = SelectObject(hdc, hbm);
-            let px_count = (size * size) as usize;
-            let buf_u32 = std::slice::from_raw_parts_mut(bits.cast::<u32>(), px_count);
-            buf_u32.fill(bg_color_u32);
+            // HGDI_ERROR is (-1isize) as HGDIOBJ; null also indicates SelectObject failure.
+            if prev.is_null() || prev == (-1isize as HGDIOBJ) {
+                DeleteObject(hbm);
+                DeleteDC(hdc);
+                return None;
+            }
+            // SAFETY: `CreateDIBSection` allocated `px_count * 4` bytes of 4-byte-aligned 32bpp DIB
+            // memory at `bits`. This temporary `&mut [u32]` ends immediately after `.fill(...)` so
+            // no Rust mutable reference aliases `bits` while GDI draws into `hdc`.
+            std::slice::from_raw_parts_mut(bits.cast::<u32>(), px_count).fill(bg_color_u32);
 
             let ok = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, null_mut(), DI_NORMAL);
-            let copied = buf_u32.to_vec();
+            // Flush batched GDI operations before reading DIB backing memory (MSDN contract).
+            let _ = GdiFlush();
+            let copied = if ok != 0 {
+                // SAFETY: `DrawIconEx` finished and `GdiFlush` synchronized GDI writes; `hbm`
+                // stays selected and alive until `.to_vec()` finishes reading `px_count` pixels.
+                std::slice::from_raw_parts(bits.cast::<u32>(), px_count).to_vec()
+            } else {
+                Vec::new()
+            };
             SelectObject(hdc, prev);
             DeleteObject(hbm);
             DeleteDC(hdc);
@@ -1228,6 +1248,76 @@ mod tests {
             let rgba = rgba.expect("expected WM_GETICON RGBA for kanso-daemon");
             assert_eq!(rgba.len(), (ICON_EXPORT_SIZE * ICON_EXPORT_SIZE * 4) as usize);
             assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+        }
+
+        #[test]
+        fn issue60_render_hicon_dib_draws_valid_pixels_and_rejects_invalid_size() {
+            // SAFETY: Creating a solid colored 16×16 32bpp DIB-backed HICON
+            // (`BGRA = [0x11, 0x88, 0xEE, 0xFF]`) and destroying it before the test returns.
+            let hicon: HICON = unsafe {
+                use windows_sys::Win32::Graphics::Gdi::{
+                    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
+                };
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: 16,
+                        biHeight: -16,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [std::mem::zeroed(); 1],
+                };
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                let color_bm = CreateDIBSection(
+                    null_mut(),
+                    &raw const bmi,
+                    DIB_RGB_COLORS,
+                    &raw mut bits,
+                    null_mut(),
+                    0,
+                );
+                assert!(!color_bm.is_null() && !bits.is_null());
+                let dst = std::slice::from_raw_parts_mut(bits.cast::<u32>(), 16 * 16);
+                dst.fill(0xFF_EE_88_11);
+                let mask_bits = [0u8; 32];
+                let mask_bm = CreateBitmap(16, 16, 1, 1, mask_bits.as_ptr().cast());
+                let info = ICONINFO {
+                    fIcon: 1,
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: mask_bm,
+                    hbmColor: color_bm,
+                };
+                let icon = CreateIconIndirect(&raw const info);
+                let _ = DeleteObject(color_bm);
+                let _ = DeleteObject(mask_bm);
+                assert!(!icon.is_null());
+                icon
+            };
+
+            assert!(super::super::win_imp::render_hicon_dib(hicon, 0, 0).is_none());
+            assert!(super::super::win_imp::render_hicon_dib(hicon, -16, 0).is_none());
+            assert!(super::super::win_imp::render_hicon_dib(hicon, i32::MAX, 0).is_none());
+
+            let rgba = super::super::win_imp::render_hicon_dib(hicon, 16, 0x0000_0000)
+                .expect("expected rendered DIB pixels for valid HICON");
+
+            // SAFETY: `hicon` was created via `CreateIconIndirect` above and is owned by this test.
+            unsafe {
+                let _ = DestroyIcon(hicon);
+            }
+
+            assert_eq!(rgba.len(), 16 * 16 * 4);
+            // Center pixel must match drawn RGB/alpha (not folded back to bg_color_u32 = 0).
+            let center = (8 * 16 + 8) * 4;
+            assert_eq!(&rgba[center..center + 4], &[0xEE, 0x88, 0x11, 0xFF]);
         }
     }
 }
