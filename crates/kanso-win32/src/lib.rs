@@ -8,6 +8,7 @@
 //! - [`telemetry`]: real-time CPU, RAM, Battery, Clock, and Date sampling
 
 pub mod actions;
+pub mod audio;
 pub mod backdrop;
 pub mod fs_crawl;
 pub mod hotkeys;
@@ -18,6 +19,7 @@ pub mod shell;
 pub mod telemetry;
 pub mod windows;
 
+pub use audio::{MasterAudioState, read_master_audio_state, set_master_volume_scalar};
 pub use backdrop::{DesktopStripCapturer, bgra_has_non_black};
 pub use fs_crawl::{
     CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,

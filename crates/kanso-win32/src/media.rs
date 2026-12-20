@@ -22,6 +22,8 @@ pub struct MediaSnapshot {
     pub app_name: String,
     pub is_playing: bool,
     pub has_session: bool,
+    /// Decoded `64 × 64` RGBA album art thumbnail (present only when track artwork is available).
+    pub thumbnail_rgba: Option<Vec<u8>>,
 }
 
 /// Formats common Windows AppUserModelIDs (Spotify, Chrome, Edge, Apple Music, VLC, Media Player)
@@ -107,6 +109,10 @@ macro_rules! wait_async_op {
 pub struct MediaSessionPoller {
     #[cfg(target_os = "windows")]
     manager: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager>,
+    #[cfg(target_os = "windows")]
+    cached_art_key: Option<(String, String)>,
+    #[cfg(target_os = "windows")]
+    cached_art_rgba: Option<Vec<u8>>,
 }
 
 impl Default for MediaSessionPoller {
@@ -121,6 +127,10 @@ impl MediaSessionPoller {
         Self {
             #[cfg(target_os = "windows")]
             manager: None,
+            #[cfg(target_os = "windows")]
+            cached_art_key: None,
+            #[cfg(target_os = "windows")]
+            cached_art_rgba: None,
         }
     }
 
@@ -171,7 +181,9 @@ impl MediaSessionPoller {
                 .map(|s| friendly_media_app_name(&s.to_string()))
                 .unwrap_or_else(|| "Media".to_owned());
 
-            let (title, artist) = wait_async_op!(session.TryGetMediaPropertiesAsync())
+            let props_opt = wait_async_op!(session.TryGetMediaPropertiesAsync());
+            let (title, artist) = props_opt
+                .as_ref()
                 .map(|props| {
                     let t = props.Title().map(|s| s.to_string()).unwrap_or_default();
                     let a = props.Artist().map(|s| s.to_string()).unwrap_or_default();
@@ -179,12 +191,25 @@ impl MediaSessionPoller {
                 })
                 .unwrap_or_default();
 
+            let art_key = if title.is_empty() {
+                None
+            } else {
+                Some((title.clone(), artist.clone()))
+            };
+            if art_key != self.cached_art_key {
+                self.cached_art_key = art_key;
+                self.cached_art_rgba = props_opt
+                    .as_ref()
+                    .and_then(decode_gsmtc_thumbnail_rgba);
+            }
+
             MediaSnapshot {
                 title,
                 artist,
                 app_name,
                 is_playing,
                 has_session: true,
+                thumbnail_rgba: self.cached_art_rgba.clone(),
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -221,6 +246,70 @@ impl MediaSessionPoller {
                 MediaCommand::Prev => actions::media_prev(),
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decode_gsmtc_thumbnail_rgba(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::DataReader;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = wait_async_op!(thumb_ref.OpenReadAsync())?;
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > 2 * 1024 * 1024 {
+        return None;
+    }
+    let size = size_u64 as u32;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = wait_async_op!(reader.LoadAsync(size))?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut raw = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut raw).ok()?;
+
+    const ART_SIZE: u32 = crate::windows::ICON_EXPORT_SIZE;
+    // SAFETY: Decoding an in-memory image buffer via WIC into a `64 × 64` RGBA pixel buffer.
+    unsafe {
+        let mem_stream = SHCreateMemStream(Some(&raw))?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(
+                &mem_stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, ART_SIZE, ART_SIZE, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let stride = ART_SIZE * 4;
+        let mut rgba = vec![0u8; (stride * ART_SIZE) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut rgba).ok()?;
+        Some(rgba)
     }
 }
 
