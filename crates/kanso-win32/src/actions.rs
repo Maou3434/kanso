@@ -116,6 +116,38 @@ pub fn toggle_volume_mute() {
     }
 }
 
+/// Decreases master system volume (`VK_VOLUME_DOWN`).
+pub fn volume_down() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xAE);
+    }
+}
+
+/// Increases master system volume (`VK_VOLUME_UP`).
+pub fn volume_up() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_single_vk(0xAF);
+    }
+}
+
+/// Opens a Windows Settings page (`ms-settings:...` URI) via `ShellExecuteW` without touching the registry.
+pub fn open_settings_uri(uri: &str) {
+    if !uri.starts_with("ms-settings:") {
+        return;
+    }
+    launch_shortcut(uri);
+}
+
+/// Opens the native Windows Project / Display Switch flyout (`Win + P`).
+pub fn open_project_flyout() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x50)); // 'P'
+    }
+}
+
 /// Opens Windows Quick Settings (`Win + A`).
 pub fn open_quick_settings() {
     #[cfg(target_os = "windows")]
