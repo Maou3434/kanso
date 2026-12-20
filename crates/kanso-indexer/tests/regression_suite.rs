@@ -1,4 +1,26 @@
 use std::fs;
+use std::path::{Path, PathBuf};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 use kanso_indexer::{
     ExtensionInterner, FileIndex, MmapSnapshotView, SearchMode, SearchSession, SortOrder,
@@ -9,11 +31,10 @@ use kanso_win32::{NTFS_ROOT_RECORD_ID, RawFileRecord, UsnChangeEvent, UsnChangeK
 
 #[test]
 fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
-    let pid = std::process::id();
-    let root = std::env::temp_dir().join(format!("kanso_idx_tree_{pid}"));
-    let snap_dir = std::env::temp_dir().join(format!("kanso_idx_snap_{pid}"));
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&snap_dir);
+    let root_guard = TempDirGuard::new("kanso_idx_tree");
+    let snap_guard = TempDirGuard::new("kanso_idx_snap");
+    let root = root_guard.path();
+    let snap_dir = snap_guard.path();
 
     fs::create_dir_all(root.join("src")).expect("mkdir src");
     fs::create_dir_all(root.join("docs")).expect("mkdir docs");
@@ -83,16 +104,12 @@ fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
     let rep_load = s_loaded.search(&loaded, "config", SearchMode::Auto, SortOrder::Relevance, 10, None);
     assert_eq!(rep_orig.total_matches, rep_load.total_matches);
     assert_eq!(rep_orig.results, rep_load.results);
-
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&snap_dir);
 }
 
 #[test]
 fn snapshot_rejects_corrupt_magic_version_checksum_and_truncation() {
-    let dir = std::env::temp_dir().join(format!("kanso_idx_corrupt_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir_guard = TempDirGuard::new("kanso_idx_corrupt");
+    let dir = dir_guard.path();
 
     let valid_path = dir.join("valid.bin");
     let idx = FileIndex::generate_synthetic(256);
@@ -114,19 +131,32 @@ fn snapshot_rejects_corrupt_magic_version_checksum_and_truncation() {
     fs::write(&p_ver, &bad_ver).unwrap();
     assert!(load_snapshot_mmap(&p_ver).is_err());
 
-    // 3. Payload corruption -> blake3 checksum mismatch
-    let mut bad_crc = raw.clone();
-    bad_crc[80] ^= 0xFF;
-    let p_crc = dir.join("bad_crc.bin");
-    fs::write(&p_crc, &bad_crc).unwrap();
-    assert!(load_snapshot_mmap(&p_crc).is_err());
+    // 3a. Header digest corruption (bytes 64..96 hold the stored blake3 digest)
+    let mut bad_digest = raw.clone();
+    bad_digest[80] ^= 0xFF;
+    let p_digest = dir.join("bad_digest.bin");
+    fs::write(&p_digest, &bad_digest).unwrap();
+    assert!(load_snapshot_mmap(&p_digest).is_err());
+
+    // 3b. Payload start corruption (payload starts at byte 96 in KIDX v2)
+    let mut bad_payload_head = raw.clone();
+    bad_payload_head[96] ^= 0xFF;
+    let p_payload_head = dir.join("bad_payload_head.bin");
+    fs::write(&p_payload_head, &bad_payload_head).unwrap();
+    assert!(load_snapshot_mmap(&p_payload_head).is_err());
+
+    // 3c. Payload tail corruption
+    let mut bad_payload_tail = raw.clone();
+    let last = bad_payload_tail.len() - 1;
+    bad_payload_tail[last] ^= 0xFF;
+    let p_payload_tail = dir.join("bad_payload_tail.bin");
+    fs::write(&p_payload_tail, &bad_payload_tail).unwrap();
+    assert!(load_snapshot_mmap(&p_payload_tail).is_err());
 
     // 4. Truncated snapshot
     let p_trunc = dir.join("trunc.bin");
     fs::write(&p_trunc, &raw[..48]).unwrap();
     assert!(load_snapshot_mmap(&p_trunc).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -536,7 +566,8 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
     assert_eq!(hit_b.results[0].name, "completely_different.txt");
 
     // FsMetadataProvider reads live file size & mtime and errors cleanly on missing paths.
-    let tmp = std::env::temp_dir().join(format!("kanso_fs_meta_{}.tmp", std::process::id()));
+    let tmp_dir = TempDirGuard::new("kanso_fs_meta");
+    let tmp = tmp_dir.path().join("sample.tmp");
     fs::write(&tmp, b"hello metadata").expect("write tmp");
     let provider = FsMetadataProvider;
     let meta = provider
@@ -544,7 +575,6 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
         .expect("fetch live metadata");
     assert_eq!(meta.size, 14);
     assert!(meta.mtime_unix_secs > 0);
-    let _ = fs::remove_file(&tmp);
     assert!(provider.fetch_metadata("C:\\kanso_nonexistent_path_xyz_999.bin").is_err());
 }
 
@@ -611,7 +641,8 @@ fn tombstone_compaction_root_protection_idempotent_usn_and_oom_snapshot_rejectio
     assert_eq!(idx.len(), 2);
 
     // Crafted 136-byte snapshot header claiming entry_count = u32::MAX must be rejected without OOM.
-    let oom_path = std::env::temp_dir().join(format!("kanso_oom_snap_{}.bin", std::process::id()));
+    let oom_dir = TempDirGuard::new("kanso_oom_snap");
+    let oom_path = oom_dir.path().join("oom.bin");
     let mut header = vec![0u8; 136];
     header[0..8].copy_from_slice(b"KANSOIDX");
     header[8..12].copy_from_slice(&3u32.to_le_bytes()); // version
@@ -619,5 +650,4 @@ fn tombstone_compaction_root_protection_idempotent_usn_and_oom_snapshot_rejectio
     fs::write(&oom_path, &header).expect("write crafted header");
     assert!(MmapSnapshotView::open(&oom_path).is_err());
     assert!(load_snapshot_mmap(&oom_path).is_err());
-    let _ = fs::remove_file(&oom_path);
 }

@@ -1,5 +1,27 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 use kanso_win32::mft::{apply_usa_fixup, ntfs_filetime_to_unix_secs, parse_data_runlist, parse_mft_record};
 use kanso_win32::windows::extract_exe_stem_from_lnk_bytes;
@@ -12,8 +34,8 @@ use kanso_win32::{
 
 #[test]
 fn parallel_crawler_consistency_and_error_handling() {
-    let root = std::env::temp_dir().join(format!("kanso_crawl_reg_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let guard = TempDirGuard::new("kanso_crawl_reg");
+    let root = guard.path();
     std::fs::create_dir_all(root.join("src").join("nested")).expect("mkdir nested");
     std::fs::create_dir_all(root.join("Docs")).expect("mkdir Docs");
 
@@ -22,8 +44,8 @@ fn parallel_crawler_consistency_and_error_handling() {
     std::fs::write(root.join("src").join("nested").join("empty.bin"), b"").expect("write empty");
     std::fs::write(root.join("Docs").join("README.md"), "# Demo\n").expect("write md");
 
-    let t1 = crawl_directory_parallel(&root, 1).expect("single-thread crawl");
-    let t4 = crawl_directory_parallel(&root, 4).expect("4-thread crawl");
+    let t1 = crawl_directory_parallel(root, 1).expect("single-thread crawl");
+    let t4 = crawl_directory_parallel(root, 4).expect("4-thread crawl");
 
     let mut names1: Vec<&str> = t1.entries.iter().map(|e| e.name.as_str()).collect();
     let mut names4: Vec<&str> = t4.entries.iter().map(|e| e.name.as_str()).collect();
@@ -38,55 +60,78 @@ fn parallel_crawler_consistency_and_error_handling() {
 
     let missing = root.join("does_not_exist_12345");
     assert!(crawl_directory_parallel(&missing, 2).is_err());
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn directory_watcher_live_iocp_create_modify_rename_delete() {
-    let root = std::env::temp_dir().join(format!("kanso_iocp_reg_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("mkdir");
+    use std::io::Write;
+
+    let guard = TempDirGuard::new("kanso_iocp_reg");
+    let root = guard.path();
 
     let (tx, rx) = mpsc::channel();
-    let mut watcher = DirectoryWatcher::start(root.clone(), tx).expect("start DirectoryWatcher");
+    let mut watcher =
+        DirectoryWatcher::start(root.to_path_buf(), tx).expect("start DirectoryWatcher");
     std::thread::sleep(Duration::from_millis(60));
 
     let f1 = root.join("alpha.txt");
     let f2 = root.join("beta.txt");
-    std::fs::write(&f1, b"hello").expect("create file");
-    std::thread::sleep(Duration::from_millis(30));
-    std::fs::write(&f1, b"hello world").expect("modify file");
-    std::thread::sleep(Duration::from_millis(30));
-    std::fs::rename(&f1, &f2).expect("rename file");
-    std::thread::sleep(Duration::from_millis(30));
-    std::fs::remove_file(&f2).expect("delete file");
-
-    let deadline = Instant::now() + Duration::from_secs(3);
     let mut events = Vec::new();
-    while Instant::now() < deadline {
-        while let Ok(ev) = rx.try_recv() {
-            events.push(ev);
+    let wait_for = |events: &mut Vec<kanso_win32::DirectoryWatchEvent>,
+                    kind: WatchEventKind,
+                    needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            if events
+                .iter()
+                .any(|e| e.kind == kind && e.rel_path.contains(needle))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
-        let has_added = events.iter().any(|e| e.kind == WatchEventKind::Added && e.rel_path.contains("alpha.txt"));
-        let has_removed = events.iter().any(|e| e.kind == WatchEventKind::Removed && e.rel_path.contains("beta.txt"));
-        if has_added && has_removed {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    watcher.stop();
+        false
+    };
 
+    std::fs::write(&f1, b"hello").expect("create file");
     assert!(
-        events.iter().any(|e| e.kind == WatchEventKind::Added && e.rel_path.contains("alpha.txt")),
+        wait_for(&mut events, WatchEventKind::Added, "alpha.txt"),
         "expected Added event for alpha.txt, got {events:?}"
     );
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f1)
+            .expect("open alpha.txt for modify");
+        f.write_all(b" world").expect("append alpha.txt");
+        f.sync_all().expect("sync alpha.txt");
+    }
     assert!(
-        events.iter().any(|e| e.kind == WatchEventKind::Removed && e.rel_path.contains("beta.txt")),
+        wait_for(&mut events, WatchEventKind::Modified, "alpha.txt"),
+        "expected Modified event for alpha.txt, got {events:?}"
+    );
+
+    std::fs::rename(&f1, &f2).expect("rename file");
+    assert!(
+        wait_for(&mut events, WatchEventKind::RenamedOld, "alpha.txt"),
+        "expected RenamedOld event for alpha.txt, got {events:?}"
+    );
+    assert!(
+        wait_for(&mut events, WatchEventKind::RenamedNew, "beta.txt"),
+        "expected RenamedNew event for beta.txt, got {events:?}"
+    );
+
+    std::fs::remove_file(&f2).expect("delete file");
+    assert!(
+        wait_for(&mut events, WatchEventKind::Removed, "beta.txt"),
         "expected Removed event for beta.txt, got {events:?}"
     );
 
-    let _ = std::fs::remove_dir_all(&root);
+    watcher.stop();
 }
 
 #[test]
@@ -314,9 +359,8 @@ fn mft_malformed_filename_attr_non_ascii_lnk_and_forward_slash_crawl() {
     assert!(parsed_out.is_empty());
 
     // 3. Forward-slash crawl + 1-char filename + DirectoryWatcher start/stop/drop cleanly.
-    let dir = std::env::temp_dir().join(format!("kanso_w32_fwd_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    let guard = TempDirGuard::new("kanso_w32_fwd");
+    let dir = guard.path();
     std::fs::write(dir.join("a"), b"x").expect("write 1-char file");
 
     let fwd_str = dir.to_string_lossy().replace('\\', "/");
@@ -325,9 +369,7 @@ fn mft_malformed_filename_attr_non_ascii_lnk_and_forward_slash_crawl() {
     assert!(crawled.entries.iter().any(|r| r.name == "a"));
 
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut watcher = DirectoryWatcher::start(dir.clone(), tx).expect("start watcher");
+    let mut watcher = DirectoryWatcher::start(dir.to_path_buf(), tx).expect("start watcher");
     watcher.stop();
     drop(watcher);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

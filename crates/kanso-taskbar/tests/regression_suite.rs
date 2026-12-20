@@ -286,12 +286,19 @@ fn custom_order_reordering_persistence_and_migration() {
     let fresh_ids: Vec<&str> = fresh.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(fresh_ids, vec!["c", "a", "b", "new"]);
 
-    // Persistence & migration test using isolated temp dir
-    let dir = std::env::temp_dir().join(format!("kanso_taskbar_reg_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let primary = dir.join("kanso_order.txt");
-    let legacy = dir.join("legacy_order.txt");
+    // Persistence & migration test using isolated temp dir cleaned up via RAII guard
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir_path = std::env::temp_dir().join(format!("kanso_taskbar_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::create_dir_all(&dir_path).expect("mkdir");
+    let dir_guard = TempDirGuard(dir_path);
+    let primary = dir_guard.0.join("kanso_order.txt");
+    let legacy = dir_guard.0.join("legacy_order.txt");
 
     std::fs::write(&legacy, "  pin:zen  \n\nexe:code\n").expect("write legacy");
     let migrated = load_custom_order_from_paths(&primary, &legacy);
@@ -302,8 +309,6 @@ fn custom_order_reordering_persistence_and_migration() {
     std::fs::write(&primary, "exe:terminal\npin:zen\n").expect("write primary");
     let loaded = load_custom_order_from_paths(&primary, &legacy);
     assert_eq!(loaded, vec!["exe:terminal", "pin:zen"]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
