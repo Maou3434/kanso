@@ -47,6 +47,15 @@ impl DesktopStripCapturer {
         }
     }
 
+    /// Releases cached GDI DCs and DIB resources so the next capture acquires fresh handles
+    /// after a monitor, DPI, or display-mode change.
+    pub fn invalidate(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.release_all();
+        }
+    }
+
     /// Captures `[x, y, src_w, src_h]` into `out` (`dst_w × dst_h` raw `BGRA8`), returning `true`
     /// only when capture succeeds, contains visible pixels, and differs from `out`'s previous contents.
     #[allow(clippy::too_many_arguments)]
@@ -81,13 +90,33 @@ mod win_imp {
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, COLORONCOLOR, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ,
-        ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC,
+        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
     };
+
+    struct ScreenDcGuard(HDC);
+
+    impl ScreenDcGuard {
+        fn acquire() -> Option<Self> {
+            // SAFETY: Acquiring a temporary common desktop DC released automatically on drop.
+            let dc = unsafe { GetDC(null_mut()) };
+            if dc.is_null() { None } else { Some(Self(dc)) }
+        }
+    }
+
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releasing desktop screen DC acquired via `GetDC(null_mut())`.
+                unsafe {
+                    ReleaseDC(null_mut(), self.0);
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     pub struct PersistentCapturer {
-        screen_dc: HDC,
         mem_dc: HDC,
         hbm: HBITMAP,
         prev_obj: HGDIOBJ,
@@ -121,7 +150,7 @@ mod win_imp {
             self.dst_h = 0;
         }
 
-        fn release_all(&mut self) {
+        pub(super) fn release_all(&mut self) {
             self.release_dib();
             if !self.mem_dc.is_null() {
                 // SAFETY: Deleting memory DC owned by this capturer.
@@ -130,26 +159,13 @@ mod win_imp {
                 }
                 self.mem_dc = null_mut();
             }
-            if !self.screen_dc.is_null() {
-                // SAFETY: Releasing desktop screen DC acquired via `GetDC(null_mut())`.
-                unsafe {
-                    ReleaseDC(null_mut(), self.screen_dc);
-                }
-                self.screen_dc = null_mut();
-            }
         }
 
-        fn ensure_ready(&mut self, dst_w: u32, dst_h: u32) -> bool {
-            // SAFETY: Acquiring reusable screen/memory DCs and top-down 32bpp `BGRA8` DIB surface.
+        fn ensure_ready(&mut self, screen_dc: HDC, dst_w: u32, dst_h: u32) -> bool {
+            // SAFETY: Acquiring reusable memory DC and top-down 32bpp `BGRA8` DIB surface.
             unsafe {
-                if self.screen_dc.is_null() {
-                    self.screen_dc = GetDC(null_mut());
-                    if self.screen_dc.is_null() {
-                        return false;
-                    }
-                }
                 if self.mem_dc.is_null() {
-                    self.mem_dc = CreateCompatibleDC(self.screen_dc);
+                    self.mem_dc = CreateCompatibleDC(screen_dc);
                     if self.mem_dc.is_null() {
                         return false;
                     }
@@ -244,7 +260,10 @@ mod win_imp {
             else {
                 return false;
             };
-            if !self.ensure_ready(dst_w, dst_h) {
+            let Some(screen_dc) = ScreenDcGuard::acquire() else {
+                return false;
+            };
+            if !self.ensure_ready(screen_dc.0, dst_w, dst_h) {
                 return false;
             }
 
@@ -257,7 +276,7 @@ mod win_imp {
                         0,
                         dst_w_i32,
                         dst_h_i32,
-                        self.screen_dc,
+                        screen_dc.0,
                         x,
                         y,
                         SRCCOPY,
@@ -269,7 +288,7 @@ mod win_imp {
                         0,
                         dst_w_i32,
                         dst_h_i32,
-                        self.screen_dc,
+                        screen_dc.0,
                         x,
                         y,
                         src_w,
@@ -283,6 +302,11 @@ mod win_imp {
                 // driver reset recovers cleanly by re-acquiring fresh handles on the next capture.
                 self.release_all();
                 return false;
+            }
+
+            // SAFETY: Flush batched GDI blits before direct CPU read of the `CreateDIBSection` buffer.
+            unsafe {
+                let _ = GdiFlush();
             }
 
             // SAFETY: `self.bits` points to `byte_len` valid bytes owned by `self.hbm`.
@@ -352,5 +376,21 @@ mod tests {
             "notch capturer reallocated DIB in steady state: {}",
             notch_cap.dib_alloc_count()
         );
+    }
+
+    #[test]
+    fn issue82_invalidate_resets_capturer_cleanly() {
+        let mut cap = DesktopStripCapturer::new();
+        let mut buf = Vec::new();
+        // Calling invalidate on a fresh capturer must be a safe no-op.
+        cap.invalidate();
+        assert_eq!(cap.dib_alloc_count(), 0);
+
+        let _ = cap.capture_bgra_into(0, 0, 128, 32, 64, 16, &mut buf);
+        let first_allocs = cap.dib_alloc_count();
+        cap.invalidate();
+        let _ = cap.capture_bgra_into(0, 0, 128, 32, 64, 16, &mut buf);
+        // After invalidation, a live GDI capture re-acquires fresh resources cleanly.
+        assert!(cap.dib_alloc_count() >= first_allocs);
     }
 }

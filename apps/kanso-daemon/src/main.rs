@@ -1059,6 +1059,7 @@ fn spawn_backdrop_capturer(
     backdrop_gen: Arc<AtomicU64>,
     shared_notch_backdrop: Arc<Mutex<BackdropFrame>>,
     notch_backdrop_gen: Arc<AtomicU64>,
+    display_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     shutdown: ShutdownSignal,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -1071,10 +1072,20 @@ fn spawn_backdrop_capturer(
             let mut notch_capturer = DesktopStripCapturer::new();
             let mut last_bgra: Vec<u8> = Vec::new();
             let mut last_notch_bgra: Vec<u8> = Vec::new();
+            let mut last_display_gen = display_gen.load(Ordering::Acquire);
             let started = Instant::now();
             let mut pacer = BackdropPacer::new(0);
 
             while running.load(Ordering::Acquire) {
+                let cur_display_gen = display_gen.load(Ordering::Acquire);
+                if cur_display_gen != last_display_gen {
+                    last_display_gen = cur_display_gen;
+                    bar_capturer.invalidate();
+                    notch_capturer.invalidate();
+                    last_bgra.clear();
+                    last_notch_bgra.clear();
+                }
+
                 let cfg = shared_config.lock().map(|g| g.clone()).unwrap_or_default();
 
                 // Invariant #3: pause continuous capture whenever overlays are visible in screenshots
@@ -1192,6 +1203,7 @@ fn spawn_auto_hide_monitor(
     capture_gate: Arc<Mutex<()>>,
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
     backdrop_gen: Arc<AtomicU64>,
+    display_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     shutdown: ShutdownSignal,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -1202,9 +1214,17 @@ fn spawn_auto_hide_monitor(
             let mut ctrl = AutoHideController::new(auto_hide_revealed.load(Ordering::Acquire));
             let mut reveal_capturer = DesktopStripCapturer::new();
             let mut reveal_scratch = Vec::new();
+            let mut last_display_gen = display_gen.load(Ordering::Acquire);
             let mut notch_in_trigger = false;
 
             while running.load(Ordering::Acquire) {
+                let cur_display_gen = display_gen.load(Ordering::Acquire);
+                if cur_display_gen != last_display_gen {
+                    last_display_gen = cur_display_gen;
+                    reveal_capturer.invalidate();
+                    reveal_scratch.clear();
+                }
+
                 let cfg = shared_config.lock().map(|g| g.clone()).unwrap_or_default();
                 let notch_cfg = shared_notch_config
                     .lock()
@@ -1594,6 +1614,7 @@ fn main() {
     let capture_gate = Arc::new(Mutex::new(()));
     let hold_open_count = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicBool::new(true));
+    let display_gen = Arc::new(AtomicU64::new(0));
     let backdrop_gen = Arc::new(AtomicU64::new(0));
     let shared_backdrop = Arc::new(Mutex::new(BackdropFrame {
         generation: 0,
@@ -1732,6 +1753,7 @@ fn main() {
         backdrop_gen.clone(),
         shared_notch_backdrop.clone(),
         notch_backdrop_gen.clone(),
+        display_gen.clone(),
         running.clone(),
         shutdown.clone(),
     ) {
@@ -1749,6 +1771,7 @@ fn main() {
         capture_gate.clone(),
         shared_backdrop.clone(),
         backdrop_gen.clone(),
+        display_gen.clone(),
         running.clone(),
         shutdown.clone(),
     ) {
@@ -1956,6 +1979,7 @@ fn main() {
                     );
                 }
                 OverlayEvent::DisplayChanged => {
+                    display_gen.fetch_add(1, Ordering::AcqRel);
                     let _ = renderer.handle_display_change();
                     reposition_overlay_and_recapture(
                         &cfg,
@@ -1974,6 +1998,7 @@ fn main() {
                     let m = shell::primary_monitor_geometry();
                     monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
                     if let Some(ref mut n) = notch {
+                        n.backdrop_capturer.invalidate();
                         let _ = n.renderer.handle_display_change();
                         n.reposition(&notch_cfg, &cfg, m);
                     }
