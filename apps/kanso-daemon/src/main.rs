@@ -7,6 +7,7 @@
 mod bar_view;
 mod interaction;
 mod notch_view;
+mod settings_store;
 mod studio_view;
 
 use std::collections::{HashMap, HashSet};
@@ -20,7 +21,7 @@ use interaction::{
     TaskbarInteractionState,
 };
 use kanso_notch::{
-    MediaTrackInfo, NotchConfig, NotchController, NotchMode, NotchSurface,
+    MediaTrackInfo, NotchConfig, NotchController, NotchHudEvent, NotchMode, NotchSurface,
     cursor_in_expanded_notch, cursor_in_notch_trigger_zone,
 };
 use kanso_taskbar::{
@@ -34,10 +35,11 @@ use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
 use kanso_ui::renderer::D2dOverlayRenderer;
 use kanso_ui::window::{AppWindow, AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow};
 use kanso_win32::{
-    DesktopStripCapturer, ICON_EXPORT_SIZE, MediaCommand, MediaSessionPoller, MediaSnapshot,
-    MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, actions,
+    DesktopStripCapturer, ICON_EXPORT_SIZE, MasterAudioState, MediaCommand, MediaSessionPoller,
+    MediaSnapshot, MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, actions,
     discover_pinned_shortcuts, enumerate_taskbar_windows_excluding, extract_file_icon_rgba,
-    extract_window_icon_rgba, hotkeys, init_com_apartment, init_com_mta, shell,
+    extract_window_icon_rgba, hotkeys, init_com_apartment, init_com_mta, read_master_audio_state,
+    set_master_volume_scalar, shell,
 };
 use studio_view::{StudioTab, build_studio_tree};
 
@@ -301,6 +303,7 @@ impl NotchHost {
         bar_cfg: &ReplacementTaskbarConfig,
         media: &MediaTrackInfo,
         telemetry: &SystemMetricsSnapshot,
+        audio: MasterAudioState,
         fullscreen_active: bool,
         notch_glass_visible: &AtomicBool,
         dt_sec: f32,
@@ -371,6 +374,7 @@ impl NotchHost {
         let allow_input = visible
             && mode != NotchMode::Hidden
             && mode != NotchMode::MinimalIndicator
+            && mode != NotchMode::HudPill
             && (!cfg.auto_hide || self.spring_expand.value >= 0.35);
 
         // Win32 omits WM_MOUSELEAVE for hidden or WS_EX_TRANSPARENT HWNDs; reset pointer state
@@ -407,7 +411,9 @@ impl NotchHost {
                 bar_cfg,
                 media,
                 telemetry,
+                audio,
                 self.controller.active_slide(),
+                self.controller.active_hud(),
                 self.input.hovered_id.as_deref(),
                 self.spring_w.value,
                 self.spring_h.value,
@@ -481,20 +487,26 @@ enum WorkerMsg {
     EntriesUpdated(Vec<TaskbarEntry>),
     IconReady { key: String, rgba: Vec<u8> },
     TelemetryUpdated(SystemMetricsSnapshot),
-    MediaUpdated(MediaTrackInfo),
+    AudioUpdated(MasterAudioState),
+    MediaUpdated(MediaTrackInfo, Option<Vec<u8>>),
     FullscreenChanged(bool),
     ToggleNotch,
     AutoHideChanged(bool),
 }
 
-fn snapshot_to_track_info(snap: MediaSnapshot) -> MediaTrackInfo {
-    MediaTrackInfo {
-        title: snap.title,
-        artist: snap.artist,
-        app_name: snap.app_name,
-        is_playing: snap.is_playing,
-        has_session: snap.has_session,
-    }
+fn snapshot_to_track_info(snap: MediaSnapshot) -> (MediaTrackInfo, Option<Vec<u8>>) {
+    let has_artwork = snap.thumbnail_rgba.is_some();
+    (
+        MediaTrackInfo {
+            title: snap.title,
+            artist: snap.artist,
+            app_name: snap.app_name,
+            is_playing: snap.is_playing,
+            has_session: snap.has_session,
+            has_artwork,
+        },
+        snap.thumbnail_rgba,
+    )
 }
 
 fn execute_resolved_action(action: EntryAction) {
@@ -896,6 +908,7 @@ fn spawn_desktop_poller(
             let mut failed_icons: HashMap<String, u32> = HashMap::new();
             let mut last_sig_hash: Option<u64> = None;
             let mut last_telemetry: Option<SystemMetricsSnapshot> = None;
+            let mut last_audio: Option<MasterAudioState> = None;
             let mut last_fullscreen = false;
             let mut tick: u32 = 0;
 
@@ -973,6 +986,13 @@ fn spawn_desktop_poller(
                     }
                 }
 
+                let audio = read_master_audio_state();
+                if audio.available && last_audio != Some(audio) {
+                    last_audio = Some(audio);
+                    let _ = tx.send(WorkerMsg::AudioUpdated(audio));
+                    woke = true;
+                }
+
                 if tick.is_multiple_of(2) {
                     let fs = shell::is_fullscreen_app_active();
                     if fs != last_fullscreen {
@@ -1030,15 +1050,15 @@ fn spawn_media_worker(
                 if !media_enabled.load(Ordering::Acquire) {
                     if last_media.has_session {
                         last_media = MediaTrackInfo::default();
-                        let _ = tx.send(WorkerMsg::MediaUpdated(last_media.clone()));
+                        let _ = tx.send(WorkerMsg::MediaUpdated(last_media.clone(), None));
                         OverlayWindow::post_wake(hwnd_raw);
                     }
                     continue;
                 }
-                let next = snapshot_to_track_info(poller.poll());
+                let (next, art) = snapshot_to_track_info(poller.poll());
                 if next != last_media {
                     last_media = next.clone();
-                    let _ = tx.send(WorkerMsg::MediaUpdated(next));
+                    let _ = tx.send(WorkerMsg::MediaUpdated(next, art));
                     OverlayWindow::post_wake(hwnd_raw);
                 }
             }
@@ -1464,8 +1484,15 @@ fn is_valid_watchdog_args(pid: u32, event_name: &str, self_pid: u32) -> bool {
         && event_name.len() > WATCHDOG_CLEAN_EVENT_PREFIX.len()
 }
 
+#[cfg(test)]
 fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs {
-    let mut cfg = ReplacementTaskbarConfig::default();
+    parse_cli_args_onto(ReplacementTaskbarConfig::default(), args)
+}
+
+fn parse_cli_args_onto<'a>(
+    mut cfg: ReplacementTaskbarConfig,
+    args: impl IntoIterator<Item = &'a str>,
+) -> ParsedCliArgs {
     let mut restore = false;
     let mut no_notch = false;
     let mut no_watchdog = false;
@@ -1577,7 +1604,8 @@ fn parse_config_from_args<'a>(
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = parse_cli_args(raw_args.iter().map(String::as_str));
+    let (saved_bar, mut notch_cfg) = settings_store::load_settings();
+    let cli = parse_cli_args_onto(saved_bar, raw_args.iter().map(String::as_str));
 
     // Invariant #2: Initialize Per-Monitor V2 DPI awareness before `--watchdog`, `--restore`,
     // or any monitor/cursor/work-area query so HiDPI displays always use physical pixels.
@@ -1613,7 +1641,6 @@ fn main() {
     }
 
     let mut cfg = cli.config;
-    let mut notch_cfg = NotchConfig::default();
     if cli.no_notch {
         notch_cfg.enabled = false;
     }
@@ -1839,6 +1866,7 @@ fn main() {
     let mut entries: Vec<TaskbarEntry> = Vec::new();
     let mut pending_entries: Option<Vec<TaskbarEntry>> = None;
     let mut telemetry = SystemMetricsSnapshot::deterministic_default();
+    let mut audio_state = MasterAudioState::default();
     let mut media_info = MediaTrackInfo::default();
     let mut fullscreen_active = false;
     let mut bar_input = TaskbarInteractionState::default();
@@ -1852,6 +1880,7 @@ fn main() {
     let mut uploaded_notch_backdrop_gen = 0u64;
     let mut dirty = true;
     let mut repaint_dirty = false;
+    let mut settings_dirty = false;
     let mut last_bar_interactive = false;
     let mut animating = reveal_spring.is_animating();
     let mut notch_animating = false;
@@ -1929,9 +1958,51 @@ fn main() {
                         n.dirty = true;
                     }
                 }
-                WorkerMsg::MediaUpdated(next_media) => {
+                WorkerMsg::AudioUpdated(next_audio) => {
+                    let prev_ready = audio_state.available;
+                    let changed = prev_ready
+                        && (audio_state.volume_pct != next_audio.volume_pct
+                            || audio_state.muted != next_audio.muted);
+                    audio_state = next_audio;
+                    if let Some(ref mut n) = notch {
+                        if changed && n.controller.mode() != NotchMode::Expanded {
+                            let now_ms = loop_started.elapsed().as_millis() as u64;
+                            n.controller.trigger_hud(
+                                NotchHudEvent::Volume {
+                                    pct: next_audio.volume_pct,
+                                    muted: next_audio.muted,
+                                },
+                                now_ms,
+                            );
+                        }
+                        if changed || n.controller.mode() == NotchMode::Expanded {
+                            n.dirty = true;
+                        }
+                    }
+                }
+                WorkerMsg::MediaUpdated(next_media, art_rgba) => {
+                    let track_changed = next_media.is_active()
+                        && next_media.is_playing
+                        && next_media.title != media_info.title;
                     media_info = next_media;
                     if let Some(ref mut n) = notch {
+                        if let Some(rgba) = art_rgba {
+                            n.renderer.upload_icon_rgba(
+                                "notch-album-art".to_owned(),
+                                ICON_EXPORT_SIZE,
+                                &rgba,
+                            );
+                        }
+                        if track_changed && n.controller.mode() != NotchMode::Expanded {
+                            let now_ms = loop_started.elapsed().as_millis() as u64;
+                            n.controller.trigger_hud(
+                                NotchHudEvent::TrackChanged {
+                                    title: media_info.title.clone(),
+                                    artist: media_info.artist.clone(),
+                                },
+                                now_ms,
+                            );
+                        }
                         n.dirty = true;
                     }
                 }
@@ -2226,7 +2297,15 @@ fn main() {
             for nev in notch_events {
                 match nev {
                     OverlayEvent::MouseMove { x_pt, y_pt } => {
-                        if n.input.handle_mouse_move(x_pt, y_pt, &n.last_layout) {
+                        let (moved_dirty, cmd_opt) =
+                            n.input.handle_mouse_move(x_pt, y_pt, &n.last_layout);
+                        if let Some(NotchCommand::SetVolumePct(pct)) = cmd_opt {
+                            audio_state.volume_pct = pct;
+                            audio_state.muted = false;
+                            audio_state.available = true;
+                            let _ = set_master_volume_scalar(f32::from(pct) / 100.0);
+                        }
+                        if moved_dirty {
                             n.dirty = true;
                         }
                     }
@@ -2239,7 +2318,15 @@ fn main() {
                         let _ = n.input.handle_capture_lost();
                     }
                     OverlayEvent::LeftDown { x_pt, y_pt } => {
-                        n.input.handle_left_down(x_pt, y_pt, &n.last_layout);
+                        if let Some(NotchCommand::SetVolumePct(pct)) =
+                            n.input.handle_left_down(x_pt, y_pt, &n.last_layout)
+                        {
+                            audio_state.volume_pct = pct;
+                            audio_state.muted = false;
+                            audio_state.available = true;
+                            let _ = set_master_volume_scalar(f32::from(pct) / 100.0);
+                            n.dirty = true;
+                        }
                     }
                     OverlayEvent::LeftUp { x_pt, y_pt } => {
                         if let Some(cmd) = n.input.handle_left_up(x_pt, y_pt, &n.last_layout) {
@@ -2262,6 +2349,13 @@ fn main() {
                                 NotchCommand::ToggleMute => actions::toggle_volume_mute(),
                                 NotchCommand::VolumeDown => actions::volume_down(),
                                 NotchCommand::VolumeUp => actions::volume_up(),
+                                NotchCommand::SetVolumePct(pct) => {
+                                    audio_state.volume_pct = pct;
+                                    audio_state.muted = false;
+                                    audio_state.available = true;
+                                    let _ = set_master_volume_scalar(f32::from(pct) / 100.0);
+                                    n.dirty = true;
+                                }
                                 NotchCommand::SelectSlide(slide) => {
                                     n.controller.set_slide(slide);
                                     n.dirty = true;
@@ -2394,13 +2488,24 @@ fn main() {
                                 quit_from_studio: &mut quit_from_studio,
                             };
                             apply_studio_side_effects(&act, &mut ctx);
+                            if act.config_changed || act.notch_changed {
+                                settings_dirty = true;
+                            }
                         }
                     }
                 }
             }
+            if settings_dirty && st.state.dragging_slider.is_none() {
+                settings_store::save_settings(&cfg, &notch_cfg);
+                settings_dirty = false;
+            }
             if !close_studio_now && !quit_from_studio {
                 st.render_if_dirty(&cfg, &notch_cfg, &monitor_info);
             }
+        }
+        if settings_dirty && (close_studio_now || quit_from_studio) {
+            settings_store::save_settings(&cfg, &notch_cfg);
+            settings_dirty = false;
         }
         if quit_from_studio {
             break 'main_loop;
@@ -2416,6 +2521,7 @@ fn main() {
                 &cfg,
                 &media_info,
                 &telemetry,
+                audio_state,
                 fullscreen_active,
                 &notch_glass_visible,
                 dt_sec,
@@ -3338,6 +3444,7 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
 
         // 1. Render Expanded Notch at top center using real D3D11 + Direct2D + HLSL Liquid Glass.
@@ -3365,7 +3472,13 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState {
+                volume_pct: 68,
+                muted: false,
+                available: true,
+            },
             kanso_notch::NotchSlide::MediaHub,
+            None,
             None,
             min_dims.width_pt,
             min_dims.height_pt,
@@ -3393,7 +3506,13 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState {
+                volume_pct: 68,
+                muted: false,
+                available: true,
+            },
             kanso_notch::NotchSlide::QuickControls,
+            None,
             Some("notch-qs-wifi"),
             exp.width_pt,
             exp.height_pt,

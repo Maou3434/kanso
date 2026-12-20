@@ -171,6 +171,7 @@ fn media_track_info_is_active_and_width_scale_clamping_and_labels() {
         artist: "Artist".to_owned(),
         app_name: "Spotify".to_owned(),
         is_playing: false,
+        has_artwork: false,
     };
     assert!(active.is_active());
 

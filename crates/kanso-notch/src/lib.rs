@@ -67,8 +67,19 @@ pub enum NotchMode {
     CompactIdle,
     /// Medium compact pill showing active media track / equalizer while playing (when `auto_hide` is off).
     MediaCompact,
+    /// Brief click-through HUD micro-pill (`~1.8 s`) for Volume, Mute, or Track-change feedback.
+    HudPill,
     /// Full interactive NotchPixel hub with media controls, system telemetry & Quick Controls.
     Expanded,
+}
+
+/// Transient HUD notification surfaced briefly in [`NotchMode::HudPill`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotchHudEvent {
+    /// Master volume or mute state changed.
+    Volume { pct: u8, muted: bool },
+    /// Active media track changed while resting.
+    TrackChanged { title: String, artist: String },
 }
 
 /// Active slide inside the expanded Dynamic Notch hub.
@@ -116,6 +127,7 @@ pub struct MediaTrackInfo {
     pub app_name: String,
     pub is_playing: bool,
     pub has_session: bool,
+    pub has_artwork: bool,
 }
 
 impl MediaTrackInfo {
@@ -208,6 +220,11 @@ impl NotchConfig {
                 height_pt: 36.0,
                 radius_pt: 18.0,
             },
+            NotchMode::HudPill => NotchDimensions {
+                width_pt: 256.0 * scale,
+                height_pt: 36.0,
+                radius_pt: 18.0,
+            },
             NotchMode::Expanded => NotchDimensions {
                 width_pt: 456.0 * scale,
                 height_pt: match slide {
@@ -283,6 +300,7 @@ pub fn cursor_in_expanded_notch(
 pub struct NotchController {
     mode: NotchMode,
     active_slide: NotchSlide,
+    active_hud: Option<(NotchHudEvent, u64)>,
     pinned_expanded: bool,
     dismiss_requested: bool,
     dismissed_while_hovered: bool,
@@ -299,12 +317,14 @@ impl Default for NotchController {
 impl NotchController {
     const HOVER_EXPAND_DELAY_MS: u64 = 115;
     const LEAVE_COLLAPSE_DELAY_MS: u64 = 260;
+    const HUD_DURATION_MS: u64 = 1_800;
 
     #[must_use]
     pub const fn new() -> Self {
         Self {
             mode: NotchMode::MinimalIndicator,
             active_slide: NotchSlide::MediaHub,
+            active_hud: None,
             pinned_expanded: false,
             dismiss_requested: false,
             dismissed_while_hovered: false,
@@ -321,6 +341,19 @@ impl NotchController {
     #[must_use]
     pub const fn active_slide(&self) -> NotchSlide {
         self.active_slide
+    }
+
+    #[must_use]
+    pub fn active_hud(&self) -> Option<&NotchHudEvent> {
+        self.active_hud.as_ref().map(|(ev, _)| ev)
+    }
+
+    /// Triggers a brief (`1.8 s`) transient HUD micro-pill when not already expanded.
+    pub fn trigger_hud(&mut self, event: NotchHudEvent, now_ms: u64) {
+        if self.mode == NotchMode::Expanded || self.pinned_expanded {
+            return;
+        }
+        self.active_hud = Some((event, now_ms.saturating_add(Self::HUD_DURATION_MS)));
     }
 
     pub fn set_slide(&mut self, slide: NotchSlide) {
@@ -366,7 +399,9 @@ impl NotchController {
     /// delay countdown that requires periodic stepping to complete.
     #[must_use]
     pub const fn has_pending_timer(&self) -> bool {
-        self.hover_since_ms.is_some() || self.leave_since_ms.is_some()
+        self.hover_since_ms.is_some()
+            || self.leave_since_ms.is_some()
+            || self.active_hud.is_some()
     }
 
     /// Toggles expansion (click on notch surface or `Win + A` summon/dismiss).
@@ -417,9 +452,15 @@ impl NotchController {
         if !hovered {
             self.dismissed_while_hovered = false;
         }
+        if let Some((_, expires_at)) = self.active_hud
+            && now_ms >= expires_at
+        {
+            self.active_hud = None;
+        }
 
         if !cfg.enabled || top_edge_occupied {
             self.mode = NotchMode::Hidden;
+            self.active_hud = None;
             self.pinned_expanded = false;
             self.dismiss_requested = false;
             self.dismissed_while_hovered = false;
@@ -430,6 +471,7 @@ impl NotchController {
 
         if self.pinned_expanded {
             self.mode = NotchMode::Expanded;
+            self.active_hud = None;
             self.dismiss_requested = false;
             self.hover_since_ms = None;
             self.leave_since_ms = None;
@@ -438,13 +480,16 @@ impl NotchController {
 
         if cfg.auto_hide_fullscreen && fullscreen_active {
             self.mode = NotchMode::Hidden;
+            self.active_hud = None;
             self.dismiss_requested = false;
             self.hover_since_ms = None;
             self.leave_since_ms = None;
             return self.mode != prev;
         }
 
-        let resting_mode = if cfg.auto_hide {
+        let resting_mode = if self.active_hud.is_some() {
+            NotchMode::HudPill
+        } else if cfg.auto_hide {
             NotchMode::MinimalIndicator
         } else if cfg.show_media && media_active {
             NotchMode::MediaCompact
@@ -666,5 +711,25 @@ mod tests {
         assert!(ctrl.step(&cfg, false, false, false, false, 30));
         assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
         assert!(!ctrl.is_pinned_expanded());
+    }
+
+    #[test]
+    fn hud_pill_appears_for_volume_event_and_auto_retracts_after_timeout() {
+        let cfg = NotchConfig::default();
+        let mut ctrl = NotchController::new();
+
+        ctrl.trigger_hud(NotchHudEvent::Volume { pct: 64, muted: false }, 1000);
+        assert!(ctrl.has_pending_timer());
+        assert!(ctrl.step(&cfg, false, false, false, false, 1010));
+        assert_eq!(ctrl.mode(), NotchMode::HudPill);
+
+        // Still visible at +1500 ms
+        assert!(!ctrl.step(&cfg, false, false, false, false, 2500));
+        assert_eq!(ctrl.mode(), NotchMode::HudPill);
+
+        // Auto-retracts cleanly at +1800 ms and clears pending timer (0% idle CPU)
+        assert!(ctrl.step(&cfg, false, false, false, false, 2800));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        assert!(!ctrl.has_pending_timer());
     }
 }

@@ -3,10 +3,10 @@
 //! Pure Rust (zero `unsafe`, zero Win32/GPU FFI) — enforced by `scripts/check-architecture-guard.ps1`.
 
 use kanso_core::RgbaColor;
-use kanso_notch::{MediaTrackInfo, NotchConfig, NotchSlide, NotchStyle, NotchSurface};
+use kanso_notch::{MediaTrackInfo, NotchConfig, NotchHudEvent, NotchSlide, NotchStyle, NotchSurface};
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::{Align, GlassAppearance, Insets, TextStyle, UiNode, VectorShape};
-use kanso_win32::SystemMetricsSnapshot;
+use kanso_win32::{MasterAudioState, SystemMetricsSnapshot};
 
 use crate::bar_view::glass_for_config;
 
@@ -23,7 +23,9 @@ pub fn build_notch_tree(
     bar_cfg: &ReplacementTaskbarConfig,
     media: &MediaTrackInfo,
     telemetry: &SystemMetricsSnapshot,
+    audio: MasterAudioState,
     active_slide: NotchSlide,
+    active_hud: Option<&NotchHudEvent>,
     hovered_id: Option<&str>,
     pill_w: f32,
     pill_h: f32,
@@ -179,6 +181,7 @@ pub fn build_notch_tree(
                 use_glass,
                 media,
                 telemetry,
+                audio,
                 active_slide,
                 hovered_id,
                 clamped_w,
@@ -191,6 +194,8 @@ pub fn build_notch_tree(
                 emerald,
                 eq_phase,
             )
+        } else if let Some(hud) = active_hud {
+            build_hud_pill_content(hud, clamped_w, text_primary, text_muted, chip_bg, accent, emerald, eq_phase)
         } else if media_active {
             build_media_compact(media, clamped_w, text_primary, accent, emerald, eq_phase)
         } else {
@@ -365,11 +370,88 @@ fn build_media_compact(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_hud_pill_content(
+    hud: &NotchHudEvent,
+    pill_w: f32,
+    text_primary: RgbaColor,
+    text_muted: RgbaColor,
+    chip_bg: RgbaColor,
+    accent: RgbaColor,
+    emerald: RgbaColor,
+    eq_phase: f32,
+) -> UiNode {
+    let inner_w = (pill_w - 28.0).max(120.0);
+    match hud {
+        NotchHudEvent::Volume { pct, muted } => {
+            let glyph = if *muted || *pct == 0 {
+                "\u{E74F}"
+            } else if *pct < 35 {
+                "\u{E993}"
+            } else if *pct < 70 {
+                "\u{E994}"
+            } else {
+                "\u{E767}"
+            };
+            let track_w = (inner_w - 64.0).max(60.0);
+            let fill_w = if *muted {
+                0.0
+            } else {
+                (track_w * (f32::from(*pct) / 100.0)).clamp(0.0, track_w)
+            };
+            let bar_col = if *muted { text_muted } else { accent };
+            let mut track = UiNode::row()
+                .size(track_w, 5.0)
+                .radius(2.5)
+                .fill(chip_bg)
+                .align_items(Align::Center);
+            if fill_w >= 2.0 {
+                track = track.child(UiNode::row().size(fill_w, 5.0).radius(2.5).fill(bar_col));
+            }
+            UiNode::row()
+                .w(inner_w)
+                .gap(9.0)
+                .justify(Align::SpaceBetween)
+                .align_items(Align::Center)
+                .child(UiNode::fluent_icon(glyph, 13.0, bar_col))
+                .child(track)
+                .child(UiNode::label(
+                    if *muted {
+                        "Mute".to_owned()
+                    } else {
+                        format!("{pct}%")
+                    },
+                    TextStyle::new(11.0, 650, text_primary).tabular(),
+                ))
+        }
+        NotchHudEvent::TrackChanged { title, .. } => {
+            let max_chars = (((inner_w - 56.0).max(60.0) / 7.2).floor() as usize).clamp(8, 26);
+            UiNode::row()
+                .w(inner_w)
+                .gap(8.0)
+                .justify(Align::SpaceBetween)
+                .align_items(Align::Center)
+                .child(
+                    UiNode::row()
+                        .gap(8.0)
+                        .align_items(Align::Center)
+                        .child(UiNode::fluent_icon("\u{E8D6}", 13.0, emerald))
+                        .child(UiNode::label(
+                            truncate_chars(title, max_chars),
+                            TextStyle::new(11.5, 600, text_primary),
+                        )),
+                )
+                .child(build_eq_bars(emerald, true, eq_phase))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_expanded_hub(
     cfg: &NotchConfig,
     use_glass: bool,
     media: &MediaTrackInfo,
     telemetry: &SystemMetricsSnapshot,
+    audio: MasterAudioState,
     active_slide: NotchSlide,
     hovered_id: Option<&str>,
     pill_w: f32,
@@ -416,6 +498,7 @@ fn build_expanded_hub(
         ),
         NotchSlide::QuickControls => build_quick_controls_slide(
             telemetry,
+            audio,
             use_glass,
             hovered_id,
             inner_w,
@@ -430,7 +513,7 @@ fn build_expanded_hub(
 
     UiNode::col()
         .w(inner_w)
-        .gap(10.0)
+        .gap(8.0)
         .align_items(Align::Stretch)
         .child(header)
         .child(body)
@@ -549,7 +632,6 @@ fn build_slide_header(
             .gap(4.0)
             .align_items(Align::Center)
             .child(small_btn("notch-vol-down", "\u{E992}", 24.0, false))
-            .child(small_btn("notch-mute", "\u{E74F}", 26.0, false))
             .child(small_btn("notch-vol-up", "\u{E995}", 24.0, false))
             .child(small_btn("notch-studio", "\u{E713}", 26.0, true))
     } else {
@@ -629,18 +711,29 @@ fn build_media_slide_body(
         let art_accent = if is_playing { emerald } else { accent };
         let art_alpha = if use_glass { 0.15 } else { 0.22 };
         let play_alpha = if use_glass { 0.18 } else { 0.28 };
-        let art_card = UiNode::row()
-            .size(42.0, 42.0)
-            .radius(11.0)
-            .fill(art_accent.with_alpha(art_alpha))
-            .border(0.75, art_accent.with_alpha(0.65))
-            .justify(Align::Center)
-            .align_items(Align::Center)
-            .child(UiNode::fluent_icon(
-                if is_playing { "\u{EC4F}" } else { "\u{E8D6}" },
-                17.0,
-                art_accent,
-            ));
+        let art_card = if has_media && media.has_artwork {
+            UiNode::row()
+                .size(42.0, 42.0)
+                .radius(11.0)
+                .fill(art_accent.with_alpha(art_alpha))
+                .border(0.75, art_accent.with_alpha(0.65))
+                .justify(Align::Center)
+                .align_items(Align::Center)
+                .child(UiNode::icon("notch-album-art", 38.0).radius(9.0))
+        } else {
+            UiNode::row()
+                .size(42.0, 42.0)
+                .radius(11.0)
+                .fill(art_accent.with_alpha(art_alpha))
+                .border(0.75, art_accent.with_alpha(0.65))
+                .justify(Align::Center)
+                .align_items(Align::Center)
+                .child(UiNode::fluent_icon(
+                    if is_playing { "\u{EC4F}" } else { "\u{E8D6}" },
+                    17.0,
+                    art_accent,
+                ))
+        };
 
         let track_meta = UiNode::col()
             .gap(2.0)
@@ -841,6 +934,7 @@ fn build_media_slide_body(
 #[allow(clippy::too_many_arguments)]
 fn build_quick_controls_slide(
     telemetry: &SystemMetricsSnapshot,
+    audio: MasterAudioState,
     use_glass: bool,
     hovered_id: Option<&str>,
     inner_w: f32,
@@ -863,6 +957,24 @@ fn build_quick_controls_slide(
     } else {
         accent
     };
+    let sound_label = if audio.available {
+        if audio.muted {
+            "Muted".to_owned()
+        } else {
+            format!("{}%", audio.volume_pct)
+        }
+    } else {
+        "Sound".to_owned()
+    };
+    let sound_glyph = if audio.muted {
+        "\u{E74F}"
+    } else if audio.available && audio.volume_pct < 35 {
+        "\u{E993}"
+    } else if audio.available && audio.volume_pct < 70 {
+        "\u{E994}"
+    } else {
+        "\u{E767}"
+    };
 
     let tile = |id: &'static str, icon: UiNode, label: String, tint: RgbaColor| {
         let hovered = hovered_id == Some(id);
@@ -879,17 +991,17 @@ fn build_quick_controls_slide(
         let badge_alpha = if use_glass { 0.24 } else { 0.30 };
         UiNode::col()
             .hit_id(id)
-            .size(tile_w, 52.0)
-            .radius(12.0)
+            .size(tile_w, 43.0)
+            .radius(11.0)
             .fill(fill)
             .border(if hovered { 0.85 } else { 0.5 }, bdr)
             .justify(Align::Center)
             .align_items(Align::Center)
-            .gap(4.0)
+            .gap(2.0)
             .child(
                 UiNode::row()
-                    .size(28.0, 22.0)
-                    .radius(7.0)
+                    .size(26.0, 20.0)
+                    .radius(6.5)
                     .fill(tint.with_alpha(badge_alpha))
                     .border(0.5, tint.with_alpha(0.55))
                     .justify(Align::Center)
@@ -898,7 +1010,7 @@ fn build_quick_controls_slide(
             )
             .child(UiNode::label(
                 label,
-                TextStyle::new(9.5, 600, text_primary).centered(),
+                TextStyle::new(9.2, 600, text_primary).centered(),
             ))
     };
 
@@ -914,31 +1026,31 @@ fn build_quick_controls_slide(
         .align_items(Align::Center)
         .child(tile(
             "notch-qs-wifi",
-            UiNode::fluent_icon("\u{E701}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E701}", 12.5, text_primary),
             "Wi-Fi".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-bluetooth",
-            UiNode::fluent_icon("\u{E702}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E702}", 12.5, text_primary),
             "Bluetooth".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-airplane",
-            UiNode::fluent_icon("\u{E709}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E709}", 12.5, text_primary),
             "Airplane".to_owned(),
             text_primary,
         ))
         .child(tile(
             "notch-qs-nightlight",
-            UiNode::fluent_icon("\u{E793}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E793}", 12.5, text_primary),
             "Night Light".to_owned(),
             amber,
         ))
         .child(tile(
             "notch-qs-focus",
-            UiNode::fluent_icon("\u{E708}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E708}", 12.5, text_primary),
             "Focus".to_owned(),
             violet,
         ));
@@ -949,41 +1061,111 @@ fn build_quick_controls_slide(
         .align_items(Align::Center)
         .child(tile(
             "notch-qs-battery",
-            UiNode::fluent_icon(battery_glyph, 13.5, text_primary),
+            UiNode::fluent_icon(battery_glyph, 12.5, text_primary),
             battery_label,
             battery_col,
         ))
         .child(tile(
             "notch-qs-display",
-            UiNode::fluent_icon("\u{E706}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E706}", 12.5, text_primary),
             "Display".to_owned(),
             amber,
         ))
         .child(tile(
             "notch-qs-project",
-            UiNode::fluent_icon("\u{EC15}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{EC15}", 12.5, text_primary),
             "Project".to_owned(),
             accent,
         ))
         .child(tile(
             "notch-qs-accessibility",
-            UiNode::fluent_icon("\u{E776}", 13.5, text_primary),
+            UiNode::fluent_icon("\u{E776}", 12.5, text_primary),
             "Access".to_owned(),
             emerald,
         ))
         .child(tile(
             "notch-qs-sound",
-            UiNode::fluent_icon("\u{E767}", 13.5, text_primary),
-            "Sound".to_owned(),
+            UiNode::fluent_icon(sound_glyph, 12.5, text_primary),
+            sound_label,
             violet,
+        ));
+
+    // Inline draggable Liquid Glass Volume Scrubber Bar
+    let mute_bg = if hovered_id == Some("notch-mute") {
+        chip_hover
+    } else {
+        chip_bg
+    };
+    let mute_btn = UiNode::row()
+        .hit_id("notch-mute")
+        .size(24.0, 20.0)
+        .radius(6.5)
+        .fill(mute_bg)
+        .border(0.5, border_col)
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .child(UiNode::fluent_icon(
+            sound_glyph,
+            11.0,
+            if audio.muted {
+                text_primary.with_alpha(0.6)
+            } else {
+                accent
+            },
+        ));
+
+    let vol_pct = if audio.available { audio.volume_pct } else { 50 };
+    let vol_frac = if audio.muted {
+        0.0
+    } else {
+        (f32::from(vol_pct) / 100.0).clamp(0.0, 1.0)
+    };
+    let slider_w = (inner_w - 74.0).max(120.0);
+    let fill_w = (slider_w * vol_frac).clamp(0.0, slider_w);
+    let mut track = UiNode::row()
+        .size(slider_w, 6.0)
+        .radius(3.0)
+        .fill(chip_bg)
+        .border(0.5, border_col.with_alpha(0.65))
+        .align_items(Align::Center);
+    if fill_w >= 2.0 {
+        track = track.child(
+            UiNode::row()
+                .size(fill_w, 6.0)
+                .radius(3.0)
+                .fill(accent.with_alpha(0.92)),
+        );
+    }
+    let vol_slider = UiNode::row()
+        .hit_id("notch-slider-volume")
+        .size(slider_w, 20.0)
+        .align_items(Align::Center)
+        .child(track);
+
+    let vol_row = UiNode::row()
+        .w(inner_w)
+        .h(20.0)
+        .gap(8.0)
+        .justify(Align::SpaceBetween)
+        .align_items(Align::Center)
+        .child(mute_btn)
+        .child(vol_slider)
+        .child(UiNode::label(
+            if audio.muted {
+                "Mute".to_owned()
+            } else {
+                format!("{vol_pct:>3}%")
+            },
+            TextStyle::new(10.0, 650, text_primary).tabular(),
         ));
 
     UiNode::col()
         .w(inner_w)
-        .gap(8.0)
+        .gap(6.0)
         .align_items(Align::Stretch)
         .child(row1)
         .child(row2)
+        .child(vol_row)
 }
 
 fn metric_ring_pill(
@@ -1058,7 +1240,9 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             None,
             min_dims.width_pt,
             min_dims.height_pt,
@@ -1090,6 +1274,7 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
         let (cw, ch) = notch_cfg.canvas_size_pt();
 
@@ -1099,7 +1284,9 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             None,
             compact.width_pt,
             compact.height_pt,
@@ -1127,7 +1314,9 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             Some("notch-play-pause"),
             exp.width_pt,
             exp.height_pt,
@@ -1169,6 +1358,7 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
 
         for width_scale in [0.85_f32, 1.0, 1.25] {
@@ -1183,7 +1373,9 @@ mod tests {
                 &bar_cfg,
                 &long_media,
                 &telemetry,
+                MasterAudioState::default(),
                 NotchSlide::MediaHub,
+                None,
                 None,
                 exp.width_pt,
                 exp.height_pt,
@@ -1257,13 +1449,16 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
         let tree = build_notch_tree(
             &no_media_cfg,
             &bar_cfg,
             &playing_media,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             None,
             exp.width_pt,
             exp.height_pt,
@@ -1287,6 +1482,7 @@ mod tests {
             app_name: "Chrome".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
         let default_cfg = NotchConfig::default();
         let tree2 = build_notch_tree(
@@ -1294,7 +1490,9 @@ mod tests {
             &bar_cfg,
             &empty_playing,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             None,
             exp.width_pt,
             exp.height_pt,
@@ -1333,7 +1531,9 @@ mod tests {
                 &bar_cfg,
                 &media,
                 &telemetry,
+                MasterAudioState::default(),
                 NotchSlide::MediaHub,
+                None,
                 None,
                 160.0,
                 h,
@@ -1387,7 +1587,9 @@ mod tests {
                     &bar_cfg,
                     &media,
                     &telemetry,
+                    MasterAudioState::default(),
                     NotchSlide::MediaHub,
+                    None,
                     None,
                     exp.width_pt,
                     exp.height_pt,
@@ -1441,7 +1643,9 @@ mod tests {
                     &bar_cfg,
                     &media,
                     &telemetry,
+                    MasterAudioState::default(),
                     NotchSlide::MediaHub,
+                    None,
                     None,
                     min_dims.width_pt,
                     min_dims.height_pt,
@@ -1492,7 +1696,13 @@ mod tests {
                 &bar_cfg,
                 &media,
                 &telemetry,
+                MasterAudioState {
+                    volume_pct: 68,
+                    muted: false,
+                    available: true,
+                },
                 NotchSlide::QuickControls,
+                None,
                 Some("notch-qs-wifi"),
                 exp.width_pt,
                 exp.height_pt,
@@ -1523,6 +1733,7 @@ mod tests {
                 "notch-vol-down",
                 "notch-mute",
                 "notch-vol-up",
+                "notch-slider-volume",
                 "notch-studio",
                 "notch-qs-wifi",
                 "notch-qs-bluetooth",
@@ -1571,6 +1782,7 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
         let (cw, ch) = notch_cfg.canvas_size_pt();
 
@@ -1584,7 +1796,9 @@ mod tests {
                 &bar_cfg,
                 &media,
                 &telemetry,
+                MasterAudioState::default(),
                 NotchSlide::MediaHub,
+                None,
                 None,
                 d_media.width_pt,
                 d_media.height_pt,
@@ -1603,7 +1817,9 @@ mod tests {
                 &bar_cfg,
                 &media,
                 &telemetry,
+                MasterAudioState::default(),
                 NotchSlide::QuickControls,
+                None,
                 None,
                 d_ctrl.width_pt,
                 d_ctrl.height_pt,

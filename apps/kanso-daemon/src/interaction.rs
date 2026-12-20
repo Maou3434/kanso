@@ -256,6 +256,7 @@ pub enum NotchCommand {
     ToggleMute,
     VolumeDown,
     VolumeUp,
+    SetVolumePct(u8),
     SelectSlide(NotchSlide),
     OpenQuickSetting(QuickSettingKind),
     OpenStudioNotchTab,
@@ -264,24 +265,43 @@ pub enum NotchCommand {
 
 /// Pure-Rust pointer interaction state for the top-center **Kanso Notch** overlay.
 ///
-/// Tracks `pressed_id` across `LeftDown` -> `LeftUp` and resets on `CaptureLost` so pressing on
-/// one control and releasing on another never fires the wrong action.
+/// Tracks `pressed_id` across `LeftDown` -> `LeftUp`, inline volume slider drags, and resets on
+/// `CaptureLost` so pressing on one control and releasing on another never fires the wrong action.
 #[derive(Clone, Debug, Default)]
 pub struct NotchInteractionState {
     pub hovered_surface: bool,
     pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
+    pub dragging_volume_slider: Option<(Rect, u8)>,
 }
 
 impl NotchInteractionState {
-    pub fn handle_mouse_move(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) -> bool {
+    fn slider_pct(x_pt: f32, rect: Rect) -> u8 {
+        let frac = ((x_pt - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+        (frac * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+
+    pub fn handle_mouse_move(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        layout: &LayoutResult,
+    ) -> (bool, Option<NotchCommand>) {
         self.hovered_surface = true;
+        if let Some((rect, ref mut last_pct)) = self.dragging_volume_slider {
+            let pct = Self::slider_pct(x_pt, rect);
+            if pct != *last_pct {
+                *last_pct = pct;
+                return (true, Some(NotchCommand::SetVolumePct(pct)));
+            }
+            return (false, None);
+        }
         let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
         if next_hover != self.hovered_id {
             self.hovered_id = next_hover;
-            true
+            (true, None)
         } else {
-            false
+            (false, None)
         }
     }
 
@@ -290,8 +310,22 @@ impl NotchInteractionState {
         self.hovered_id.take().is_some()
     }
 
-    pub fn handle_left_down(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) {
-        self.pressed_id = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+    pub fn handle_left_down(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        layout: &LayoutResult,
+    ) -> Option<NotchCommand> {
+        let hit = layout.hit_test(x_pt, y_pt)?;
+        if hit.id == "notch-slider-volume" {
+            let pct = Self::slider_pct(x_pt, hit.rect);
+            self.pressed_id = None;
+            self.dragging_volume_slider = Some((hit.rect, pct));
+            return Some(NotchCommand::SetVolumePct(pct));
+        }
+        self.dragging_volume_slider = None;
+        self.pressed_id = Some(hit.id.clone());
+        None
     }
 
     pub fn handle_left_up(
@@ -300,6 +334,10 @@ impl NotchInteractionState {
         y_pt: f32,
         layout: &LayoutResult,
     ) -> Option<NotchCommand> {
+        if self.dragging_volume_slider.take().is_some() {
+            self.pressed_id = None;
+            return None;
+        }
         let pressed = self.pressed_id.take()?;
         let hit = layout.hit_test(x_pt, y_pt)?;
         if hit.id != pressed {
@@ -337,17 +375,22 @@ impl NotchInteractionState {
     }
 
     pub fn handle_capture_lost(&mut self) -> bool {
-        self.pressed_id.take().is_some()
+        let had_slider = self.dragging_volume_slider.take().is_some();
+        let had_press = self.pressed_id.take().is_some();
+        had_slider || had_press
     }
 
     /// Resets all hover and press state when the Notch HWND becomes hidden (`SW_HIDE`) or
     /// click-through (`WS_EX_TRANSPARENT`), since Win32 does not deliver `WM_MOUSELEAVE`.
     pub fn reset_pointer_state(&mut self) -> bool {
-        let had_any =
-            self.hovered_surface || self.hovered_id.is_some() || self.pressed_id.is_some();
+        let had_any = self.hovered_surface
+            || self.hovered_id.is_some()
+            || self.pressed_id.is_some()
+            || self.dragging_volume_slider.is_some();
         self.hovered_surface = false;
         self.hovered_id = None;
         self.pressed_id = None;
+        self.dragging_volume_slider = None;
         had_any
     }
 }
@@ -474,7 +517,7 @@ mod tests {
     use kanso_notch::{MediaTrackInfo, NotchMode};
     use kanso_taskbar::{BarLayout, BarPosition, BarTheme, GlassStyle, merge_taskbar_entries, sample_taskbar_entries};
     use kanso_ui::layout::compute_layout;
-    use kanso_win32::{DesktopWindow, SystemMetricsSnapshot};
+    use kanso_win32::{DesktopWindow, MasterAudioState, SystemMetricsSnapshot};
 
     fn sample_telemetry() -> SystemMetricsSnapshot {
         SystemMetricsSnapshot {
@@ -758,6 +801,7 @@ mod tests {
             app_name: "Spotify".to_owned(),
             is_playing: true,
             has_session: true,
+            has_artwork: false,
         };
         let (cw, ch) = notch_cfg.canvas_size_pt();
         let exp = notch_cfg.dimensions_for(NotchMode::Expanded);
@@ -766,7 +810,9 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState::default(),
             NotchSlide::MediaHub,
+            None,
             None,
             exp.width_pt,
             exp.height_pt,
@@ -808,8 +854,8 @@ mod tests {
         assert_eq!(st.handle_left_up(mx, my, &layout), Some(NotchCommand::ToggleMute));
 
         // Reset pointer state (called when hiding or going click-through) clears all hover/press state.
-        assert!(st.handle_mouse_move(mx, my, &layout));
-        st.handle_left_down(mx, my, &layout);
+        assert!(st.handle_mouse_move(mx, my, &layout).0);
+        let _ = st.handle_left_down(mx, my, &layout);
         assert!(st.hovered_surface && st.hovered_id.is_some() && st.pressed_id.is_some());
         assert!(st.reset_pointer_state());
         assert!(!st.hovered_surface && st.hovered_id.is_none() && st.pressed_id.is_none());
@@ -829,7 +875,13 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            MasterAudioState {
+                volume_pct: 60,
+                muted: false,
+                available: true,
+            },
             NotchSlide::QuickControls,
+            None,
             None,
             exp.width_pt,
             exp.height_pt,
@@ -872,9 +924,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing Quick Controls hit region '{id}'"));
             let cx = hr.rect.x + hr.rect.w * 0.5;
             let cy = hr.rect.y + hr.rect.h * 0.5;
-            st.handle_left_down(cx, cy, &layout);
+            let _ = st.handle_left_down(cx, cy, &layout);
             assert_eq!(st.handle_left_up(cx, cy, &layout), Some(cmd));
         }
+
+        // Verify dragging the inline Volume slider emits SetVolumePct smoothly.
+        let slider = layout
+            .hit_regions
+            .iter()
+            .find(|h| h.id == "notch-slider-volume")
+            .expect("notch-slider-volume")
+            .rect;
+        let sy = slider.y + slider.h * 0.5;
+        assert_eq!(
+            st.handle_left_down(slider.x + slider.w * 0.25, sy, &layout),
+            Some(NotchCommand::SetVolumePct(25))
+        );
+        assert_eq!(
+            st.handle_mouse_move(slider.x + slider.w * 0.75, sy, &layout),
+            (true, Some(NotchCommand::SetVolumePct(75)))
+        );
+        assert_eq!(st.handle_left_up(slider.x + slider.w * 0.75, sy, &layout), None);
     }
 
     #[test]
