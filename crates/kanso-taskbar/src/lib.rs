@@ -814,6 +814,7 @@ pub fn reorder_entry(
             next_order.push(id.clone());
         }
     }
+    next_order.truncate(MAX_ORDER_ENTRIES);
     *custom_order = next_order;
     true
 }
@@ -848,48 +849,108 @@ pub fn legacy_custom_order_file_path() -> std::path::PathBuf {
         .join("taskbar_order.txt")
 }
 
+/// Maximum bytes read from `taskbar_order.txt` (256 KiB) to prevent unbounded startup allocation.
+const MAX_ORDER_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum distinct persisted entries loaded or kept in `taskbar_order.txt`.
+const MAX_ORDER_ENTRIES: usize = 512;
+
 fn parse_order_lines(contents: &str) -> Vec<String> {
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in contents.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if seen.insert(line) {
+            out.push(line.to_owned());
+            if out.len() >= MAX_ORDER_ENTRIES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn read_order_file_bounded(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_ORDER_FILE_BYTES).read_to_end(&mut buf)?;
+    if buf.len() == MAX_ORDER_FILE_BYTES as usize
+        && let Some(pos) = buf.iter().rposition(|&b| b == b'\n')
+    {
+        buf.truncate(pos + 1);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn try_write_order_to_path(path: &std::path::Path, order: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ORDER_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let body = if order.is_empty() {
+
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut bounded: Vec<&str> = Vec::with_capacity(order.len().min(MAX_ORDER_ENTRIES));
+    for raw in order {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            bounded.push(trimmed);
+            if bounded.len() >= MAX_ORDER_ENTRIES {
+                break;
+            }
+        }
+    }
+    let body = if bounded.is_empty() {
         String::new()
     } else {
-        let mut s = order.join("\n");
+        let mut s = bounded.join("\n");
         s.push('\n');
         s
     };
-    // Write to a sibling temp file, fsync, and atomically rename over `path` so a crash mid-write
-    // never truncates or corrupts `%LOCALAPPDATA%\Kanso\taskbar_order.txt`.
-    let tmp_name = format!(
-        ".taskbar_order_{}_{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
+
+    // Write exclusively (`create_new(true)`) to a unique sibling temp file, fsync, and atomically
+    // rename over `path` so a crash mid-write never truncates or follows a pre-existing symlink.
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..8 {
+        let nonce = ORDER_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    let tmp_path = parent.join(tmp_name);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+            .map_or(0, |d| d.as_nanos());
+        let tmp_path = parent.join(format!(".taskbar_order_{pid}_{ts}_{nonce}.tmp"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        return write_res;
     }
-    write_res
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique temp file for taskbar_order.txt",
+        )
+    }))
 }
 
 fn write_order_to_path(path: &std::path::Path, order: &[String]) {
@@ -903,10 +964,10 @@ pub fn load_custom_order_from_paths(
     primary: &std::path::Path,
     legacy: &std::path::Path,
 ) -> Vec<String> {
-    if let Ok(contents) = std::fs::read_to_string(primary) {
+    if let Ok(contents) = read_order_file_bounded(primary) {
         return parse_order_lines(&contents);
     }
-    if let Ok(contents) = std::fs::read_to_string(legacy) {
+    if let Ok(contents) = read_order_file_bounded(legacy) {
         let migrated = parse_order_lines(&contents);
         if !migrated.is_empty() {
             write_order_to_path(primary, &migrated);
@@ -1484,5 +1545,67 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "atomic write must leave zero .tmp files");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue93_order_persistence_bounds_size_deduplicates_and_uses_unique_tmp() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path = std::env::temp_dir().join(format!("kanso-order-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).expect("mkdir");
+        let dir = TempDirGuard(dir_path);
+        let order_path = dir.0.join("taskbar_order.txt");
+        let none_path = dir.0.join("missing.txt");
+
+        // 1. Deduplicates preserving first-seen order and caps at MAX_ORDER_ENTRIES (512).
+        let mut lines = vec!["pin:first".to_owned(), "exe:dup".to_owned(), "pin:first".to_owned()];
+        for i in 0..600 {
+            lines.push(format!("exe:app-{i}"));
+        }
+        lines.push("exe:dup".to_owned());
+        std::fs::write(&order_path, lines.join("\n")).expect("write dup/excess order file");
+        let loaded = load_custom_order_from_paths(&order_path, &none_path);
+        assert_eq!(loaded.len(), MAX_ORDER_ENTRIES);
+        assert_eq!(loaded[0], "pin:first");
+        assert_eq!(loaded[1], "exe:dup");
+        assert_eq!(loaded[2], "exe:app-0");
+        let unique: std::collections::HashSet<&str> = loaded.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), MAX_ORDER_ENTRIES);
+
+        // 2. Oversized > 300 KiB file is bounded to 256 KiB and drops any partial final line.
+        let mut huge = String::new();
+        for i in 0..400 {
+            huge.push_str(&format!("exe:item-{i:04}-{}\n", "x".repeat(800)));
+        }
+        assert!(huge.len() > 300 * 1024);
+        std::fs::write(&order_path, &huge).expect("write oversized order file");
+        let huge_loaded = load_custom_order_from_paths(&order_path, &none_path);
+        assert!(!huge_loaded.is_empty());
+        assert!(huge_loaded.len() <= MAX_ORDER_ENTRIES);
+        assert!(
+            huge_loaded.iter().all(|s| s.ends_with(&"x".repeat(800))),
+            "truncated partial line at 256 KiB boundary must be dropped"
+        );
+
+        // 3. Repeated exclusive writes succeed cleanly and leave zero `.tmp` leftovers.
+        let sample = vec!["pin:a".to_owned(), "pin:a".to_owned(), "exe:b".to_owned()];
+        for _ in 0..10 {
+            try_write_order_to_path(&order_path, &sample).expect("exclusive temp write");
+        }
+        assert_eq!(
+            load_custom_order_from_paths(&order_path, &none_path),
+            vec!["pin:a".to_owned(), "exe:b".to_owned()]
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "must leave zero .tmp files");
     }
 }
