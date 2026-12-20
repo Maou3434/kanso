@@ -9,10 +9,11 @@ fi
 
 SUBJECT=""
 while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
+  clean="$(printf '%s' "$line" | tr -d '\r')"
+  case "$clean" in
     \#*|"") continue ;;
     *)
-      SUBJECT="$(printf '%s' "$line" | tr -d '\r')"
+      SUBJECT="$clean"
       break
       ;;
   esac
@@ -24,7 +25,7 @@ if [ -z "$SUBJECT" ]; then
 fi
 
 case "$SUBJECT" in
-  "Merge "*)
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*|"amend! "*)
     exit 0
     ;;
 esac
