@@ -645,6 +645,36 @@ impl FileIndex {
             }
         }
 
+        // O(N) 3-color cycle detection across the entire parent graph.
+        // State: 0 = unvisited, 1 = visiting, 2 = verified acyclic.
+        let mut color = vec![0u8; n];
+        let mut trail: Vec<usize> = Vec::with_capacity(64);
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur = start;
+            loop {
+                if color[cur] == 2 {
+                    break;
+                }
+                if color[cur] == 1 {
+                    return Err(format!("parent cycle detected involving slot {cur}"));
+                }
+                color[cur] = 1;
+                trail.push(cur);
+                let p = self.parents[cur];
+                if p == ROOT_PARENT {
+                    break;
+                }
+                cur = p as usize;
+            }
+            for &node in &trail {
+                color[node] = 2;
+            }
+        }
+
         if tombstones != self.tombstone_count {
             return Err(format!(
                 "tombstone_count mismatch: stored {}, actual {tombstones}",
@@ -723,9 +753,29 @@ impl FileIndex {
 
     /// Checked insertion of a single file/directory entry into the SoA arenas.
     ///
-    /// Validates slot capacity, name length, and slab offset bounds **before** mutating any
-    /// parallel array so capacity failure leaves the index completely unchanged.
+    /// Validates parent slot bounds, slot capacity, name length, and slab offset bounds **before**
+    /// mutating any parallel array so failure leaves the index completely unchanged, and bumps
+    /// [`Self::version`] so cached search sessions stay coherent.
     pub fn try_push_entry(
+        &mut self,
+        parent: u32,
+        name: &str,
+        size: u64,
+        mtime_unix_secs: u32,
+        base_flags: u16,
+    ) -> Result<u32, IndexerError> {
+        let slot = checked_slot_index(self.name_spans.len())?;
+        if parent != ROOT_PARENT && (parent as usize) >= self.name_spans.len() {
+            return Err(IndexerError::InvalidParent { slot, parent });
+        }
+        let slot = self.try_push_entry_raw(parent, name, size, mtime_unix_secs, base_flags)?;
+        self.version = self.version.wrapping_add(1);
+        Ok(slot)
+    }
+
+    /// Internal insertion helper used by bulk builders and compaction (which temporarily stores
+    /// pre-remap parent slots and bumps `version` once per logical mutation).
+    fn try_push_entry_raw(
         &mut self,
         parent: u32,
         name: &str,
@@ -939,7 +989,7 @@ impl FileIndex {
     pub fn try_from_crawled_tree(tree: CrawledTree) -> Result<Self, IndexerError> {
         let mut index = Self::with_capacity(tree.entries.len(), 22);
         for entry in tree.entries {
-            index.try_push_entry(
+            index.try_push_entry_raw(
                 entry.parent_slot,
                 &entry.name,
                 entry.size,
@@ -1032,7 +1082,7 @@ impl FileIndex {
 
         let drive = drive_letter.to_ascii_uppercase();
         let root_name = format!("{drive}:");
-        let root_slot = match self.try_push_entry(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR) {
+        let root_slot = match self.try_push_entry_raw(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR) {
             Ok(s) => s,
             Err(e) => {
                 rollback(self);
@@ -1053,7 +1103,7 @@ impl FileIndex {
             if rec.file_id == NTFS_ROOT_RECORD_ID {
                 continue;
             }
-            let slot = match self.try_push_entry(
+            let slot = match self.try_push_entry_raw(
                 root_slot,
                 &rec.name,
                 rec.size,
@@ -1076,22 +1126,96 @@ impl FileIndex {
         }
 
         // Second pass resolves dense `u32` parent links now that all directories exist in `id_map`.
-        // Any entry whose parent is genuinely absent in the MFT snapshot is marked tombstoned rather
-        // than silently mis-attached to the volume root, and volume state becomes Partial if any occur.
-        let mut had_missing_parent = false;
+        // Reject self-parent loops and missing parents by tombstoning them (never attaching orphans
+        // to the volume root), then propagate tombstones across cycles and descendants of missing
+        // parents in O(vol_len) time.
+        let mut had_graph_anomaly = false;
         for (slot, parent_fid) in inserted_slots {
             if let Some(&parent_slot) = id_map.get(&parent_fid) {
-                self.parents[slot as usize] = parent_slot;
+                if parent_slot == slot {
+                    had_graph_anomaly = true;
+                    self.parents[slot as usize] = root_slot;
+                    self.mark_tombstone_slot(slot);
+                } else {
+                    self.parents[slot as usize] = parent_slot;
+                }
             } else if parent_fid == NTFS_ROOT_RECORD_ID {
                 self.parents[slot as usize] = root_slot;
             } else {
-                had_missing_parent = true;
+                had_graph_anomaly = true;
                 self.parents[slot as usize] = root_slot;
                 self.mark_tombstone_slot(slot);
             }
         }
 
-        let final_state = if had_missing_parent && sync_state == VolumeSyncState::InSync {
+        // 3-color reachability pass over `orig_len..self.len()`:
+        // 0 = unknown, 1 = visiting (cycle), 2 = valid reaching `root_slot`, 3 = dead/cyclic/orphan.
+        let vol_len = self.len() - orig_len;
+        let mut state = vec![0u8; vol_len];
+        state[(root_slot as usize) - orig_len] = 2;
+        for offset in 0..vol_len {
+            let slot = orig_len + offset;
+            if (self.flags[slot] & FLAG_TOMBSTONE) != 0 {
+                state[offset] = 3;
+            }
+        }
+        let mut trail: Vec<usize> = Vec::with_capacity(64);
+        for start_off in 0..vol_len {
+            if state[start_off] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur_off = start_off;
+            let outcome = loop {
+                if state[cur_off] == 2 {
+                    break 2u8;
+                }
+                if state[cur_off] == 1 || state[cur_off] == 3 {
+                    break 3u8;
+                }
+                state[cur_off] = 1;
+                trail.push(cur_off);
+                let p = self.parents[orig_len + cur_off];
+                if p == ROOT_PARENT || (p as usize) < orig_len || (p as usize) >= self.len() {
+                    break 3u8;
+                }
+                cur_off = (p as usize) - orig_len;
+            };
+            for &off in &trail {
+                state[off] = outcome;
+            }
+        }
+        for (off, &st) in state.iter().enumerate() {
+            let slot = orig_len + off;
+            if st == 3 && slot != root_slot as usize {
+                had_graph_anomaly = true;
+                self.parents[slot] = root_slot;
+                self.mark_tombstone_slot(slot as u32);
+            }
+        }
+
+        if had_graph_anomaly {
+            // Strip tombstoned slots from `id_map` / `extra_map` so future children or lookups
+            // never attach to missing-parent or cyclic directories (promoting live extra links).
+            id_map.retain(|_, &mut s| (self.flags[s as usize] & FLAG_TOMBSTONE) == 0);
+            let mut promote: Vec<(u64, u32)> = Vec::new();
+            extra_map.retain(|&fid, slots| {
+                slots.retain(|&s| (self.flags[s as usize] & FLAG_TOMBSTONE) == 0);
+                if slots.is_empty() {
+                    return false;
+                }
+                if !id_map.contains_key(&fid) {
+                    let first = slots.remove(0);
+                    promote.push((fid, first));
+                }
+                !slots.is_empty()
+            });
+            for (fid, s) in promote {
+                id_map.insert(fid, s);
+            }
+        }
+
+        let final_state = if had_graph_anomaly && sync_state == VolumeSyncState::InSync {
             VolumeSyncState::Partial
         } else {
             sync_state
@@ -1197,6 +1321,20 @@ impl FileIndex {
                 false
             }
         }
+    }
+
+    fn is_ancestor_or_self(&self, candidate_ancestor: u32, mut node: u32) -> bool {
+        let limit = self.len();
+        for _ in 0..=limit {
+            if node == candidate_ancestor {
+                return true;
+            }
+            if node == ROOT_PARENT || (node as usize) >= limit {
+                return false;
+            }
+            node = self.parents[node as usize];
+        }
+        true // conservatively treat a pre-existing cycle as an ancestor match
     }
 
     fn reparent_children(&mut self, old_parent_slot: u32, new_parent_slot: u32) {
@@ -1492,7 +1630,20 @@ impl FileIndex {
                     init_flags |= FLAG_IS_DIR;
                 }
 
-                let new_slot = self.try_push_entry(
+                // Prevent moving/reparenting a directory under itself or one of its descendants.
+                if let Some((old_slot, true)) = old_slot_to_reparent
+                    && (old_slot == resolved_parent
+                        || self.is_ancestor_or_self(old_slot, resolved_parent))
+                {
+                    if old_slot != root_slot {
+                        self.mark_tombstone_slot(old_slot);
+                    }
+                    self.mft_to_slot[volume_idx].remove(&ev.file_id);
+                    self.volumes[volume_idx].sync_state = VolumeSyncState::NeedsRescan;
+                    return Ok(false);
+                }
+
+                let new_slot = self.try_push_entry_raw(
                     resolved_parent,
                     &ev.name,
                     init_size,
@@ -1611,7 +1762,7 @@ impl FileIndex {
                                     & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
                                 let new_flags =
                                     (ev.flags & !(FLAG_TOMBSTONE | FLAG_METADATA_STALE)) | safe_attrs;
-                                let new_slot = self.try_push_entry(
+                                let new_slot = self.try_push_entry_raw(
                                     p_slot,
                                     &ev.name,
                                     meta.size,
@@ -1744,6 +1895,9 @@ impl FileIndex {
 
         let committed_usn = self.volumes[volume_idx].last_usn;
         let had_orphans_before = !self.pending_orphans[volume_idx].is_empty();
+        let prev_len = self.len();
+        let prev_tombstones = self.tombstone_count;
+        let prev_orphans = self.pending_orphans[volume_idx].len();
         let mut report = UsnApplyReport::default();
         let mut path_buf = String::with_capacity(256);
         let mut max_processed_usn: Option<i64> = None;
@@ -1753,19 +1907,34 @@ impl FileIndex {
                 report.skipped_already_committed += 1;
                 continue;
             }
-            let applied = self.apply_single_usn_event(
-                volume_idx,
-                ev,
-                provider,
-                &mut path_buf,
-                &mut report,
-                true,
-            )?;
-            if applied {
-                report.applied_events += 1;
+            let step_res = (|| -> Result<(), IndexerError> {
+                let applied = self.apply_single_usn_event(
+                    volume_idx,
+                    ev,
+                    provider,
+                    &mut path_buf,
+                    &mut report,
+                    true,
+                )?;
+                if applied {
+                    report.applied_events += 1;
+                }
+                max_processed_usn = Some(max_processed_usn.map_or(ev.usn, |m| m.max(ev.usn)));
+                self.drain_resolvable_orphans(volume_idx, provider, &mut path_buf, &mut report)?;
+                Ok(())
+            })();
+            if let Err(err) = step_res {
+                let mutated = self.len() != prev_len
+                    || self.tombstone_count != prev_tombstones
+                    || self.pending_orphans[volume_idx].len() != prev_orphans
+                    || report.applied_events > 0
+                    || report.metadata_refreshed > 0;
+                if mutated {
+                    self.volumes[volume_idx].sync_state = VolumeSyncState::NeedsRescan;
+                    self.version = self.version.wrapping_add(1);
+                }
+                return Err(err);
             }
-            max_processed_usn = Some(max_processed_usn.map_or(ev.usn, |m| m.max(ev.usn)));
-            self.drain_resolvable_orphans(volume_idx, provider, &mut path_buf, &mut report)?;
         }
 
         // Advance journal checkpoint ONLY AFTER all mutations succeeded, strictly past the
@@ -1931,7 +2100,7 @@ impl FileIndex {
             let name = self.display_name(old_slot as u32).to_owned();
             let base_flags = self.flags[old_slot] & !(FLAG_TOMBSTONE | FLAG_MIXED_CASE);
             let new_slot = rebuilt
-                .try_push_entry(
+                .try_push_entry_raw(
                     self.parents[old_slot],
                     &name,
                     self.sizes[old_slot],
@@ -2128,7 +2297,7 @@ impl FileIndex {
             return index;
         }
         let root_slot = index
-            .try_push_entry(ROOT_PARENT, "C:", 0, 1_750_000_000, FLAG_IS_DIR)
+            .try_push_entry_raw(ROOT_PARENT, "C:", 0, 1_750_000_000, FLAG_IS_DIR)
             .expect("synthetic root");
         if count == 1 {
             return index;
@@ -2140,7 +2309,7 @@ impl FileIndex {
                 break;
             }
             let s = index
-                .try_push_entry(root_slot, d, 0, 1_750_000_000, FLAG_IS_DIR)
+                .try_push_entry_raw(root_slot, d, 0, 1_750_000_000, FLAG_IS_DIR)
                 .expect("synthetic top dir");
             dir_slots.push(s);
         }
@@ -2156,7 +2325,7 @@ impl FileIndex {
                 format!("{sub}_{}", dir_seq / SUB_DIRS.len())
             };
             let s = index
-                .try_push_entry(
+                .try_push_entry_raw(
                     parent,
                     &name,
                     0,
@@ -2177,7 +2346,7 @@ impl FileIndex {
             let size = (((file_seq as u64).wrapping_mul(2654435761)) % 25_000_000) + 128;
             let mtime = 1_740_000_000 + ((file_seq as u32).wrapping_mul(17) % 25_000_000);
             index
-                .try_push_entry(parent, &name, size, mtime, 0)
+                .try_push_entry_raw(parent, &name, size, mtime, 0)
                 .expect("synthetic file");
             file_seq += 1;
         }
@@ -3253,5 +3422,217 @@ mod tests {
         assert!(after_hl[0].eq_ignore_ascii_case("C:\\Sys\\link_b_new.dll"));
         assert!(after_hl[1].eq_ignore_ascii_case("C:\\Sys\\link_c.dll"));
         assert!(idx.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn issue72_cycles_missing_parent_descendants_parent_bounds_and_version_bumps() {
+        // 1. `validate_invariants` detects multi-node parent cycles (`1 <-> 2`).
+        let mut cyc = FileIndex::new();
+        let root = cyc.try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR).unwrap();
+        let a = cyc.try_push_entry(root, "A", 0, 0, FLAG_IS_DIR).unwrap();
+        let b = cyc.try_push_entry(a, "B", 0, 0, FLAG_IS_DIR).unwrap();
+        cyc.parents[a as usize] = b;
+        assert!(
+            cyc.validate_invariants().unwrap_err().contains("cycle"),
+            "validate_invariants must reject multi-node cycles"
+        );
+
+        // 2. `try_add_mft_volume` tombstones self-parent, 2-node cycles, and descendants of
+        //    missing-parent directories, removes them from `mft_to_slot`, and degrades to Partial.
+        let mut idx = FileIndex::new();
+        let recs = vec![
+            RawFileRecord {
+                file_id: 10,
+                parent_id: 10,
+                name: "self_loop".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 20,
+                parent_id: 21,
+                name: "cyc_a".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 21,
+                parent_id: 20,
+                name: "cyc_b".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: 999, // missing parent
+                name: "missing_dir".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 31,
+                parent_id: 30, // child of missing-parent dir
+                name: "orphan_child.txt".to_owned(),
+                size: 42,
+                mtime_unix_secs: 1,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 40,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "ok.txt".to_owned(),
+                size: 7,
+                mtime_unix_secs: 1,
+                flags: 0,
+            },
+        ];
+        idx.try_add_mft_volume(
+            'C',
+            recs,
+            Some(UsnJournalCheckpoint {
+                journal_id: 77,
+                first_usn: 0,
+                next_usn: 10,
+            }),
+            VolumeSyncState::InSync,
+        )
+        .unwrap();
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+        assert!(idx.validate_invariants().is_ok());
+        for bad_fid in [10u64, 20, 21, 30, 31] {
+            assert!(
+                idx.slots_for_file_id(0, bad_fid).is_empty(),
+                "anomalous file_id {bad_fid} must be removed from mft_to_slot"
+            );
+        }
+        assert_eq!(idx.slots_for_file_id(0, 40).len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("kanso_issue72_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("acyclic.kidx");
+        crate::persistence::save_snapshot_checked(&idx, &snap).unwrap();
+        let reloaded = crate::persistence::load_snapshot_checked(&snap).unwrap();
+        assert!(reloaded.validate_invariants().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. USN directory move under its own descendant must NOT create a cycle.
+        let mut usn_idx = FileIndex::from_mft_records(
+            'C',
+            vec![
+                RawFileRecord {
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "ParentDir".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 1,
+                    flags: FLAG_IS_DIR,
+                },
+                RawFileRecord {
+                    file_id: 101,
+                    parent_id: 100,
+                    name: "ChildDir".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 1,
+                    flags: FLAG_IS_DIR,
+                },
+            ],
+            Some(UsnJournalCheckpoint {
+                journal_id: 88,
+                first_usn: 0,
+                next_usn: 10,
+            }),
+        );
+        usn_idx
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 11,
+                    file_id: 100,
+                    parent_id: 101, // move ParentDir under its own child!
+                    name: "ParentDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameNew,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(usn_idx.validate_invariants().is_ok());
+        assert_eq!(usn_idx.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+
+        // 4. `pub fn try_push_entry` rejects invalid/self parent and bumps `version`.
+        let mut push_idx = FileIndex::new();
+        let v0 = push_idx.version();
+        let root2 = push_idx
+            .try_push_entry(ROOT_PARENT, "D:", 0, 0, FLAG_IS_DIR)
+            .unwrap();
+        assert_ne!(push_idx.version(), v0);
+        assert!(matches!(
+            push_idx.try_push_entry(999, "bad_oob.txt", 0, 0, 0),
+            Err(IndexerError::InvalidParent { parent: 999, .. })
+        ));
+        let next_slot = push_idx.len() as u32;
+        assert!(matches!(
+            push_idx.try_push_entry(next_slot, "bad_self.txt", 0, 0, 0),
+            Err(IndexerError::InvalidParent { .. })
+        ));
+        let v_before_push = push_idx.version();
+        let _ = push_idx.try_push_entry(root2, "good.txt", 10, 1, 0).unwrap();
+        assert_ne!(push_idx.version(), v_before_push);
+
+        // 5. `apply_usn_handoff` bumps `version` and degrades to `NeedsRescan` on mid-batch error
+        //    after partial mutation.
+        let mut mid = FileIndex::from_mft_records(
+            'C',
+            Vec::new(),
+            Some(UsnJournalCheckpoint {
+                journal_id: 55,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+        );
+        let v_mid = mid.version();
+        let err = mid.apply_usn_handoff(
+            0,
+            UsnJournalCheckpoint {
+                journal_id: 55,
+                first_usn: 0,
+                next_usn: 5,
+            },
+            &[
+                UsnChangeEvent {
+                    usn: 2,
+                    file_id: 200,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "committed_before_err.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                },
+                UsnChangeEvent {
+                    usn: 3,
+                    file_id: 201,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "x".repeat(u16::MAX as usize + 5),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                },
+            ],
+            5,
+            None,
+        );
+        assert!(err.is_err());
+        assert_ne!(mid.version(), v_mid);
+        assert_eq!(mid.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+        assert!(mid.validate_invariants().is_ok());
     }
 }

@@ -740,7 +740,8 @@ impl SearchSession {
                 }
                 if let Some(ref bits) = ancestor_bits {
                     let p = index.parents[idx];
-                    if p == ROOT_PARENT || !bitset_get(bits, p as usize) {
+                    if p == ROOT_PARENT || (p as usize) >= index.len() || !bitset_get(bits, p as usize)
+                    {
                         continue;
                     }
                 }
@@ -978,7 +979,10 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
             continue;
         }
         let parent = index.parents[slot];
-        if parent != ROOT_PARENT && bitset_get(&ancestor_match, parent as usize) {
+        if parent != ROOT_PARENT
+            && (parent as usize) < index.len()
+            && bitset_get(&ancestor_match, parent as usize)
+        {
             bitset_set(&mut ancestor_match, slot);
             continue;
         }
