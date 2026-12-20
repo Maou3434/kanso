@@ -1498,6 +1498,10 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_cli_args(raw_args.iter().map(String::as_str));
 
+    // Invariant #2: Initialize Per-Monitor V2 DPI awareness before `--watchdog`, `--restore`,
+    // or any monitor/cursor/work-area query so HiDPI displays always use physical pixels.
+    shell::init_dpi_awareness();
+
     if let Some((parent_pid, clean_event_name)) = cli.watchdog {
         let _ = shell::run_watchdog_wait(
             parent_pid,
@@ -1518,8 +1522,6 @@ fn main() {
         return;
     };
 
-    // Invariant #2: Initialize Per-Monitor V2 DPI before querying monitor geometry or cursor coords.
-    shell::init_dpi_awareness();
     shell::install_emergency_restore_hooks();
     if !cli.no_watchdog {
         spawn_recovery_watchdog();

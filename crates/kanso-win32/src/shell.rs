@@ -502,10 +502,14 @@ mod win_imp {
     }
 
     pub fn init_dpi_awareness() {
-        // SAFETY: Opts this process into Per-Monitor V2 DPI awareness cleanly before window/cursor queries.
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
+        static DPI_INIT: Once = Once::new();
+        DPI_INIT.call_once(|| {
+            // SAFETY: Opts this process into Per-Monitor V2 DPI awareness cleanly before
+            // window, monitor, or cursor queries.
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+        });
     }
 
     pub fn is_windows_shell_flyout_open() -> bool {
@@ -809,6 +813,7 @@ mod win_imp {
     }
 
     pub fn restore_work_area() {
+        init_dpi_awareness();
         let (saved_work, saved_mon) = {
             let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.work_area_modified = false;
@@ -863,6 +868,7 @@ mod win_imp {
     }
 
     pub fn restore_native_taskbar_now() {
+        init_dpi_awareness();
         let hwnds = discover_taskbars(true);
         for hwnd in hwnds {
             // SAFETY: Re-show native taskbar without stealing focus.
@@ -1166,5 +1172,19 @@ mod tests {
         assert!(!is_shell_flyout_exe_stem("explorer"));
         assert!(!is_shell_flyout_exe_stem("chrome"));
         assert!(!is_shell_flyout_exe_stem(""));
+    }
+
+    #[test]
+    fn issue62_dpi_init_is_idempotent_and_hidpi_work_area_carves_physical_pixels() {
+        init_dpi_awareness();
+        init_dpi_awareness();
+        let mon = primary_monitor_geometry();
+        assert!(mon.width_px > 0 && mon.height_px > 0);
+        assert!(mon.scale >= 0.5 && mon.scale <= 8.0);
+        // Physical 2560×1440 @ 150% taskbar (72 px) must carve physical pixels, not 96-DPI coords.
+        assert_eq!(
+            compute_work_area_excluding_tray([0, 0, 2560, 1440], [0, 1368, 2560, 1440]),
+            [0, 0, 2560, 1368]
+        );
     }
 }
