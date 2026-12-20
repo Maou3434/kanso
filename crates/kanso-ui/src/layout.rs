@@ -347,6 +347,14 @@ impl UiNode {
         self
     }
 
+    /// Applies a [`GlassAppearance`] shader surface without marking the node as interactive
+    /// (used for click-through overlays such as the resting top-bezel Notch indicator).
+    #[must_use]
+    pub fn glass_passive(mut self, g: GlassAppearance) -> Self {
+        self.glass = Some(g);
+        self
+    }
+
     #[must_use]
     pub fn child(mut self, c: UiNode) -> Self {
         self.children.push(c);

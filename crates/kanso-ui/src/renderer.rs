@@ -27,8 +27,9 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -906,6 +907,30 @@ impl D2dOverlayRenderer {
         self.render_with_transform(commands, canvas_w_pt, canvas_h_pt, 0.0, 1.0)
     }
 
+    /// Renders a frame and captures the premultiplied `BGRA8` backbuffer pixels `(width_px, height_px, bgra)`
+    /// prior to `Present` (safe under `DXGI_SWAP_EFFECT_FLIP_DISCARD`) for headless visual inspection.
+    pub fn render_and_capture_bgra(
+        &mut self,
+        commands: &[DrawCmd],
+        canvas_w_pt: f32,
+        canvas_h_pt: f32,
+    ) -> WinResult<(u32, u32, Vec<u8>)> {
+        if self.gpu.is_none() {
+            self.recover_device()?;
+        }
+        let mut out = Vec::new();
+        match self.render_once(commands, canvas_w_pt, canvas_h_pt, 0.0, 1.0, Some(&mut out)) {
+            Ok(()) => {}
+            Err(err) if is_device_lost(err.code()) => {
+                self.recover_device()?;
+                out.clear();
+                self.render_once(commands, canvas_w_pt, canvas_h_pt, 0.0, 1.0, Some(&mut out))?;
+            }
+            Err(err) => return Err(err),
+        }
+        Ok((self.width_px, self.height_px, out))
+    }
+
     /// Renders a flattened draw list with a smooth vertical slide offset (`y_offset_pt`)
     /// and global opacity (`0.0..=1.0`), recovering automatically on device loss.
     pub fn render_with_transform(
@@ -919,11 +944,19 @@ impl D2dOverlayRenderer {
         if self.gpu.is_none() {
             self.recover_device()?;
         }
-        match self.render_once(commands, canvas_w_pt, canvas_h_pt, y_offset_pt, global_opacity) {
+        match self.render_once(commands, canvas_w_pt, canvas_h_pt, y_offset_pt, global_opacity, None)
+        {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost(err.code()) => {
                 self.recover_device()?;
-                self.render_once(commands, canvas_w_pt, canvas_h_pt, y_offset_pt, global_opacity)
+                self.render_once(
+                    commands,
+                    canvas_w_pt,
+                    canvas_h_pt,
+                    y_offset_pt,
+                    global_opacity,
+                    None,
+                )
             }
             Err(err) => Err(err),
         }
@@ -1111,6 +1144,7 @@ impl D2dOverlayRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_once(
         &mut self,
         commands: &[DrawCmd],
@@ -1118,6 +1152,7 @@ impl D2dOverlayRenderer {
         canvas_h_pt: f32,
         y_offset_pt: f32,
         global_opacity: f32,
+        capture_out: Option<&mut Vec<u8>>,
     ) -> WinResult<()> {
         let opacity = global_opacity.clamp(0.0, 1.0);
         let scale = self.scale;
@@ -1177,6 +1212,50 @@ impl D2dOverlayRenderer {
             .gpu
             .as_ref()
             .ok_or_else(|| windows::core::Error::from(D2DERR_RECREATE_TARGET))?;
+        if let Some(out) = capture_out {
+            let w = self.width_px;
+            let h = self.height_px;
+            // SAFETY: Staging backbuffer 0 onto CPU-readable memory prior to `Present` so
+            // `FLIP_DISCARD` does not invalidate the rendered pixels.
+            unsafe {
+                let backbuf: ID3D11Texture2D = gpu.swap_chain.GetBuffer(0)?;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging: Option<ID3D11Texture2D> = None;
+                gpu.d3d_device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))?;
+                let staging = staging.expect("staging texture");
+                gpu.d3d_ctx.CopyResource(&staging, &backbuf);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                gpu.d3d_ctx
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let row_bytes = (w as usize) * 4;
+                out.clear();
+                out.reserve(row_bytes * (h as usize));
+                let base = mapped.pData.cast::<u8>();
+                for row in 0..(h as usize) {
+                    let row_slice = std::slice::from_raw_parts(
+                        base.add(row * (mapped.RowPitch as usize)),
+                        row_bytes,
+                    );
+                    out.extend_from_slice(row_slice);
+                }
+                gpu.d3d_ctx.Unmap(&staging, 0);
+            }
+        }
         // SAFETY: Presenting the composition swapchain frame.
         unsafe {
             gpu.swap_chain.Present(1, Default::default()).ok()?;
