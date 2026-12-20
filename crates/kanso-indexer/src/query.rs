@@ -957,7 +957,7 @@ fn bitset_get(bits: &[u64], idx: usize) -> bool {
 /// Evaluates `path:` terms by scanning ONLY directories (~8–12% of entries) and propagating
 /// matching parent status down the dense tree.
 fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<u64> {
-    let words = (index.len() + 63) / 64;
+    let words = index.len().div_ceil(64);
     let mut direct_match = vec![0u64; words];
     let mut ancestor_match = vec![0u64; words];
 
@@ -1011,25 +1011,43 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
         }
     }
 
-    // Second pass handles trees where child directory slots preceded parent directory slots (e.g. MFT order).
+    // Second pass handles trees where child directory slots preceded parent directory slots
+    // (e.g. MFT order), memoizing negative results so each directory is visited at most once.
+    let mut known_miss = vec![0u64; words];
+    let mut trail: Vec<usize> = Vec::with_capacity(32);
     for slot in 0..index.len() {
         let flags = index.flags[slot];
         if (flags & FLAG_IS_DIR) == 0 || (flags & FLAG_TOMBSTONE) != 0 {
             continue;
         }
-        if bitset_get(&ancestor_match, slot) {
+        if bitset_get(&ancestor_match, slot) || bitset_get(&known_miss, slot) {
             continue;
         }
+        trail.clear();
+        trail.push(slot);
         let mut cur = index.parents[slot];
-        let mut hops = 0usize;
+        let mut matched = false;
         let max_hops = index.len();
-        while cur != ROOT_PARENT && (cur as usize) < index.len() && hops < max_hops {
-            if bitset_get(&direct_match, cur as usize) {
-                bitset_set(&mut ancestor_match, slot);
+        while cur != ROOT_PARENT && (cur as usize) < index.len() && trail.len() <= max_hops {
+            let cu = cur as usize;
+            if bitset_get(&direct_match, cu) || bitset_get(&ancestor_match, cu) {
+                matched = true;
                 break;
             }
-            cur = index.parents[cur as usize];
-            hops += 1;
+            if bitset_get(&known_miss, cu) {
+                break;
+            }
+            trail.push(cu);
+            cur = index.parents[cu];
+        }
+        if matched {
+            for &s in &trail {
+                bitset_set(&mut ancestor_match, s);
+            }
+        } else {
+            for &s in &trail {
+                bitset_set(&mut known_miss, s);
+            }
         }
     }
 
@@ -1222,5 +1240,60 @@ mod tests {
         let s_uni = fuzzy_score(unicode.as_bytes(), unicode.as_bytes())
             .expect("40k identical Unicode fuzzy match must succeed");
         assert!(s_uni > 0);
+    }
+
+    #[test]
+    fn issue52_build_ancestor_bitset_handles_mft_reversed_directory_chains() {
+        use kanso_win32::{NTFS_ROOT_RECORD_ID, RawFileRecord};
+
+        // Child directories appear BEFORE their parent directory (MFT scan order).
+        let records = vec![
+            RawFileRecord {
+                file_id: 30,
+                parent_id: 20,
+                name: "leaf_hit".to_owned(),
+                size: 0,
+                mtime_unix_secs: 0,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 31,
+                parent_id: 30,
+                name: "target.rs".to_owned(),
+                size: 10,
+                mtime_unix_secs: 0,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 20,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "match_root".to_owned(),
+                size: 0,
+                mtime_unix_secs: 0,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 40,
+                parent_id: 41,
+                name: "deep_miss".to_owned(),
+                size: 0,
+                mtime_unix_secs: 0,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 41,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "other_root".to_owned(),
+                size: 0,
+                mtime_unix_secs: 0,
+                flags: FLAG_IS_DIR,
+            },
+        ];
+        let idx = FileIndex::from_mft_records('C', records, None);
+        let bits = build_ancestor_bitset(&idx, &["match_root".to_owned()]);
+        let hit_dir = idx.slot_for_file_id(0, 30).unwrap() as usize;
+        let miss_dir = idx.slot_for_file_id(0, 40).unwrap() as usize;
+        assert!(bitset_get(&bits, hit_dir));
+        assert!(!bitset_get(&bits, miss_dir));
     }
 }

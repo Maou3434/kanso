@@ -38,8 +38,6 @@ struct SharedState {
     shutdown: bool,
     generation: u64,
     job: Option<JobDispatch>,
-    remaining: Arc<AtomicUsize>,
-    job_panics: Arc<AtomicUsize>,
 }
 
 struct PoolSync {
@@ -47,6 +45,8 @@ struct PoolSync {
     wake_cvar: Condvar,
     done_lock: Mutex<()>,
     done_cvar: Condvar,
+    remaining: AtomicUsize,
+    job_panics: AtomicUsize,
 }
 
 /// Reusable thread pool tuned for scanning contiguous SoA slabs across all logical cores.
@@ -73,12 +73,12 @@ impl SearchPool {
                 shutdown: false,
                 generation: 0,
                 job: None,
-                remaining: Arc::new(AtomicUsize::new(0)),
-                job_panics: Arc::new(AtomicUsize::new(0)),
             }),
             wake_cvar: Condvar::new(),
             done_lock: Mutex::new(()),
             done_cvar: Condvar::new(),
+            remaining: AtomicUsize::new(0),
+            job_panics: AtomicUsize::new(0),
         });
 
         let mut handles = Vec::with_capacity(count);
@@ -87,7 +87,7 @@ impl SearchPool {
             handles.push(thread::spawn(move || {
                 let mut seen_gen = 0u64;
                 loop {
-                    let (job_info, remaining, job_panics) = {
+                    let job_info = {
                         let mut guard = sync.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if guard.shutdown {
@@ -96,17 +96,13 @@ impl SearchPool {
                             if guard.generation != seen_gen {
                                 if let Some(ref job) = guard.job {
                                     seen_gen = job.generation;
-                                    let chunk_count = job.chunk_count;
-                                    let total = job.total;
-                                    let ctx_ptr = job.ctx_ptr;
-                                    let out_ptr = job.out_ptr;
-                                    let run_fn = job.run_fn;
-                                    let rem = Arc::clone(&guard.remaining);
-                                    let panics = Arc::clone(&guard.job_panics);
                                     break (
-                                        (worker_idx, chunk_count, total, ctx_ptr, out_ptr, run_fn),
-                                        rem,
-                                        panics,
+                                        worker_idx,
+                                        job.chunk_count,
+                                        job.total,
+                                        job.ctx_ptr,
+                                        job.out_ptr,
+                                        job.run_fn,
                                     );
                                 }
                             }
@@ -119,9 +115,9 @@ impl SearchPool {
 
                     let (idx, chunk_count, total, ctx_ptr, out_ptr, run_fn) = job_info;
                     if idx < chunk_count {
-                        let chunk = (total + chunk_count - 1) / chunk_count;
-                        let start = idx * chunk;
-                        let end = (start + chunk).min(total);
+                        let chunk = total.div_ceil(chunk_count);
+                        let start = idx.saturating_mul(chunk);
+                        let end = start.saturating_add(chunk).min(total);
                         if start < end {
                             let res = catch_unwind(AssertUnwindSafe(|| {
                                 // SAFETY: `try_execute_chunks` guarantees `ctx_ptr` and `out_ptr` outlive
@@ -129,12 +125,12 @@ impl SearchPool {
                                 unsafe { run_fn(ctx_ptr, idx, start, end, out_ptr) };
                             }));
                             if res.is_err() {
-                                job_panics.fetch_add(1, Ordering::AcqRel);
+                                sync.job_panics.fetch_add(1, Ordering::AcqRel);
                             }
                         }
                     }
 
-                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if sync.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                         let _d = sync.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                         sync.done_cvar.notify_all();
                     }
@@ -179,7 +175,7 @@ impl SearchPool {
         }
 
         let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let chunk_count = self.worker_count.min((total + 4095) / 4096).max(1);
+        let chunk_count = self.worker_count.min(total.div_ceil(4096)).max(1);
         let slots: Vec<SyncSlot<T>> = (0..chunk_count)
             .map(|_| SyncSlot(UnsafeCell::new(None)))
             .collect();
@@ -201,14 +197,12 @@ impl SearchPool {
             }
         }
 
-        let remaining = Arc::new(AtomicUsize::new(self.worker_count));
-        let job_panics = Arc::new(AtomicUsize::new(0));
+        self.sync.remaining.store(self.worker_count, Ordering::Release);
+        self.sync.job_panics.store(0, Ordering::Release);
         {
             let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation = guard.generation.wrapping_add(1);
             let generation = guard.generation;
-            guard.remaining = Arc::clone(&remaining);
-            guard.job_panics = Arc::clone(&job_panics);
             guard.job = Some(JobDispatch {
                 generation,
                 total,
@@ -222,7 +216,7 @@ impl SearchPool {
 
         {
             let mut dguard = self.sync.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-            while remaining.load(Ordering::Acquire) > 0 {
+            while self.sync.remaining.load(Ordering::Acquire) > 0 {
                 dguard = self
                     .sync
                     .done_cvar
@@ -236,7 +230,7 @@ impl SearchPool {
             guard.job = None;
         }
 
-        let panic_count = job_panics.load(Ordering::Acquire);
+        let panic_count = self.sync.job_panics.load(Ordering::Acquire);
         if panic_count > 0 {
             return Err(PoolError::WorkerPanicked { count: panic_count });
         }

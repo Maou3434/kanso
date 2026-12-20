@@ -1347,18 +1347,108 @@ impl FileIndex {
         true // conservatively treat a pre-existing cycle as an ancestor match
     }
 
-    fn reparent_children(&mut self, old_parent_slot: u32, new_parent_slot: u32) {
-        if old_parent_slot == new_parent_slot {
-            return;
-        }
-        for i in 0..self.parents.len() {
-            if i != new_parent_slot as usize
-                && self.parents[i] == old_parent_slot
-                && (self.flags[i] & FLAG_TOMBSTONE) == 0
-            {
-                self.parents[i] = new_parent_slot;
+    fn try_update_slot_in_place(
+        &mut self,
+        slot: u32,
+        parent: u32,
+        name: &str,
+        size: u64,
+        mtime_unix_secs: u32,
+        base_flags: u16,
+    ) -> Result<(), IndexerError> {
+        let name_bytes = name.as_bytes();
+        let orig_name_len = checked_name_len(name_bytes.len())?;
+
+        let lower_unicode: Option<String> = if name.is_ascii() {
+            None
+        } else {
+            Some(name.to_lowercase())
+        };
+        let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
+        let name_len = checked_name_len(lower_byte_len)?;
+        let lower_offset =
+            checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let differs_from_lower = match lower_unicode {
+            Some(ref l) => l.as_bytes() != name_bytes,
+            None => name_bytes.iter().any(u8::is_ascii_uppercase),
+        };
+        let orig_offset = if differs_from_lower {
+            Some(checked_slab_offset(
+                self.name_orig_slab.len(),
+                name_bytes.len(),
+            )?)
+        } else {
+            None
+        };
+
+        let is_dir = (base_flags & FLAG_IS_DIR) != 0;
+
+        self.name_lower_slab.reserve(lower_byte_len + 1);
+        if let Some(ref lower_str) = lower_unicode {
+            self.name_lower_slab.extend_from_slice(lower_str.as_bytes());
+        } else {
+            for &b in name_bytes {
+                if b.is_ascii_uppercase() {
+                    self.name_lower_slab.push(b + 32);
+                } else {
+                    self.name_lower_slab.push(b);
+                }
             }
         }
+        let lower_slice = &self.name_lower_slab[lower_offset as usize..];
+        let sig = compute_signature(lower_slice);
+        let ext_id = {
+            let lower_str = std::str::from_utf8(lower_slice).unwrap_or("");
+            let ext = extract_extension_lower(lower_str, is_dir);
+            self.ext_table.intern(ext)
+        };
+        self.name_lower_slab.push(0);
+
+        let mut flags = base_flags & ALL_KNOWN_FLAGS;
+        if let Some(orig_off) = orig_offset {
+            flags |= FLAG_MIXED_CASE;
+            self.name_orig_slab.extend_from_slice(name_bytes);
+            let new_ref = OrigNameRef {
+                slot,
+                offset: orig_off,
+                len: orig_name_len,
+                _pad: 0,
+            };
+            match self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
+                Ok(pos) => self.orig_refs[pos] = new_ref,
+                Err(pos) => self.orig_refs.insert(pos, new_ref),
+            }
+        } else {
+            flags &= !FLAG_MIXED_CASE;
+            if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
+                self.orig_refs.remove(pos);
+            }
+        }
+
+        let idx = slot as usize;
+        let old_flags = self.flags[idx];
+        if (old_flags & FLAG_TOMBSTONE) != 0 {
+            self.tombstone_count = self.tombstone_count.saturating_sub(1);
+        } else if (old_flags & FLAG_METADATA_STALE) != 0 {
+            self.stale_metadata_count = self.stale_metadata_count.saturating_sub(1);
+        }
+        if (flags & FLAG_TOMBSTONE) != 0 {
+            self.tombstone_count += 1;
+        } else if (flags & FLAG_METADATA_STALE) != 0 {
+            self.stale_metadata_count += 1;
+        }
+
+        self.name_spans[idx] = NameSpan {
+            offset: lower_offset,
+            len: name_len,
+            ext_id,
+        };
+        self.sig_masks[idx] = sig;
+        self.parents[idx] = parent;
+        self.sizes[idx] = size;
+        self.mtimes[idx] = mtime_unix_secs;
+        self.flags[idx] = flags;
+        Ok(())
     }
 
     fn lower_name_for_match(name: &str) -> std::borrow::Cow<'_, [u8]> {
@@ -1656,32 +1746,46 @@ impl FileIndex {
                     return Ok(false);
                 }
 
-                let new_slot = self.try_push_entry_raw(
-                    resolved_parent,
-                    &ev.name,
-                    init_size,
-                    init_mtime,
-                    init_flags,
-                )?;
-                match link_target {
-                    LinkTarget::Primary => {
-                        self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                // Preserve directory slots on rename/move/replay so child parent pointers stay valid
+                // without an O(N) full-column `reparent_children` scan.
+                let new_slot = if let Some((old_slot, true)) = old_slot_to_reparent
+                    && old_slot != root_slot
+                    && matches!(link_target, LinkTarget::Primary)
+                {
+                    self.try_update_slot_in_place(
+                        old_slot,
+                        resolved_parent,
+                        &ev.name,
+                        init_size,
+                        init_mtime,
+                        init_flags,
+                    )?;
+                    self.mft_to_slot[volume_idx].insert(ev.file_id, old_slot);
+                    old_slot
+                } else {
+                    let s = self.try_push_entry_raw(
+                        resolved_parent,
+                        &ev.name,
+                        init_size,
+                        init_mtime,
+                        init_flags,
+                    )?;
+                    match link_target {
+                        LinkTarget::Primary => {
+                            self.mft_to_slot[volume_idx].insert(ev.file_id, s);
+                        }
+                        LinkTarget::NewExtra => {
+                            self.mft_extra_slots[volume_idx]
+                                .entry(ev.file_id)
+                                .or_default()
+                                .push(s);
+                        }
+                        LinkTarget::ReplaceExtra(old_slot) => {
+                            self.replace_extra_slot(volume_idx, ev.file_id, old_slot, s);
+                        }
                     }
-                    LinkTarget::NewExtra => {
-                        self.mft_extra_slots[volume_idx]
-                            .entry(ev.file_id)
-                            .or_default()
-                            .push(new_slot);
-                    }
-                    LinkTarget::ReplaceExtra(old_slot) => {
-                        self.replace_extra_slot(volume_idx, ev.file_id, old_slot, new_slot);
-                    }
-                }
-
-                // If a directory was renamed/moved, re-parent its live children to `new_slot`!
-                if let Some((old_slot, true)) = old_slot_to_reparent {
-                    self.reparent_children(old_slot, new_slot);
-                }
+                    s
+                };
 
                 // Refresh metadata immediately if stale or Create (when a MetadataProvider is present).
                 if (self.flags[new_slot as usize] & FLAG_METADATA_STALE) != 0 {
@@ -1932,7 +2036,18 @@ impl FileIndex {
                     report.applied_events += 1;
                 }
                 max_processed_usn = Some(max_processed_usn.map_or(ev.usn, |m| m.max(ev.usn)));
-                self.drain_resolvable_orphans(volume_idx, provider, &mut path_buf, &mut report)?;
+                if !self.pending_orphans[volume_idx].is_empty()
+                    && applied
+                    && (ev.is_dir || (ev.flags & FLAG_IS_DIR) != 0)
+                    && matches!(ev.kind, UsnChangeKind::Create | UsnChangeKind::RenameNew)
+                {
+                    self.drain_resolvable_orphans(
+                        volume_idx,
+                        provider,
+                        &mut path_buf,
+                        &mut report,
+                    )?;
+                }
                 Ok(())
             })();
             if let Err(err) = step_res {
@@ -3862,5 +3977,103 @@ mod tests {
         crate::persistence::save_snapshot_checked(&idx, &snap).expect("save");
         let loaded = crate::persistence::load_snapshot_checked(&snap).expect("reload");
         assert_eq!(loaded.volume_sync_state(0), Some(VolumeSyncState::InSync));
+    }
+
+    #[test]
+    fn issue52_directory_rename_preserves_slot_in_place_without_tombstones() {
+        let mut idx = FileIndex::from_mft_records(
+            'C',
+            vec![
+                RawFileRecord {
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "old_dir".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 100,
+                    flags: FLAG_IS_DIR,
+                },
+                RawFileRecord {
+                    file_id: 101,
+                    parent_id: 100,
+                    name: "child.rs".to_owned(),
+                    size: 42,
+                    mtime_unix_secs: 100,
+                    flags: 0,
+                },
+            ],
+            Some(UsnJournalCheckpoint {
+                journal_id: 7,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+        );
+        let orig_dir_slot = idx.slot_for_file_id(0, 100).expect("dir slot");
+        let child_slot = idx.slot_for_file_id(0, 101).expect("child slot");
+
+        // Rename lowercase -> MixedCase in place.
+        idx.apply_usn_events(
+            0,
+            &[
+                UsnChangeEvent {
+                    usn: 2,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "old_dir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0x0000_1000,
+                    kind: UsnChangeKind::RenameOld,
+                },
+                UsnChangeEvent {
+                    usn: 3,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "NewDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0x0000_2000,
+                    kind: UsnChangeKind::RenameNew,
+                },
+            ],
+        );
+        assert_eq!(idx.slot_for_file_id(0, 100), Some(orig_dir_slot));
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.display_name(orig_dir_slot), "NewDir");
+        let mut p = String::new();
+        idx.resolve_path(child_slot, &mut p);
+        assert_eq!(p, r"C:\NewDir\child.rs");
+        assert!(idx.validate_invariants().is_ok());
+
+        // Rename MixedCase -> lowercase in place (removes orig_refs entry cleanly).
+        idx.apply_usn_events(
+            0,
+            &[
+                UsnChangeEvent {
+                    usn: 4,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "NewDir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0x0000_1000,
+                    kind: UsnChangeKind::RenameOld,
+                },
+                UsnChangeEvent {
+                    usn: 5,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "final_dir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0x0000_2000,
+                    kind: UsnChangeKind::RenameNew,
+                },
+            ],
+        );
+        assert_eq!(idx.slot_for_file_id(0, 100), Some(orig_dir_slot));
+        assert_eq!(idx.tombstone_count(), 0);
+        idx.resolve_path(child_slot, &mut p);
+        assert_eq!(p, r"C:\final_dir\child.rs");
+        assert!(idx.validate_invariants().is_ok());
     }
 }

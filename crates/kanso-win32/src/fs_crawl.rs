@@ -293,6 +293,7 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
                             .diagnostics
                             .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
                     }
+                    let mut pushed_subdirs = 0usize;
                     match read_res {
                         Ok(()) => {
                             let base_slot = guard.entries.len();
@@ -302,6 +303,7 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
                                 guard.done = true;
                             } else {
                                 guard.entries.append(&mut local_entries);
+                                pushed_subdirs = local_subdirs.len();
                                 for (rel_idx, subpath) in local_subdirs.drain(..) {
                                     let slot_u32 = (base_slot + rel_idx) as u32;
                                     guard.queue.push(PendingDir {
@@ -320,7 +322,11 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
                     if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
                         guard.done = true;
                     }
-                    cvar.notify_all();
+                    if guard.done || guard.capacity_exceeded || pushed_subdirs > 1 {
+                        cvar.notify_all();
+                    } else if pushed_subdirs == 1 {
+                        cvar.notify_one();
+                    }
                 }
             }));
 
