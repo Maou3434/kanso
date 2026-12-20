@@ -272,7 +272,32 @@ fn encode_snapshot_bytes(index: &FileIndex) -> Result<([u8; HEADER_SIZE], Vec<u8
         .validate_invariants()
         .map_err(PersistenceError::InvariantViolation)?;
 
-    let total_mft_mappings: usize = index.mft_to_slot.iter().map(FxHashMap::len).sum();
+    let mut per_vol_pairs: Vec<Vec<(u64, bool, u32)>> = Vec::with_capacity(index.volumes.len());
+    let mut total_mft_mappings: usize = 0;
+    for vi in 0..index.volumes.len() {
+        let map = &index.mft_to_slot[vi];
+        let extra = &index.mft_extra_slots[vi];
+        let mut pairs: Vec<(u64, bool, u32)> =
+            Vec::with_capacity(map.len() + extra.values().map(Vec::len).sum::<usize>());
+        for (&fid, &slot) in map {
+            pairs.push((fid, false, slot));
+        }
+        for (&fid, slots) in extra {
+            let primary = map.get(&fid).copied();
+            for &slot in slots {
+                if Some(slot) != primary {
+                    pairs.push((fid, true, slot));
+                }
+            }
+        }
+        pairs.sort_unstable_by_key(|&(fid, is_extra, slot)| (fid, is_extra, slot));
+        pairs.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+        total_mft_mappings = total_mft_mappings.checked_add(pairs.len()).ok_or_else(|| {
+            PersistenceError::InvalidData("total MFT mapping count overflow".to_owned())
+        })?;
+        per_vol_pairs.push(pairs);
+    }
+
     let est = index.memory_breakdown().total_bytes + total_mft_mappings * 12 + 4096;
     let mut payload = Vec::with_capacity(est);
 
@@ -296,8 +321,7 @@ fn encode_snapshot_bytes(index: &FileIndex) -> Result<([u8; HEADER_SIZE], Vec<u8
     }
 
     for (vi, vol) in index.volumes.iter().enumerate() {
-        let map = &index.mft_to_slot[vi];
-        let map_len = u32::try_from(map.len()).map_err(|_| {
+        let map_len = u32::try_from(per_vol_pairs[vi].len()).map_err(|_| {
             PersistenceError::InvalidData("mft_to_slot length exceeds u32::MAX".to_owned())
         })?;
         payload.extend_from_slice(&(vol.drive_letter as u32).to_le_bytes());
@@ -319,12 +343,10 @@ fn encode_snapshot_bytes(index: &FileIndex) -> Result<([u8; HEADER_SIZE], Vec<u8
         payload.extend_from_slice(&map_len.to_le_bytes());
     }
 
-    // Persist deterministic sorted `(file_id, slot)` pairs per volume so warm restarts support
-    // immediate incremental USN replay without losing lookup state.
-    for map in &index.mft_to_slot {
-        let mut pairs: Vec<(u64, u32)> = map.iter().map(|(&fid, &slot)| (fid, slot)).collect();
-        pairs.sort_unstable_by_key(|&(fid, _)| fid);
-        for (fid, slot) in pairs {
+    // Persist deterministic sorted `(file_id, slot)` pairs (primary before extra hard-link slots)
+    // per volume so warm restarts preserve full hard-link tracking for incremental USN replay.
+    for pairs in per_vol_pairs {
+        for (fid, _is_extra, slot) in pairs {
             payload.extend_from_slice(&fid.to_le_bytes());
             payload.extend_from_slice(&slot.to_le_bytes());
         }
@@ -598,6 +620,7 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
     }
 
     let mut mft_to_slot = Vec::with_capacity(volume_count);
+    let mut mft_extra_slots: Vec<FxHashMap<u64, Vec<u32>>> = Vec::with_capacity(volume_count);
     for (vi, map_len) in expected_map_lens.into_iter().enumerate() {
         let vol_map_bytes = map_len
             .checked_mul(12)
@@ -608,6 +631,7 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
             ));
         }
         let mut map = FxHashMap::default();
+        let mut extra: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
         map.try_reserve(map_len).map_err(|_| {
             PersistenceError::InvalidData("mft_to_slot map allocation failed".to_owned())
         })?;
@@ -620,13 +644,23 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
                     "volume {vi} mft_to_slot entry slot {slot} >= entry_count {n}"
                 )));
             }
-            map.insert(fid, slot);
+            if let Some(&primary) = map.get(&fid) {
+                if slot != primary {
+                    let list = extra.entry(fid).or_default();
+                    if !list.contains(&slot) {
+                        list.push(slot);
+                    }
+                }
+            } else {
+                map.insert(fid, slot);
+            }
         }
         // If mappings are missing on a volume that expects incremental sync, disable sync explicitly!
         if map.is_empty() && volumes[vi].sync_state == VolumeSyncState::InSync {
             volumes[vi].sync_state = VolumeSyncState::NeedsRescan;
         }
         mft_to_slot.push(map);
+        mft_extra_slots.push(extra);
     }
 
     // Reject unexpected trailing payload bytes.
@@ -656,7 +690,6 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
     // Validate cycle freedom of the entire parent graph in O(n) before returning.
     validate_parent_graph_acyclic(&parents)?;
 
-    let mft_extra_slots = (0..volume_count).map(|_| FxHashMap::default()).collect();
     let pending_renames = (0..volume_count).map(|_| FxHashMap::default()).collect();
     let pending_orphans = (0..volume_count).map(|_| Vec::new()).collect();
 
@@ -1097,6 +1130,74 @@ mod tests {
         save_snapshot(&idx, &path).expect("save snapshot with pending rename");
         let reloaded = load_snapshot_checked(&path).expect("load snapshot");
         assert_eq!(reloaded.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue71_snapshot_roundtrip_preserves_hard_link_extra_slots() {
+        let dir = unique_test_dir("hard_links_roundtrip");
+        let path = dir.join("hard_links.bin");
+        let cp = UsnJournalCheckpoint {
+            journal_id: 99,
+            first_usn: 0,
+            next_usn: 100,
+        };
+        let recs = vec![
+            RawFileRecord {
+                file_id: 20,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Sys".to_owned(),
+                size: 0,
+                mtime_unix_secs: 10,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "link_a.dll".to_owned(),
+                size: 512,
+                mtime_unix_secs: 50,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: 20,
+                name: "link_b.dll".to_owned(),
+                size: 512,
+                mtime_unix_secs: 50,
+                flags: 0,
+            },
+        ];
+        let idx = FileIndex::from_mft_records('C', recs, Some(cp));
+        assert_eq!(idx.slots_for_file_id(0, 30).len(), 2);
+
+        save_snapshot_checked(&idx, &path).expect("save hard-link snapshot");
+        let mut reloaded = load_snapshot_checked(&path).expect("load hard-link snapshot");
+        assert_eq!(reloaded.slots_for_file_id(0, 30).len(), 2);
+
+        // USN Delete after reload must tombstone BOTH primary and secondary hard-link slots.
+        reloaded
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 105,
+                    file_id: 30,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "link_a.dll".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0,
+                    kind: UsnChangeKind::Delete,
+                }],
+                None,
+            )
+            .expect("delete hard links after reload");
+        assert!(reloaded.slots_for_file_id(0, 30).is_empty());
+        reloaded.compact_tombstones();
+        assert_eq!(reloaded.tombstone_count(), 0);
+        for s in 0..reloaded.len() as u32 {
+            assert!(!reloaded.display_name(s).contains("link_"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

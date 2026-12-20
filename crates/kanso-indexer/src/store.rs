@@ -220,6 +220,7 @@ pub(crate) struct PendingRename {
     pub mtime: u32,
     pub was_stale: bool,
     pub is_dir: bool,
+    pub is_primary: bool,
 }
 
 /// Exact in-memory byte accounting of all SoA slabs and lookup tables.
@@ -1199,9 +1200,109 @@ impl FileIndex {
     }
 
     fn reparent_children(&mut self, old_parent_slot: u32, new_parent_slot: u32) {
+        if old_parent_slot == new_parent_slot {
+            return;
+        }
         for i in 0..self.parents.len() {
-            if self.parents[i] == old_parent_slot && (self.flags[i] & FLAG_TOMBSTONE) == 0 {
+            if i != new_parent_slot as usize
+                && self.parents[i] == old_parent_slot
+                && (self.flags[i] & FLAG_TOMBSTONE) == 0
+            {
                 self.parents[i] = new_parent_slot;
+            }
+        }
+    }
+
+    fn lower_name_for_match(name: &str) -> std::borrow::Cow<'_, [u8]> {
+        if name.is_ascii() {
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(
+                    name.bytes().map(|b| b.to_ascii_lowercase()).collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(name.as_bytes())
+            }
+        } else {
+            std::borrow::Cow::Owned(name.to_lowercase().into_bytes())
+        }
+    }
+
+    /// Finds a live slot matching `(file_id, parent_slot, Unicode-lowercased name)` across both
+    /// primary `mft_to_slot` and secondary `mft_extra_slots`. Returns `(slot, is_primary)`.
+    fn find_matching_slot(
+        &self,
+        volume_idx: usize,
+        file_id: u64,
+        parent_slot: Option<u32>,
+        name: &str,
+    ) -> Option<(u32, bool)> {
+        let p_slot = parent_slot?;
+        let needle = Self::lower_name_for_match(name);
+        if let Some(&slot) = self.mft_to_slot[volume_idx].get(&file_id) {
+            let idx = slot as usize;
+            if (self.flags[idx] & FLAG_TOMBSTONE) == 0
+                && self.parents[idx] == p_slot
+                && self.lower_name_bytes(slot) == needle.as_ref()
+            {
+                return Some((slot, true));
+            }
+        }
+        if let Some(extras) = self.mft_extra_slots[volume_idx].get(&file_id) {
+            for &slot in extras {
+                let idx = slot as usize;
+                if (self.flags[idx] & FLAG_TOMBSTONE) == 0
+                    && self.parents[idx] == p_slot
+                    && self.lower_name_bytes(slot) == needle.as_ref()
+                {
+                    return Some((slot, false));
+                }
+            }
+        }
+        None
+    }
+
+    fn replace_extra_slot(&mut self, volume_idx: usize, file_id: u64, old_slot: u32, new_slot: u32) {
+        let extras = self.mft_extra_slots[volume_idx].entry(file_id).or_default();
+        if let Some(pos) = extras.iter().position(|&s| s == old_slot) {
+            extras[pos] = new_slot;
+        } else {
+            extras.push(new_slot);
+        }
+    }
+
+    fn remove_link_slot_and_promote(
+        &mut self,
+        volume_idx: usize,
+        file_id: u64,
+        slot: u32,
+        root_slot: u32,
+    ) {
+        if slot != root_slot {
+            self.mark_tombstone_slot(slot);
+        }
+        let is_primary = self.mft_to_slot[volume_idx].get(&file_id).copied() == Some(slot);
+        if is_primary {
+            self.mft_to_slot[volume_idx].remove(&file_id);
+            let mut promoted = None;
+            if let Some(extras) = self.mft_extra_slots[volume_idx].get_mut(&file_id) {
+                while let Some(cand) = extras.first().copied() {
+                    extras.remove(0);
+                    if (self.flags[cand as usize] & FLAG_TOMBSTONE) == 0 {
+                        promoted = Some(cand);
+                        break;
+                    }
+                }
+                if extras.is_empty() {
+                    self.mft_extra_slots[volume_idx].remove(&file_id);
+                }
+            }
+            if let Some(p) = promoted {
+                self.mft_to_slot[volume_idx].insert(file_id, p);
+            }
+        } else if let Some(extras) = self.mft_extra_slots[volume_idx].get_mut(&file_id) {
+            extras.retain(|&s| s != slot);
+            if extras.is_empty() {
+                self.mft_extra_slots[volume_idx].remove(&file_id);
             }
         }
     }
@@ -1248,7 +1349,27 @@ impl FileIndex {
                 Ok(true)
             }
             UsnChangeKind::RenameOld => {
-                if let Some(&old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                let old_parent_slot = if ev.parent_id == NTFS_ROOT_RECORD_ID {
+                    Some(root_slot)
+                } else {
+                    self.mft_to_slot[volume_idx].get(&ev.parent_id).copied()
+                };
+                let has_extra = self.mft_extra_slots[volume_idx]
+                    .get(&ev.file_id)
+                    .is_some_and(|v| !v.is_empty());
+                let matched = self
+                    .find_matching_slot(volume_idx, ev.file_id, old_parent_slot, &ev.name)
+                    .or_else(|| {
+                        if !has_extra {
+                            self.mft_to_slot[volume_idx]
+                                .get(&ev.file_id)
+                                .copied()
+                                .map(|s| (s, true))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((old_slot, is_primary)) = matched {
                     if old_slot != root_slot {
                         let idx = old_slot as usize;
                         let saved = PendingRename {
@@ -1257,6 +1378,7 @@ impl FileIndex {
                             mtime: self.mtimes[idx],
                             was_stale: (self.flags[idx] & FLAG_METADATA_STALE) != 0,
                             is_dir: (self.flags[idx] & FLAG_IS_DIR) != 0,
+                            is_primary,
                         };
                         self.pending_renames[volume_idx].insert(ev.file_id, saved);
                         self.mark_tombstone_slot(old_slot);
@@ -1280,42 +1402,76 @@ impl FileIndex {
                     return Ok(false);
                 };
 
+                enum LinkTarget {
+                    Primary,
+                    NewExtra,
+                    ReplaceExtra(u32),
+                }
+
                 let paired_rename = if ev.kind == UsnChangeKind::RenameNew {
                     self.pending_renames[volume_idx].remove(&ev.file_id)
                 } else {
                     None
                 };
 
-                // Preserve existing slot metadata if the file_id was already present (e.g. unpaired RenameNew).
-                let existing_slot = self.mft_to_slot[volume_idx].get(&ev.file_id).copied();
-                let mut add_as_hard_link = false;
-                let (init_size, init_mtime, mut init_flags, old_slot_to_reparent) =
+                let (init_size, init_mtime, mut init_flags, old_slot_to_reparent, link_target) =
                     if let Some(pr) = paired_rename {
                         let f = if pr.was_stale {
                             ev.flags | FLAG_METADATA_STALE
                         } else {
                             ev.flags
                         };
-                        (pr.size, pr.mtime, f, Some((pr.old_slot, pr.is_dir)))
-                    } else if let Some(old_slot) = existing_slot {
+                        let target = if pr.is_primary {
+                            LinkTarget::Primary
+                        } else {
+                            LinkTarget::ReplaceExtra(pr.old_slot)
+                        };
+                        (pr.size, pr.mtime, f, Some((pr.old_slot, pr.is_dir)), target)
+                    } else if let Some((matched_slot, is_primary)) = self.find_matching_slot(
+                        volume_idx,
+                        ev.file_id,
+                        Some(resolved_parent),
+                        &ev.name,
+                    ) {
+                        // Replay/in-place update of an existing primary or secondary hard link
+                        // matching exact `(parent_slot, Unicode-lowercased name)`.
+                        let idx = matched_slot as usize;
+                        let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
+                        let sz = self.sizes[idx];
+                        let mt = self.mtimes[idx];
+                        let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
+                        if matched_slot != root_slot {
+                            self.mark_tombstone_slot(matched_slot);
+                        }
+                        let f = if stale || ev.kind == UsnChangeKind::Create {
+                            ev.flags | FLAG_METADATA_STALE
+                        } else {
+                            ev.flags
+                        };
+                        let target = if is_primary {
+                            LinkTarget::Primary
+                        } else {
+                            LinkTarget::ReplaceExtra(matched_slot)
+                        };
+                        (sz, mt, f, Some((matched_slot, is_dir)), target)
+                    } else if let Some(old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id).copied() {
                         let idx = old_slot as usize;
                         let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
                         let sz = self.sizes[idx];
                         let mt = self.mtimes[idx];
                         let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
-                        let same_location = self.parents[idx] == resolved_parent
-                            && self.display_name(old_slot).eq_ignore_ascii_case(&ev.name);
-                        if ev.kind == UsnChangeKind::Create && !is_dir && !ev.is_dir && !same_location
+                        if ev.kind == UsnChangeKind::Create
+                            && !is_dir
+                            && !ev.is_dir
                             && (self.flags[idx] & FLAG_TOMBSTONE) == 0
                         {
                             // New NTFS hard link at a distinct path for an existing live file_id.
-                            add_as_hard_link = true;
                             let f = if stale {
                                 ev.flags | FLAG_METADATA_STALE
                             } else {
                                 ev.flags
                             };
-                            (sz, mt, f, None)
+                            (sz, mt, f, None, LinkTarget::NewExtra)
                         } else {
                             if old_slot != root_slot {
                                 self.mark_tombstone_slot(old_slot);
@@ -1325,11 +1481,11 @@ impl FileIndex {
                             } else {
                                 ev.flags
                             };
-                            (sz, mt, f, Some((old_slot, is_dir)))
+                            (sz, mt, f, Some((old_slot, is_dir)), LinkTarget::Primary)
                         }
                     } else {
                         // Brand-new entry: never leave silent zero-valued metadata marked current!
-                        (0, 0, ev.flags | FLAG_METADATA_STALE, None)
+                        (0, 0, ev.flags | FLAG_METADATA_STALE, None, LinkTarget::Primary)
                     };
 
                 if ev.is_dir {
@@ -1343,13 +1499,19 @@ impl FileIndex {
                     init_mtime,
                     init_flags,
                 )?;
-                if add_as_hard_link {
-                    self.mft_extra_slots[volume_idx]
-                        .entry(ev.file_id)
-                        .or_default()
-                        .push(new_slot);
-                } else {
-                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                match link_target {
+                    LinkTarget::Primary => {
+                        self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                    }
+                    LinkTarget::NewExtra => {
+                        self.mft_extra_slots[volume_idx]
+                            .entry(ev.file_id)
+                            .or_default()
+                            .push(new_slot);
+                    }
+                    LinkTarget::ReplaceExtra(old_slot) => {
+                        self.replace_extra_slot(volume_idx, ev.file_id, old_slot, new_slot);
+                    }
                 }
 
                 // If a directory was renamed/moved, re-parent its live children to `new_slot`!
@@ -1382,13 +1544,101 @@ impl FileIndex {
                 Ok(true)
             }
             UsnChangeKind::Other => {
+                if (ev.reason & USN_REASON_HARD_LINK_CHANGE) != 0 {
+                    // Reconcile existing hard-link slots: refresh live links and tombstone
+                    // unlinked paths returning `NotFound` (promoting an extra slot if primary died).
+                    let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
+                    for slot in all_slots {
+                        if (self.flags[slot as usize] & FLAG_TOMBSTONE) != 0 {
+                            continue;
+                        }
+                        if let Some(prov) = provider
+                            && self.try_resolve_path(slot, path_buf).is_ok()
+                        {
+                            match prov.fetch_metadata(path_buf) {
+                                Ok(meta) => {
+                                    let idx = slot as usize;
+                                    self.sizes[idx] = meta.size;
+                                    self.mtimes[idx] = meta.mtime_unix_secs;
+                                    self.clear_stale_slot(slot);
+                                    if let Some(attr_flags) = meta.flags {
+                                        let preserved =
+                                            self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+                                        let safe_attrs = attr_flags
+                                            & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
+                                        self.flags[idx] = preserved | safe_attrs;
+                                    }
+                                    report.metadata_refreshed += 1;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    self.remove_link_slot_and_promote(
+                                        volume_idx,
+                                        ev.file_id,
+                                        slot,
+                                        root_slot,
+                                    );
+                                }
+                                Err(_) => {
+                                    self.mark_stale_slot(slot);
+                                    report.metadata_refresh_failures += 1;
+                                }
+                            }
+                        } else {
+                            self.mark_stale_slot(slot);
+                            report.metadata_refresh_failures += 1;
+                        }
+                    }
+
+                    // If `(ev.parent_id, ev.name)` describes a newly added hard link present on disk,
+                    // insert it into `mft_to_slot` (or `mft_extra_slots` when a primary already exists).
+                    if !ev.name.is_empty() && !ev.is_dir {
+                        let parent_slot = if ev.parent_id == NTFS_ROOT_RECORD_ID {
+                            Some(root_slot)
+                        } else {
+                            self.mft_to_slot[volume_idx].get(&ev.parent_id).copied()
+                        };
+                        if let Some(p_slot) = parent_slot
+                            && self
+                                .find_matching_slot(volume_idx, ev.file_id, Some(p_slot), &ev.name)
+                                .is_none()
+                            && let Some(prov) = provider
+                            && self.try_resolve_path(p_slot, path_buf).is_ok()
+                        {
+                            path_buf.push('\\');
+                            path_buf.push_str(&ev.name);
+                            if let Ok(meta) = prov.fetch_metadata(path_buf) {
+                                let safe_attrs = meta.flags.unwrap_or(0)
+                                    & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
+                                let new_flags =
+                                    (ev.flags & !(FLAG_TOMBSTONE | FLAG_METADATA_STALE)) | safe_attrs;
+                                let new_slot = self.try_push_entry(
+                                    p_slot,
+                                    &ev.name,
+                                    meta.size,
+                                    meta.mtime_unix_secs,
+                                    new_flags,
+                                )?;
+                                if self.mft_to_slot[volume_idx].contains_key(&ev.file_id) {
+                                    self.mft_extra_slots[volume_idx]
+                                        .entry(ev.file_id)
+                                        .or_default()
+                                        .push(new_slot);
+                                } else {
+                                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                                }
+                                report.metadata_refreshed += 1;
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
+
                 let invalidates_meta = (ev.reason
                     & (USN_REASON_DATA_OVERWRITE
                         | USN_REASON_DATA_EXTEND
                         | USN_REASON_DATA_TRUNCATION
                         | USN_REASON_FILE_CREATE
-                        | USN_REASON_BASIC_INFO_CHANGE
-                        | USN_REASON_HARD_LINK_CHANGE))
+                        | USN_REASON_BASIC_INFO_CHANGE))
                     != 0;
                 if invalidates_meta {
                     let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
@@ -2838,6 +3088,170 @@ mod tests {
         assert_eq!(report.refreshed, 2);
         assert_eq!(report.remaining_stale, 0);
         assert_eq!(idx.stale_metadata_count(), 0);
+        assert!(idx.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn issue71_hard_link_rename_unicode_create_dedup_and_hard_link_change() {
+        let cp = UsnJournalCheckpoint {
+            journal_id: 500,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        let recs = vec![
+            RawFileRecord {
+                file_id: 20,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Sys".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "link_a.dll".to_owned(),
+                size: 200,
+                mtime_unix_secs: 10,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: 20,
+                name: "link_b.dll".to_owned(),
+                size: 200,
+                mtime_unix_secs: 10,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 40,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Café.txt".to_owned(),
+                size: 50,
+                mtime_unix_secs: 10,
+                flags: 0,
+            },
+        ];
+        let mut idx = FileIndex::from_mft_records('C', recs, Some(cp));
+
+        // 1. Renaming secondary hard link `C:\Sys\link_b.dll` -> `C:\Sys\link_b_new.dll`
+        //    must preserve primary `C:\link_a.dll`.
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[
+                UsnChangeEvent {
+                    usn: 11,
+                    file_id: 30,
+                    parent_id: 20,
+                    name: "link_b.dll".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameOld,
+                },
+                UsnChangeEvent {
+                    usn: 12,
+                    file_id: 30,
+                    parent_id: 20,
+                    name: "link_b_new.dll".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameNew,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let mut paths: Vec<String> = idx
+            .slots_for_file_id(0, 30)
+            .into_iter()
+            .map(|s| {
+                let mut p = String::new();
+                idx.resolve_path(s, &mut p);
+                p
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["C:\\Sys\\link_b_new.dll", "C:\\link_a.dll"]);
+
+        // 2. Replaying Create for secondary link and Unicode case variant must NOT duplicate slots.
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[
+                UsnChangeEvent {
+                    usn: 13,
+                    file_id: 30,
+                    parent_id: 20,
+                    name: "LINK_B_NEW.DLL".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                },
+                UsnChangeEvent {
+                    usn: 14,
+                    file_id: 40,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "CAFÉ.TXT".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(idx.slots_for_file_id(0, 30).len(), 2);
+        assert_eq!(idx.slots_for_file_id(0, 40).len(), 1);
+
+        // 3. `USN_REASON_HARD_LINK_CHANGE` adds a new link present on disk and tombstones an
+        //    unlinked primary link returning NotFound (promoting the surviving secondary link).
+        struct HardLinkFs;
+        impl MetadataProvider for HardLinkFs {
+            fn fetch_metadata(&self, path: &str) -> Result<EntryMetadata, std::io::Error> {
+                if path.eq_ignore_ascii_case("C:\\Sys\\link_c.dll")
+                    || path.eq_ignore_ascii_case("C:\\Sys\\link_b_new.dll")
+                {
+                    Ok(EntryMetadata {
+                        size: 200,
+                        mtime_unix_secs: 20,
+                        flags: Some(0),
+                    })
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unlinked"))
+                }
+            }
+        }
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 15,
+                file_id: 30,
+                parent_id: 20,
+                name: "link_c.dll".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: USN_REASON_HARD_LINK_CHANGE,
+                kind: UsnChangeKind::Other,
+            }],
+            Some(&HardLinkFs),
+        )
+        .unwrap();
+        let mut after_hl: Vec<String> = idx
+            .slots_for_file_id(0, 30)
+            .into_iter()
+            .map(|s| {
+                let mut p = String::new();
+                idx.resolve_path(s, &mut p);
+                p
+            })
+            .collect();
+        after_hl.sort_by_key(|p| p.to_ascii_lowercase());
+        assert_eq!(after_hl.len(), 2);
+        assert!(after_hl[0].eq_ignore_ascii_case("C:\\Sys\\link_b_new.dll"));
+        assert!(after_hl[1].eq_ignore_ascii_case("C:\\Sys\\link_c.dll"));
         assert!(idx.validate_invariants().is_ok());
     }
 }
