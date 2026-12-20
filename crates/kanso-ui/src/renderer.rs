@@ -13,14 +13,18 @@ use std::ffi::c_void;
 use kanso_core::RgbaColor;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -40,7 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -51,10 +55,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{HRESULT, Interface, PCWSTR, Result as WinResult};
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::layout::{DrawCmd, GlassAppearance, Rect, TextAlign, TextStyle, estimate_text_size};
+use crate::layout::{
+    DrawCmd, GlassAppearance, Rect, TextAlign, TextFont, TextStyle, VectorShape,
+    estimate_text_size,
+};
 use crate::liquid_glass::LiquidGlassPass;
 
 #[inline]
@@ -111,6 +118,7 @@ struct TextFormatKey {
     size_tenths: u32,
     weight: u16,
     align: u8,
+    font: TextFont,
 }
 
 /// GPU/DirectComposition COM pipeline.
@@ -122,9 +130,10 @@ struct GpuResources {
     target_bitmap: Option<ID2D1Bitmap1>,
     rtv: Option<ID3D11RenderTargetView>,
     solid_brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
     dc: ID2D1DeviceContext,
     _d2d_device: ID2D1Device,
-    _d2d_factory: ID2D1Factory1,
+    d2d_factory: ID2D1Factory1,
     dcomp_visual: IDCompositionVisual,
     dcomp_target: IDCompositionTarget,
     dcomp: IDCompositionDevice,
@@ -223,6 +232,19 @@ impl GpuResources {
                 None,
             )?;
 
+            let round_stroke = d2d_factory
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES1 {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .ok()
+                .and_then(|s| s.cast::<ID2D1StrokeStyle>().ok());
+
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let dcomp_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let dcomp_visual = dcomp.CreateVisual()?;
@@ -237,9 +259,10 @@ impl GpuResources {
                 target_bitmap: None,
                 rtv: None,
                 solid_brush,
+                round_stroke,
                 dc,
                 _d2d_device: d2d_device,
-                _d2d_factory: d2d_factory,
+                d2d_factory,
                 dcomp_visual,
                 dcomp_target,
                 dcomp,
@@ -302,6 +325,7 @@ struct TextCacheKey {
     weight: u16,
     align: u8,
     tabular_nums: bool,
+    font: TextFont,
 }
 
 const MAX_TEXT_LAYOUT_CACHE: usize = 256;
@@ -318,6 +342,8 @@ pub struct D2dOverlayRenderer {
     gpu: Option<GpuResources>,
     dwrite: IDWriteFactory,
     tabular_typography: Option<IDWriteTypography>,
+    /// Resolved native Windows system icon font (`Segoe Fluent Icons` on Win11, `Segoe MDL2 Assets` fallback).
+    icon_font_family: Vec<u16>,
     /// Lightweight premultiplied-BGRA copy retained only so icons survive GPU device-lost recovery.
     icon_recovery_store: HashMap<String, (u32, Vec<u8>)>,
     last_backdrop: Option<(u32, u32, Vec<u8>)>,
@@ -349,8 +375,8 @@ impl D2dOverlayRenderer {
         let scale = scale.max(1.0);
 
         let gpu = GpuResources::create(hwnd, width_px, height_px, scale)?;
-        // SAFETY: Initializing DirectWrite factory and OpenType `'tnum'` typography feature.
-        let (dwrite, tabular_typography) = unsafe {
+        // SAFETY: Initializing DirectWrite factory, OpenType `'tnum'`, and probing system icon font.
+        let (dwrite, tabular_typography, icon_font_family) = unsafe {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let typo = dwrite.CreateTypography().ok();
             if let Some(ref t) = typo {
@@ -359,7 +385,27 @@ impl D2dOverlayRenderer {
                     parameter: 1,
                 });
             }
-            (dwrite, typo)
+            let fluent_w: Vec<u16> = "Segoe Fluent Icons\0".encode_utf16().collect();
+            let mut has_fluent = false;
+            let mut col: Option<IDWriteFontCollection> = None;
+            if dwrite.GetSystemFontCollection(&mut col, false).is_ok()
+                && let Some(c) = col
+            {
+                let mut idx = 0u32;
+                let mut exists = BOOL(0);
+                if c.FindFamilyName(PCWSTR(fluent_w.as_ptr()), &mut idx, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+                {
+                    has_fluent = true;
+                }
+            }
+            let icon_family = if has_fluent {
+                fluent_w
+            } else {
+                "Segoe MDL2 Assets\0".encode_utf16().collect()
+            };
+            (dwrite, typo, icon_family)
         };
 
         Ok(Self {
@@ -369,6 +415,7 @@ impl D2dOverlayRenderer {
             gpu: Some(gpu),
             dwrite,
             tabular_typography,
+            icon_font_family,
             icon_recovery_store: HashMap::new(),
             last_backdrop: None,
             text_formats: HashMap::new(),
@@ -795,19 +842,24 @@ impl D2dOverlayRenderer {
                 TextAlign::Center => 1,
                 TextAlign::Trailing => 2,
             },
+            font: style.font,
         };
         if let Some(fmt) = self.text_formats.get(&key) {
             return Some(fmt.clone());
         }
 
-        let family: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
+        let ui_family: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
+        let family_ptr = match style.font {
+            TextFont::Ui => ui_family.as_ptr(),
+            TextFont::Icons => self.icon_font_family.as_ptr(),
+        };
         let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
         // SAFETY: Creating a cached DirectWrite text format object.
         unsafe {
             let fmt = self
                 .dwrite
                 .CreateTextFormat(
-                    PCWSTR(family.as_ptr()),
+                    PCWSTR(family_ptr),
                     None,
                     DWRITE_FONT_WEIGHT(i32::from(style.weight)),
                     DWRITE_FONT_STYLE_NORMAL,
@@ -842,6 +894,7 @@ impl D2dOverlayRenderer {
                 TextAlign::Trailing => 2,
             },
             tabular_nums: style.tabular_nums,
+            font: style.font,
         }
     }
 
@@ -1132,6 +1185,20 @@ impl D2dOverlayRenderer {
                     DrawCmd::Text { rect, text, style } => {
                         self.draw_text(&dc, &solid_brush, *rect, text, *style, opacity);
                     }
+                    DrawCmd::VectorShape { rect, shape, color } => {
+                        if let Some(ref gpu) = self.gpu {
+                            draw_vector_shape(
+                                &gpu.d2d_factory,
+                                &dc,
+                                &solid_brush,
+                                gpu.round_stroke.as_ref(),
+                                *rect,
+                                *shape,
+                                *color,
+                                opacity,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1277,6 +1344,10 @@ impl D2dOverlayRenderer {
             let _ = layout.SetMaxWidth(rect.w.max(1.0));
             let _ = layout.SetMaxHeight(rect.h.max(1.0));
             solid_brush.SetColor(&to_d2d_color(style.color, opacity));
+            let draw_opts = match style.font {
+                TextFont::Ui => D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                TextFont::Icons => D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            };
             dc.DrawTextLayout(
                 Vector2 {
                     X: rect.x,
@@ -1284,8 +1355,138 @@ impl D2dOverlayRenderer {
                 },
                 &layout,
                 solid_brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                draw_opts,
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vector_shape(
+    factory: &ID2D1Factory1,
+    dc: &ID2D1DeviceContext,
+    solid_brush: &ID2D1SolidColorBrush,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+    rect: Rect,
+    shape: VectorShape,
+    color: RgbaColor,
+    opacity: f32,
+) {
+    // SAFETY: Building transient Direct2D `ID2D1PathGeometry1` on the UI thread with valid coordinates.
+    unsafe {
+        match shape {
+            VectorShape::NotchEarLeft => {
+                let Ok(geom) = factory.CreatePathGeometry() else {
+                    return;
+                };
+                let Ok(sink) = geom.Open() else {
+                    return;
+                };
+                let (x, y, w, h) = (rect.x, rect.y, rect.w.max(1.0), rect.h.max(1.0));
+                sink.BeginFigure(Vector2 { X: x, Y: y }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(Vector2 { X: x + w, Y: y });
+                sink.AddLine(Vector2 { X: x + w, Y: y + h });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        X: x + w,
+                        Y: y + h * 0.35,
+                    },
+                    point2: Vector2 {
+                        X: x + w * 0.65,
+                        Y: y,
+                    },
+                    point3: Vector2 { X: x, Y: y },
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    solid_brush.SetColor(&to_d2d_color(color, opacity));
+                    dc.FillGeometry(&geom, solid_brush, None);
+                }
+            }
+            VectorShape::NotchEarRight => {
+                let Ok(geom) = factory.CreatePathGeometry() else {
+                    return;
+                };
+                let Ok(sink) = geom.Open() else {
+                    return;
+                };
+                let (x, y, w, h) = (rect.x, rect.y, rect.w.max(1.0), rect.h.max(1.0));
+                sink.BeginFigure(Vector2 { X: x, Y: y }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(Vector2 { X: x + w, Y: y });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        X: x + w * 0.35,
+                        Y: y,
+                    },
+                    point2: Vector2 {
+                        X: x,
+                        Y: y + h * 0.35,
+                    },
+                    point3: Vector2 { X: x, Y: y + h },
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    solid_brush.SetColor(&to_d2d_color(color, opacity));
+                    dc.FillGeometry(&geom, solid_brush, None);
+                }
+            }
+            VectorShape::ArcRing {
+                fraction,
+                stroke_width,
+            } => {
+                let sw = stroke_width.clamp(1.0, 4.0);
+                let cx = rect.x + rect.w * 0.5;
+                let cy = rect.y + rect.h * 0.5;
+                let r = (rect.w.min(rect.h) * 0.5 - sw * 0.5).max(1.5);
+                let ellipse = D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                solid_brush.SetColor(&to_d2d_color(color.with_alpha(0.22), opacity));
+                dc.DrawEllipse(&ellipse, solid_brush, sw, None);
+
+                let frac = fraction.clamp(0.0, 1.0);
+                if frac <= 0.01 {
+                    return;
+                }
+                solid_brush.SetColor(&to_d2d_color(color, opacity));
+                if frac >= 0.995 {
+                    dc.DrawEllipse(&ellipse, solid_brush, sw, None);
+                    return;
+                }
+                let Ok(geom) = factory.CreatePathGeometry() else {
+                    return;
+                };
+                let Ok(sink) = geom.Open() else {
+                    return;
+                };
+                let start = Vector2 { X: cx, Y: cy - r };
+                let angle = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let end = Vector2 {
+                    X: cx + r * angle.cos(),
+                    Y: cy + r * angle.sin(),
+                };
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: end,
+                    size: D2D_SIZE_F {
+                        width: r,
+                        height: r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: if frac > 0.5 {
+                        D2D1_ARC_SIZE_LARGE
+                    } else {
+                        D2D1_ARC_SIZE_SMALL
+                    },
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_ok() {
+                    dc.DrawGeometry(&geom, solid_brush, sw, round_stroke);
+                }
+            }
         }
     }
 }

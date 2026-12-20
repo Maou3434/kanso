@@ -24,5 +24,5 @@ pub mod window;
 pub use anim::Spring;
 pub use layout::{
     Align, Axis, DrawCmd, GlassAppearance, HitRegion, Insets, LayoutResult, Rect, TextAlign,
-    TextStyle, UiNode,
+    TextFont, TextStyle, UiNode, VectorShape,
 };

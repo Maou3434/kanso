@@ -85,6 +85,27 @@ pub enum TextAlign {
     Trailing,
 }
 
+/// Font family selector for DirectWrite text rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextFont {
+    /// Standard Windows UI typeface (`Segoe UI Variable Text`).
+    #[default]
+    Ui,
+    /// Native Windows system icon font (`Segoe Fluent Icons` on Win11, `Segoe MDL2 Assets` fallback).
+    Icons,
+}
+
+/// Native Direct2D `ID2D1PathGeometry` vector primitive rendered at full resolution on any DPI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VectorShape {
+    /// Concave top-left bezel shoulder fillet (`╭`) melting `MacBookNotch` into `y = 0`.
+    NotchEarLeft,
+    /// Concave top-right bezel shoulder fillet (`╮`) melting `MacBookNotch` into `y = 0`.
+    NotchEarRight,
+    /// Circular micro-progress ring (`fraction` in `0.0..=1.0`, `stroke_width` in pt).
+    ArcRing { fraction: f32, stroke_width: f32 },
+}
+
 /// Typography parameters for DirectWrite rendering.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
@@ -93,6 +114,7 @@ pub struct TextStyle {
     pub color: RgbaColor,
     pub align: TextAlign,
     pub tabular_nums: bool,
+    pub font: TextFont,
 }
 
 impl TextStyle {
@@ -104,11 +126,19 @@ impl TextStyle {
             color,
             align: TextAlign::Leading,
             tabular_nums: false,
+            font: TextFont::Ui,
         }
     }
 
     #[must_use]
     pub const fn centered(mut self) -> Self {
+        self.align = TextAlign::Center;
+        self
+    }
+
+    #[must_use]
+    pub const fn icon_font(mut self) -> Self {
+        self.font = TextFont::Icons;
         self.align = TextAlign::Center;
         self
     }
@@ -169,6 +199,7 @@ pub struct UiNode {
     pub text: Option<(String, TextStyle)>,
     pub icon_key: Option<(String, f32)>,
     pub fallback_letter: Option<(String, RgbaColor)>,
+    pub vector_shape: Option<(VectorShape, RgbaColor)>,
     pub children: Vec<UiNode>,
 }
 
@@ -194,6 +225,7 @@ impl Default for UiNode {
             text: None,
             icon_key: None,
             fallback_letter: None,
+            vector_shape: None,
             children: Vec::new(),
         }
     }
@@ -228,6 +260,29 @@ impl UiNode {
     pub fn label(text: impl Into<String>, style: TextStyle) -> Self {
         Self {
             text: Some((text.into(), style)),
+            ..Self::default()
+        }
+    }
+
+    /// Renders a native Windows system icon glyph (`Segoe Fluent Icons` / `Segoe MDL2 Assets`).
+    #[must_use]
+    pub fn fluent_icon(glyph: impl Into<String>, size_pt: f32, color: RgbaColor) -> Self {
+        let box_sz = (size_pt + 2.0).ceil();
+        Self {
+            width: Some(box_sz),
+            height: Some(box_sz),
+            text: Some((glyph.into(), TextStyle::new(size_pt, 400, color).icon_font())),
+            ..Self::default()
+        }
+    }
+
+    /// Renders a Direct2D `ID2D1PathGeometry` vector shape (`NotchEar*`, `ArcRing`).
+    #[must_use]
+    pub fn vector_shape(shape: VectorShape, w: f32, h: f32, color: RgbaColor) -> Self {
+        Self {
+            width: Some(w),
+            height: Some(h),
+            vector_shape: Some((shape, color)),
             ..Self::default()
         }
     }
@@ -404,6 +459,11 @@ pub enum DrawCmd {
         rect: Rect,
         text: String,
         style: TextStyle,
+    },
+    VectorShape {
+        rect: Rect,
+        shape: VectorShape,
+        color: RgbaColor,
     },
 }
 
@@ -619,6 +679,11 @@ where
                     text: text.clone(),
                     style,
                 });
+            }
+            if let Some((shape, color)) = node.vector_shape
+                && color.a > 0
+            {
+                out.commands.push(DrawCmd::VectorShape { rect, shape, color });
             }
         }
 
