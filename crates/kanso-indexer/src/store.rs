@@ -389,6 +389,9 @@ pub struct FileIndex {
     pub(crate) mft_extra_slots: Vec<FxHashMap<u64, Vec<u32>>>,
     pub(crate) pending_renames: Vec<FxHashMap<u64, PendingRename>>,
     pub(crate) pending_orphans: Vec<Vec<UsnChangeEvent>>,
+    /// Remembers a volume's sync state before pending orphans forced it to `Partial`,
+    /// so draining orphans never promotes a scan-level `Partial` volume to `InSync`.
+    pub(crate) pre_orphan_sync_state: Vec<Option<VolumeSyncState>>,
     pub(crate) index_id: u64,
     pub(crate) version: u64,
     pub(crate) tombstone_count: usize,
@@ -413,6 +416,7 @@ impl Clone for FileIndex {
             mft_extra_slots: self.mft_extra_slots.clone(),
             pending_renames: self.pending_renames.clone(),
             pending_orphans: self.pending_orphans.clone(),
+            pre_orphan_sync_state: self.pre_orphan_sync_state.clone(),
             index_id: next_index_id(),
             version: self.version,
             tombstone_count: self.tombstone_count,
@@ -446,6 +450,7 @@ impl FileIndex {
             mft_extra_slots: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
+            pre_orphan_sync_state: Vec::new(),
             index_id: next_index_id(),
             version: 1,
             tombstone_count: 0,
@@ -471,6 +476,7 @@ impl FileIndex {
             mft_extra_slots: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
+            pre_orphan_sync_state: Vec::new(),
             index_id: next_index_id(),
             version: 1,
             tombstone_count: 0,
@@ -715,6 +721,7 @@ impl FileIndex {
             || self.volumes.len() != self.mft_extra_slots.len()
             || self.volumes.len() != self.pending_renames.len()
             || self.volumes.len() != self.pending_orphans.len()
+            || self.volumes.len() != self.pre_orphan_sync_state.len()
         {
             return Err("volume metadata tables length mismatch".to_owned());
         }
@@ -1215,7 +1222,9 @@ impl FileIndex {
             }
         }
 
-        let final_state = if had_graph_anomaly && sync_state == VolumeSyncState::InSync {
+        let final_state = if had_graph_anomaly
+            && matches!(sync_state, VolumeSyncState::InSync | VolumeSyncState::Offline)
+        {
             VolumeSyncState::Partial
         } else {
             sync_state
@@ -1236,6 +1245,7 @@ impl FileIndex {
         self.mft_extra_slots.push(extra_map);
         self.pending_renames.push(FxHashMap::default());
         self.pending_orphans.push(Vec::new());
+        self.pre_orphan_sync_state.push(None);
         self.version = self.version.wrapping_add(1);
         debug_assert!(self.validate_invariants().is_ok());
         Ok(vol_idx)
@@ -1549,6 +1559,9 @@ impl FileIndex {
                 let paired_rename = if ev.kind == UsnChangeKind::RenameNew {
                     self.pending_renames[volume_idx].remove(&ev.file_id)
                 } else {
+                    // An unpaired `RenameOld` followed by `Create` replaces the slot identity;
+                    // drop the stale pending rename so tombstones never leak indefinitely.
+                    self.pending_renames[volume_idx].remove(&ev.file_id);
                     None
                 };
 
@@ -1894,7 +1907,6 @@ impl FileIndex {
         }
 
         let committed_usn = self.volumes[volume_idx].last_usn;
-        let had_orphans_before = !self.pending_orphans[volume_idx].is_empty();
         let prev_len = self.len();
         let prev_tombstones = self.tombstone_count;
         let prev_orphans = self.pending_orphans[volume_idx].len();
@@ -1950,11 +1962,14 @@ impl FileIndex {
         v.first_usn = live_journal.first_usn;
         v.last_usn = new_last_usn;
         if !self.pending_orphans[volume_idx].is_empty() {
+            if self.pre_orphan_sync_state[volume_idx].is_none() {
+                self.pre_orphan_sync_state[volume_idx] = Some(v.sync_state);
+            }
             v.sync_state = VolumeSyncState::Partial;
-        } else if v.sync_state == VolumeSyncState::Partial
-            && (had_orphans_before || report.resolved_orphans > 0)
+        } else if let Some(prev_state) = self.pre_orphan_sync_state[volume_idx].take()
+            && v.sync_state == VolumeSyncState::Partial
         {
-            v.sync_state = VolumeSyncState::InSync;
+            v.sync_state = prev_state;
         }
 
         self.version = self.version.wrapping_add(1);
@@ -2128,6 +2143,7 @@ impl FileIndex {
         let mut new_extra_maps = Vec::with_capacity(self.mft_extra_slots.len());
         let mut new_pending_renames = Vec::with_capacity(self.pending_renames.len());
         let mut new_pending_orphans = Vec::with_capacity(self.pending_orphans.len());
+        let mut new_pre_orphan_sync_state = Vec::with_capacity(self.pre_orphan_sync_state.len());
 
         for vi in 0..self.volumes.len() {
             let mut v = self.volumes[vi].clone();
@@ -2187,6 +2203,7 @@ impl FileIndex {
                 .collect();
             new_pending_renames.push(renames);
             new_pending_orphans.push(self.pending_orphans[vi].clone());
+            new_pre_orphan_sync_state.push(self.pre_orphan_sync_state[vi]);
         }
 
         rebuilt.volumes = new_volumes;
@@ -2194,6 +2211,7 @@ impl FileIndex {
         rebuilt.mft_extra_slots = new_extra_maps;
         rebuilt.pending_renames = new_pending_renames;
         rebuilt.pending_orphans = new_pending_orphans;
+        rebuilt.pre_orphan_sync_state = new_pre_orphan_sync_state;
         rebuilt.version = self.version.wrapping_add(1);
         debug_assert!(rebuilt.validate_invariants().is_ok());
         *self = rebuilt;
@@ -2804,7 +2822,6 @@ mod tests {
     #[test]
     fn from_mft_scan_result_usn_enum_marks_entries_stale_and_search_fresh_hydrates() {
         use crate::query::{SearchMode, SearchSession, SortOrder};
-        use kanso_win32::MftScanDiagnostics;
 
         let cp = UsnJournalCheckpoint {
             journal_id: 99,
@@ -2822,7 +2839,7 @@ mod tests {
             }],
             start_checkpoint: Some(cp),
             end_checkpoint: Some(cp),
-            diagnostics: MftScanDiagnostics {
+            diagnostics: kanso_win32::MftScanDiagnostics {
                 backend: MftScanBackend::UsnEnum,
                 completeness: ScanCompleteness::Complete,
                 records_scanned: 1,
@@ -3634,5 +3651,216 @@ mod tests {
         assert_ne!(mid.version(), v_mid);
         assert_eq!(mid.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
         assert!(mid.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn issue88_resolving_orphan_on_scan_partial_volume_never_promotes_to_insync() {
+        let scan_partial = MftScanResult {
+            records: vec![RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "base.txt".to_owned(),
+                size: 10,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            }],
+            start_checkpoint: Some(UsnJournalCheckpoint {
+                journal_id: 77,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+            end_checkpoint: Some(UsnJournalCheckpoint {
+                journal_id: 77,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+            diagnostics: kanso_win32::MftScanDiagnostics {
+                backend: MftScanBackend::RawMftNtfsReader,
+                completeness: ScanCompleteness::Partial,
+                records_scanned: 1,
+                malformed_records: 0,
+                skipped_records: 1,
+                extents_processed: 1,
+                bytes_processed: 1024,
+                fallback_reason: None,
+                warnings: vec!["incomplete scan".to_owned()],
+            },
+        };
+        let mut idx = FileIndex::from_mft_scan_result('C', scan_partial).expect("build partial");
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+
+        let live = UsnJournalCheckpoint {
+            journal_id: 77,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        // Queue orphan child under directory 500 (not yet created).
+        let r1 = idx
+            .apply_usn_handoff(
+                0,
+                live,
+                &[UsnChangeEvent {
+                    usn: 2,
+                    file_id: 501,
+                    parent_id: 500,
+                    name: "orphan.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                3,
+                None,
+            )
+            .expect("queue orphan");
+        assert_eq!(r1.queued_orphans, 1);
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+
+        // Resolve orphan by creating directory 500; scan-level Partial must stay Partial.
+        let r2 = idx
+            .apply_usn_handoff(
+                0,
+                live,
+                &[UsnChangeEvent {
+                    usn: 3,
+                    file_id: 500,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "late_dir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                4,
+                None,
+            )
+            .expect("resolve orphan");
+        assert_eq!(r2.resolved_orphans, 1);
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+
+        // On an initially InSync volume, draining an orphan restores InSync cleanly.
+        let mut synced = FileIndex::from_mft_records(
+            'C',
+            vec![RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "ok.txt".to_owned(),
+                size: 10,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            }],
+            Some(UsnJournalCheckpoint {
+                journal_id: 88,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+        );
+        let live_s = UsnJournalCheckpoint {
+            journal_id: 88,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        synced
+            .apply_usn_handoff(
+                0,
+                live_s,
+                &[UsnChangeEvent {
+                    usn: 2,
+                    file_id: 601,
+                    parent_id: 600,
+                    name: "wait.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                3,
+                None,
+            )
+            .expect("queue orphan");
+        assert_eq!(synced.volume_sync_state(0), Some(VolumeSyncState::Partial));
+        synced
+            .apply_usn_handoff(
+                0,
+                live_s,
+                &[UsnChangeEvent {
+                    usn: 3,
+                    file_id: 600,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "parent_dir".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                4,
+                None,
+            )
+            .expect("resolve orphan");
+        assert_eq!(synced.volume_sync_state(0), Some(VolumeSyncState::InSync));
+    }
+
+    #[test]
+    fn issue88_create_after_unpaired_rename_old_clears_pending_rename() {
+        let mut idx = FileIndex::from_mft_records(
+            'C',
+            vec![RawFileRecord {
+                file_id: 42,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "old.txt".to_owned(),
+                size: 10,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            }],
+            Some(UsnJournalCheckpoint {
+                journal_id: 99,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+        );
+        let live = UsnJournalCheckpoint {
+            journal_id: 99,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        idx.apply_usn_handoff(
+            0,
+            live,
+            &[
+                UsnChangeEvent {
+                    usn: 2,
+                    file_id: 42,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "old.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0x0000_1000, // USN_REASON_RENAME_OLD_NAME
+                    kind: UsnChangeKind::RenameOld,
+                },
+                UsnChangeEvent {
+                    usn: 3,
+                    file_id: 42,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "recreated.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                },
+            ],
+            4,
+            None,
+        )
+        .expect("apply unpaired rename + create");
+        assert!(idx.pending_renames[0].is_empty());
+        idx.compact_tombstones();
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::InSync));
+
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let snap = tmp_dir.path().join("idx.bin");
+        crate::persistence::save_snapshot_checked(&idx, &snap).expect("save");
+        let loaded = crate::persistence::load_snapshot_checked(&snap).expect("reload");
+        assert_eq!(loaded.volume_sync_state(0), Some(VolumeSyncState::InSync));
     }
 }

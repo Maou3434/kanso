@@ -4,7 +4,7 @@
 
 use crate::error::IndexerError;
 use crate::persistence::{load_snapshot_mmap, save_snapshot};
-use crate::store::FileIndex;
+use crate::store::{FileIndex, VolumeSyncState};
 use kanso_win32::{
     CrawlCompleteness, CrawlDiagnostics, MftScanDiagnostics, ScanCompleteness,
     crawl_directory_parallel, is_process_elevated, logical_cpu_count, scan_volume_raw_mft,
@@ -73,6 +73,30 @@ pub fn index_directory(
     Ok((index, info))
 }
 
+pub(crate) fn should_fallback_to_crawl(mode: IndexerMode, err: &kanso_win32::MftError) -> bool {
+    mode == IndexerMode::Auto
+        && matches!(
+            err,
+            kanso_win32::MftError::InvalidVolumeGeometry { .. }
+                | kanso_win32::MftError::AccessDenied { .. }
+                | kanso_win32::MftError::Io { .. }
+                | kanso_win32::MftError::UnsupportedPlatform
+        )
+}
+
+pub(crate) fn mft_scan_is_complete(
+    diag_complete: bool,
+    invalidated: bool,
+    sync_state: Option<VolumeSyncState>,
+) -> bool {
+    diag_complete
+        && !invalidated
+        && matches!(
+            sync_state,
+            Some(VolumeSyncState::InSync | VolumeSyncState::Offline)
+        )
+}
+
 /// Builds a [`FileIndex`] for an entire Windows volume (`drive_letter` e.g. `'C'`) using
 /// the requested [`IndexerMode`].
 pub fn index_volume(
@@ -90,10 +114,14 @@ pub fn index_volume(
         match scan_volume_raw_mft(drive_letter) {
             Ok(scan) => {
                 let diag = scan.diagnostics.clone();
-                let is_complete = diag.completeness == ScanCompleteness::Complete
-                    && !scan.journal_invalidated_during_scan();
+                let invalidated = scan.journal_invalidated_during_scan();
                 let backend_used = diag.backend.as_str();
                 let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
+                let is_complete = mft_scan_is_complete(
+                    diag.completeness == ScanCompleteness::Complete,
+                    invalidated,
+                    index.volume_sync_state(0),
+                );
                 let entries = index.len();
                 return Ok((
                     index,
@@ -109,11 +137,8 @@ pub fn index_volume(
                 ));
             }
             // In Auto mode, gracefully fall back to unprivileged parallel crawling on non-NTFS
-            // volumes (e.g. FAT32/exFAT -> InvalidVolumeGeometry) or restricted handles.
-            Err(
-                kanso_win32::MftError::InvalidVolumeGeometry { .. }
-                | kanso_win32::MftError::AccessDenied { .. },
-            ) if mode == IndexerMode::Auto => {}
+            // volumes, mapped/subst drives, or restricted handles.
+            Err(err) if should_fallback_to_crawl(mode, &err) => {}
             Err(err) => return Err(err.into()),
         }
     }
@@ -121,10 +146,14 @@ pub fn index_volume(
     if mode == IndexerMode::UsnEnum {
         let scan = scan_volume_usn_enum(drive_letter)?;
         let diag = scan.diagnostics.clone();
-        let is_complete = diag.completeness == ScanCompleteness::Complete
-            && !scan.journal_invalidated_during_scan();
+        let invalidated = scan.journal_invalidated_during_scan();
         let backend_used = diag.backend.as_str();
         let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
+        let is_complete = mft_scan_is_complete(
+            diag.completeness == ScanCompleteness::Complete,
+            invalidated,
+            index.volume_sync_state(0),
+        );
         let entries = index.len();
         return Ok((
             index,
@@ -152,4 +181,82 @@ pub fn persist_index(index: &FileIndex, path: &Path) -> std::io::Result<u64> {
 /// Loads and strictly validates a previously persisted `KIDX` v2 index via `FILE_SHARE_READ` streaming.
 pub fn load_persisted_index(path: &Path) -> std::io::Result<FileIndex> {
     load_snapshot_mmap(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanso_win32::{MftError, MftScanBackend, MftScanResult, RawFileRecord, UsnJournalCheckpoint};
+
+    #[test]
+    fn issue88_index_volume_fallback_and_post_hydration_completeness() {
+        let io_err = MftError::Io {
+            drive: 'Z',
+            message: "network path not found".to_owned(),
+        };
+        let geom_err = MftError::InvalidVolumeGeometry {
+            drive: 'E',
+            details: "FAT32".to_owned(),
+        };
+        let denied_err = MftError::AccessDenied { drive: 'C' };
+        let plat_err = MftError::UnsupportedPlatform;
+
+        for err in [&io_err, &geom_err, &denied_err, &plat_err] {
+            assert!(should_fallback_to_crawl(IndexerMode::Auto, err));
+            assert!(!should_fallback_to_crawl(IndexerMode::RawMft, err));
+        }
+
+        // Complete scan with a missing parent degrades to Partial on hydration;
+        // `mft_scan_is_complete` must return false.
+        let scan = MftScanResult {
+            records: vec![RawFileRecord {
+                file_id: 50,
+                parent_id: 9999, // missing parent
+                name: "orphan.bin".to_owned(),
+                size: 16,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            }],
+            start_checkpoint: Some(UsnJournalCheckpoint {
+                journal_id: 1,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+            end_checkpoint: Some(UsnJournalCheckpoint {
+                journal_id: 1,
+                first_usn: 0,
+                next_usn: 1,
+            }),
+            diagnostics: MftScanDiagnostics {
+                backend: MftScanBackend::RawMftNtfsReader,
+                completeness: ScanCompleteness::Complete,
+                records_scanned: 1,
+                malformed_records: 0,
+                skipped_records: 0,
+                extents_processed: 1,
+                bytes_processed: 1024,
+                fallback_reason: None,
+                warnings: Vec::new(),
+            },
+        };
+        let diag_ok = scan.diagnostics.completeness == ScanCompleteness::Complete;
+        let invalidated = scan.journal_invalidated_during_scan();
+        let idx = FileIndex::from_mft_scan_result('C', scan).expect("hydrate scan");
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+        assert!(!mft_scan_is_complete(
+            diag_ok,
+            invalidated,
+            idx.volume_sync_state(0)
+        ));
+        assert!(mft_scan_is_complete(
+            true,
+            false,
+            Some(VolumeSyncState::InSync)
+        ));
+        assert!(mft_scan_is_complete(
+            true,
+            false,
+            Some(VolumeSyncState::Offline)
+        ));
+    }
 }

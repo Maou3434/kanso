@@ -320,29 +320,29 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
 
         for (ni, &nb) in lower_name.iter().enumerate() {
             if nb == lower_query[qi] {
-                score += 16;
+                score = score.saturating_add(16);
                 if ni == 0 {
-                    score += 24;
+                    score = score.saturating_add(24);
                 } else {
                     let prev = lower_name[ni - 1];
                     if matches!(prev, b'_' | b'-' | b'.' | b' ') {
-                        score += 18;
+                        score = score.saturating_add(18);
                     }
                 }
                 if let Some(pm) = prev_match_idx {
                     if ni == pm + 1 {
-                        streak += 1;
-                        score += 12 + streak * 4;
+                        streak = (streak + 1).min(16);
+                        score = score.saturating_add(12 + streak * 4);
                     } else {
                         streak = 0;
-                        score -= ((ni - pm - 1) as i32).min(8);
+                        score = score.saturating_sub(ni.saturating_sub(pm + 1).min(8) as i32);
                     }
                 }
                 prev_match_idx = Some(ni);
                 qi += 1;
                 if qi == lower_query.len() {
-                    let tail_penalty = (lower_name.len() - lower_query.len()) as i32;
-                    return Some(score - tail_penalty.min(32));
+                    let tail_penalty = lower_name.len().saturating_sub(lower_query.len()).min(32) as i32;
+                    return Some(score.saturating_sub(tail_penalty));
                 }
             }
         }
@@ -365,19 +365,19 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
     for (ni, nc) in name_str.chars().enumerate() {
         name_len_chars += 1;
         if !matched_all && nc == target {
-            score += 16;
+            score = score.saturating_add(16);
             if ni == 0 {
-                score += 24;
+                score = score.saturating_add(24);
             } else if matches!(prev_char, Some('_' | '-' | '.' | ' ')) {
-                score += 18;
+                score = score.saturating_add(18);
             }
             if let Some(pm) = prev_match_idx {
                 if ni == pm + 1 {
-                    streak += 1;
-                    score += 12 + streak * 4;
+                    streak = (streak + 1).min(16);
+                    score = score.saturating_add(12 + streak * 4);
                 } else {
                     streak = 0;
-                    score -= ((ni - pm - 1) as i32).min(8);
+                    score = score.saturating_sub(ni.saturating_sub(pm + 1).min(8) as i32);
                 }
             }
             prev_match_idx = Some(ni);
@@ -392,8 +392,8 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
     }
 
     if matched_all {
-        let tail_penalty = name_len_chars.saturating_sub(query_len_chars) as i32;
-        Some(score - tail_penalty.min(32))
+        let tail_penalty = name_len_chars.saturating_sub(query_len_chars).min(32) as i32;
+        Some(score.saturating_sub(tail_penalty))
     } else {
         None
     }
@@ -762,7 +762,7 @@ impl SearchSession {
                             all_ok = false;
                             break;
                         };
-                        score += fs;
+                        score = score.saturating_add(fs);
                     }
                     if !all_ok {
                         continue;
@@ -798,7 +798,7 @@ impl SearchSession {
                 }
 
                 if (flags & FLAG_IS_DIR) != 0 {
-                    score += 8;
+                    score = score.saturating_add(8);
                 }
                 hits.push((slot, score));
             }
@@ -872,7 +872,7 @@ fn score_substring(lower_name: &[u8], needle: &[u8], match_pos: usize) -> i32 {
     } else if matches!(lower_name[match_pos - 1], b'_' | b'-' | b'.' | b' ') {
         s += 30;
     }
-    s - (lower_name.len().saturating_sub(needle.len()) as i32).min(40)
+    s.saturating_sub(lower_name.len().saturating_sub(needle.len()).min(40) as i32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1209,5 +1209,18 @@ mod tests {
         assert!(p_non_leap.mtime_filter.is_none());
         let p_leap = ParsedQuery::parse("dm:2024-02-29", 1_750_000_000);
         assert!(p_leap.mtime_filter.is_some());
+    }
+
+    #[test]
+    fn issue88_fuzzy_score_handles_40k_byte_inputs_without_overflow() {
+        let ascii = "a".repeat(40_000);
+        let s_ascii = fuzzy_score(ascii.as_bytes(), ascii.as_bytes())
+            .expect("40k identical ASCII fuzzy match must succeed");
+        assert!(s_ascii > 0);
+
+        let unicode = "é".repeat(40_000);
+        let s_uni = fuzzy_score(unicode.as_bytes(), unicode.as_bytes())
+            .expect("40k identical Unicode fuzzy match must succeed");
+        assert!(s_uni > 0);
     }
 }

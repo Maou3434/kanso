@@ -709,6 +709,7 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         mft_extra_slots,
         pending_renames,
         pending_orphans,
+        pre_orphan_sync_state: vec![None; volume_count],
         index_id: crate::store::next_index_id(),
         version: 1,
         tombstone_count,
