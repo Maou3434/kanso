@@ -981,9 +981,12 @@ impl FileIndex {
         // `FSCTL_ENUM_USN_DATA` omits file sizes and timestamps (`size = 0, mtime_unix_secs = 0`).
         // Mark ingested entries `FLAG_METADATA_STALE` so `size:`/`dm:` queries never trust
         // fabricated zeros and `SearchSession::search_fresh` lazily hydrates real metadata.
-        if scan.diagnostics.backend == MftScanBackend::UsnEnum {
+        if matches!(
+            scan.diagnostics.backend,
+            MftScanBackend::UsnEnum | MftScanBackend::RawMftFallbackToUsnEnum
+        ) {
             for rec in &mut scan.records {
-                if !(rec.file_id == NTFS_ROOT_RECORD_ID && rec.name == ".") {
+                if rec.file_id != NTFS_ROOT_RECORD_ID {
                     rec.flags |= FLAG_METADATA_STALE;
                 }
             }
@@ -2770,5 +2773,71 @@ mod tests {
         crate::persistence::save_snapshot_checked(&real_idx, &snap_real)
             .expect("snapshot save after FsMetadataProvider refresh must succeed");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue70_raw_mft_fallback_to_usn_enum_marks_entries_stale_and_hydrates() {
+        struct MockHydrator;
+        impl MetadataProvider for MockHydrator {
+            fn fetch_metadata(&self, _path: &str) -> Result<EntryMetadata, std::io::Error> {
+                Ok(EntryMetadata {
+                    size: 1234,
+                    mtime_unix_secs: 1_700_000_000,
+                    flags: Some(0),
+                })
+            }
+        }
+
+        let scan = MftScanResult {
+            records: vec![
+                RawFileRecord {
+                    file_id: NTFS_ROOT_RECORD_ID,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: ".".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 0,
+                    flags: FLAG_IS_DIR,
+                },
+                RawFileRecord {
+                    file_id: 10,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "fallback_a.txt".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 0,
+                    flags: 0,
+                },
+                RawFileRecord {
+                    file_id: 11,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "fallback_b.txt".to_owned(),
+                    size: 0,
+                    mtime_unix_secs: 0,
+                    flags: 0,
+                },
+            ],
+            diagnostics: kanso_win32::MftScanDiagnostics {
+                backend: MftScanBackend::RawMftFallbackToUsnEnum,
+                completeness: ScanCompleteness::Complete,
+                records_scanned: 3,
+                malformed_records: 0,
+                skipped_records: 0,
+                extents_processed: 0,
+                bytes_processed: 0,
+                fallback_reason: Some("access denied".to_owned()),
+                warnings: Vec::new(),
+            },
+            start_checkpoint: None,
+            end_checkpoint: None,
+        };
+
+        let mut idx = FileIndex::from_mft_scan_result('C', scan).expect("ingest fallback scan");
+        assert_eq!(idx.stale_metadata_count(), 2);
+        assert!(idx.validate_invariants().is_ok());
+
+        let report = idx.refresh_stale_metadata(&MockHydrator);
+        assert_eq!(report.refreshed, 2);
+        assert_eq!(report.remaining_stale, 0);
+        assert_eq!(idx.stale_metadata_count(), 0);
+        assert!(idx.validate_invariants().is_ok());
     }
 }
