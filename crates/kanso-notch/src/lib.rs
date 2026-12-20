@@ -38,9 +38,9 @@ impl NotchStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotchSurface {
     /// Deep MacBook-style obsidian black pill with subtle crisp rim.
-    #[default]
     Obsidian,
-    /// Full HLSL Liquid Glass surface synced with the active Kanso theme & glass preset.
+    /// Full HLSL Liquid Glass surface synced with the active Kanso taskbar theme & glass transparency.
+    #[default]
     LiquidGlass,
 }
 
@@ -67,8 +67,37 @@ pub enum NotchMode {
     CompactIdle,
     /// Medium compact pill showing active media track / equalizer while playing (when `auto_hide` is off).
     MediaCompact,
-    /// Full interactive NotchPixel hub with media controls & system telemetry.
+    /// Full interactive NotchPixel hub with media controls, system telemetry & Quick Controls.
     Expanded,
+}
+
+/// Active slide inside the expanded Dynamic Notch hub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotchSlide {
+    /// Slide 1: Media player, equalizer, and live system telemetry (CPU / RAM / Battery).
+    #[default]
+    MediaHub,
+    /// Slide 2: Windows `Win + A` Quick Controls grid (Wi-Fi, Bluetooth, Airplane, Night Light,
+    /// Focus, Battery, Display, Project, Accessibility, Sound).
+    QuickControls,
+}
+
+impl NotchSlide {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MediaHub => "Media",
+            Self::QuickControls => "Controls",
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::MediaHub => Self::QuickControls,
+            Self::QuickControls => Self::MediaHub,
+        }
+    }
 }
 
 /// Target logical dimensions `(width, height, corner_radius)` for a notch mode.
@@ -119,7 +148,7 @@ impl Default for NotchConfig {
             enabled: true,
             auto_hide: true,
             style: NotchStyle::MacBookNotch,
-            surface: NotchSurface::Obsidian,
+            surface: NotchSurface::LiquidGlass,
             show_media: true,
             show_system_strip: true,
             expand_on_hover: true,
@@ -145,12 +174,18 @@ impl NotchConfig {
     #[must_use]
     pub fn canvas_size_pt(&self) -> (f32, f32) {
         let scale = self.width_scale.clamp(0.85, 1.25);
-        ((472.0 * scale + 44.0).ceil(), 204.0)
+        ((472.0 * scale + 44.0).ceil(), 216.0)
     }
 
     /// Target pill dimensions for a given [`NotchMode`].
     #[must_use]
     pub fn dimensions_for(&self, mode: NotchMode) -> NotchDimensions {
+        self.dimensions_for_slide(mode, NotchSlide::MediaHub)
+    }
+
+    /// Target pill dimensions for a given [`NotchMode`] and active [`NotchSlide`].
+    #[must_use]
+    pub fn dimensions_for_slide(&self, mode: NotchMode, slide: NotchSlide) -> NotchDimensions {
         let scale = self.width_scale.clamp(0.85, 1.25);
         match mode {
             NotchMode::Hidden => NotchDimensions {
@@ -159,9 +194,9 @@ impl NotchConfig {
                 radius_pt: 0.0,
             },
             NotchMode::MinimalIndicator => NotchDimensions {
-                width_pt: 98.0 * scale,
-                height_pt: 4.5,
-                radius_pt: 2.25,
+                width_pt: 102.0 * scale,
+                height_pt: 5.0,
+                radius_pt: 2.5,
             },
             NotchMode::CompactIdle => NotchDimensions {
                 width_pt: 192.0 * scale,
@@ -175,7 +210,16 @@ impl NotchConfig {
             },
             NotchMode::Expanded => NotchDimensions {
                 width_pt: 456.0 * scale,
-                height_pt: if self.show_system_strip { 164.0 } else { 126.0 },
+                height_pt: match slide {
+                    NotchSlide::QuickControls => 178.0,
+                    NotchSlide::MediaHub => {
+                        if self.show_system_strip {
+                            178.0
+                        } else {
+                            142.0
+                        }
+                    }
+                },
                 radius_pt: 24.0,
             },
         }
@@ -238,6 +282,7 @@ pub fn cursor_in_expanded_notch(
 #[derive(Clone, Debug)]
 pub struct NotchController {
     mode: NotchMode,
+    active_slide: NotchSlide,
     pinned_expanded: bool,
     dismiss_requested: bool,
     dismissed_while_hovered: bool,
@@ -259,6 +304,7 @@ impl NotchController {
     pub const fn new() -> Self {
         Self {
             mode: NotchMode::MinimalIndicator,
+            active_slide: NotchSlide::MediaHub,
             pinned_expanded: false,
             dismiss_requested: false,
             dismissed_while_hovered: false,
@@ -270,6 +316,45 @@ impl NotchController {
     #[must_use]
     pub const fn mode(&self) -> NotchMode {
         self.mode
+    }
+
+    #[must_use]
+    pub const fn active_slide(&self) -> NotchSlide {
+        self.active_slide
+    }
+
+    pub fn set_slide(&mut self, slide: NotchSlide) {
+        self.active_slide = slide;
+    }
+
+    pub fn toggle_slide(&mut self) {
+        self.active_slide = self.active_slide.toggle();
+    }
+
+    /// `Win + A` summon/dismiss handler:
+    /// - If collapsed, pins the notch open directly onto [`NotchSlide::QuickControls`].
+    /// - If expanded on [`NotchSlide::MediaHub`], switches to [`NotchSlide::QuickControls`] and pins.
+    /// - If already expanded on [`NotchSlide::QuickControls`], dismisses immediately.
+    pub fn toggle_quick_controls(&mut self) {
+        if self.mode == NotchMode::Expanded || self.pinned_expanded {
+            if self.active_slide == NotchSlide::QuickControls {
+                self.collapse();
+            } else {
+                self.active_slide = NotchSlide::QuickControls;
+                self.pinned_expanded = true;
+                self.dismiss_requested = false;
+                self.dismissed_while_hovered = false;
+                self.hover_since_ms = None;
+                self.leave_since_ms = None;
+            }
+        } else {
+            self.active_slide = NotchSlide::QuickControls;
+            self.pinned_expanded = true;
+            self.dismiss_requested = false;
+            self.dismissed_while_hovered = false;
+            self.hover_since_ms = None;
+            self.leave_since_ms = None;
+        }
     }
 
     #[must_use]
@@ -549,7 +634,37 @@ mod tests {
                 let exp = cfg.dimensions_for(NotchMode::Expanded);
                 assert!(cw > exp.width_pt + 20.0);
                 assert!(ch > exp.height_pt + cfg.top_offset_pt() + 16.0);
+                let exp_qc = cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
+                assert!(cw > exp_qc.width_pt + 20.0);
+                assert!(ch > exp_qc.height_pt + cfg.top_offset_pt() + 16.0);
             }
         }
+    }
+
+    #[test]
+    fn win_a_quick_controls_summons_switches_and_dismisses() {
+        let cfg = NotchConfig::default();
+        let mut ctrl = NotchController::new();
+        assert_eq!(ctrl.active_slide(), NotchSlide::MediaHub);
+
+        // From collapsed: Win + A opens directly to QuickControls and pins
+        ctrl.toggle_quick_controls();
+        assert!(ctrl.step(&cfg, false, false, false, false, 10));
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert_eq!(ctrl.active_slide(), NotchSlide::QuickControls);
+        assert!(ctrl.is_pinned_expanded());
+
+        // Switching to MediaHub while expanded, then pressing Win + A switches back to QuickControls
+        ctrl.set_slide(NotchSlide::MediaHub);
+        ctrl.toggle_quick_controls();
+        assert!(!ctrl.step(&cfg, false, false, false, false, 20));
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert_eq!(ctrl.active_slide(), NotchSlide::QuickControls);
+
+        // Pressing Win + A while already on QuickControls dismisses immediately
+        ctrl.toggle_quick_controls();
+        assert!(ctrl.step(&cfg, false, false, false, false, 30));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        assert!(!ctrl.is_pinned_expanded());
     }
 }

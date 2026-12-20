@@ -3,7 +3,7 @@
 //! Kept free of Win32/GPU FFI so every button, taskbar icon, slider, drag threshold,
 //! and cancellation path can be verified exhaustively in headless `cargo test` runs.
 
-use kanso_notch::NotchConfig;
+use kanso_notch::{NotchConfig, NotchSlide};
 use kanso_taskbar::{
     EntryAction, ReplacementTaskbarConfig, TaskbarEntry, reorder_entry, resolve_entry_activation,
 };
@@ -211,6 +211,40 @@ impl TaskbarInteractionState {
     }
 }
 
+/// Windows `Win + A` Quick Settings actions exposed on Slide 2 of the Dynamic Notch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSettingKind {
+    Wifi,
+    Bluetooth,
+    Airplane,
+    NightLight,
+    Focus,
+    Battery,
+    Display,
+    Project,
+    Accessibility,
+    Sound,
+}
+
+impl QuickSettingKind {
+    /// Returns the safe, zero-registry `ms-settings:` URI for this Quick Setting, if any.
+    #[must_use]
+    pub const fn settings_uri(self) -> Option<&'static str> {
+        match self {
+            Self::Wifi => Some("ms-settings:network-wifi"),
+            Self::Bluetooth => Some("ms-settings:bluetooth"),
+            Self::Airplane => Some("ms-settings:network-airplanemode"),
+            Self::NightLight => Some("ms-settings:nightlight"),
+            Self::Focus => Some("ms-settings:quiethours"),
+            Self::Battery => Some("ms-settings:batterysaver"),
+            Self::Display => Some("ms-settings:display"),
+            Self::Project => None,
+            Self::Accessibility => Some("ms-settings:easeofaccess"),
+            Self::Sound => Some("ms-settings:sound"),
+        }
+    }
+}
+
 /// Side-effect commands emitted by [`NotchInteractionState`] for `main.rs` to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotchCommand {
@@ -218,6 +252,10 @@ pub enum NotchCommand {
     MediaNext,
     MediaPrev,
     ToggleMute,
+    VolumeDown,
+    VolumeUp,
+    SelectSlide(NotchSlide),
+    OpenQuickSetting(QuickSettingKind),
     OpenStudioNotchTab,
     TogglePinned,
 }
@@ -270,6 +308,26 @@ impl NotchInteractionState {
             "notch-next" => Some(NotchCommand::MediaNext),
             "notch-prev" => Some(NotchCommand::MediaPrev),
             "notch-mute" => Some(NotchCommand::ToggleMute),
+            "notch-vol-down" => Some(NotchCommand::VolumeDown),
+            "notch-vol-up" => Some(NotchCommand::VolumeUp),
+            "notch-slide-media" => Some(NotchCommand::SelectSlide(NotchSlide::MediaHub)),
+            "notch-slide-controls" => Some(NotchCommand::SelectSlide(NotchSlide::QuickControls)),
+            "notch-qs-wifi" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Wifi)),
+            "notch-qs-bluetooth" => {
+                Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Bluetooth))
+            }
+            "notch-qs-airplane" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Airplane)),
+            "notch-qs-nightlight" => {
+                Some(NotchCommand::OpenQuickSetting(QuickSettingKind::NightLight))
+            }
+            "notch-qs-focus" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Focus)),
+            "notch-qs-battery" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Battery)),
+            "notch-qs-display" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Display)),
+            "notch-qs-project" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Project)),
+            "notch-qs-accessibility" => Some(NotchCommand::OpenQuickSetting(
+                QuickSettingKind::Accessibility,
+            )),
+            "notch-qs-sound" => Some(NotchCommand::OpenQuickSetting(QuickSettingKind::Sound)),
             "notch-studio" => Some(NotchCommand::OpenStudioNotchTab),
             "notch-surface" => Some(NotchCommand::TogglePinned),
             _ => None,
@@ -706,6 +764,7 @@ mod tests {
             &bar_cfg,
             &media,
             &telemetry,
+            NotchSlide::MediaHub,
             None,
             exp.width_pt,
             exp.height_pt,
@@ -753,6 +812,67 @@ mod tests {
         assert!(st.reset_pointer_state());
         assert!(!st.hovered_surface && st.hovered_id.is_none() && st.pressed_id.is_none());
         assert!(!st.reset_pointer_state());
+    }
+
+    #[test]
+    fn notch_quick_controls_slide_clicks_emit_expected_commands() {
+        let notch_cfg = NotchConfig::default();
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let telemetry = sample_telemetry();
+        let media = MediaTrackInfo::default();
+        let (cw, ch) = notch_cfg.canvas_size_pt();
+        let exp = notch_cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
+        let tree = build_notch_tree(
+            &notch_cfg,
+            &bar_cfg,
+            &media,
+            &telemetry,
+            NotchSlide::QuickControls,
+            None,
+            exp.width_pt,
+            exp.height_pt,
+            exp.radius_pt,
+            1.0,
+            0.0,
+            cw,
+            ch,
+        );
+        let layout = compute_layout(&tree, cw, ch);
+        let mut st = NotchInteractionState::default();
+
+        let expected = [
+            ("notch-slide-media", NotchCommand::SelectSlide(NotchSlide::MediaHub)),
+            ("notch-slide-controls", NotchCommand::SelectSlide(NotchSlide::QuickControls)),
+            ("notch-vol-down", NotchCommand::VolumeDown),
+            ("notch-mute", NotchCommand::ToggleMute),
+            ("notch-vol-up", NotchCommand::VolumeUp),
+            ("notch-studio", NotchCommand::OpenStudioNotchTab),
+            ("notch-qs-wifi", NotchCommand::OpenQuickSetting(QuickSettingKind::Wifi)),
+            ("notch-qs-bluetooth", NotchCommand::OpenQuickSetting(QuickSettingKind::Bluetooth)),
+            ("notch-qs-airplane", NotchCommand::OpenQuickSetting(QuickSettingKind::Airplane)),
+            ("notch-qs-nightlight", NotchCommand::OpenQuickSetting(QuickSettingKind::NightLight)),
+            ("notch-qs-focus", NotchCommand::OpenQuickSetting(QuickSettingKind::Focus)),
+            ("notch-qs-battery", NotchCommand::OpenQuickSetting(QuickSettingKind::Battery)),
+            ("notch-qs-display", NotchCommand::OpenQuickSetting(QuickSettingKind::Display)),
+            ("notch-qs-project", NotchCommand::OpenQuickSetting(QuickSettingKind::Project)),
+            (
+                "notch-qs-accessibility",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Accessibility),
+            ),
+            ("notch-qs-sound", NotchCommand::OpenQuickSetting(QuickSettingKind::Sound)),
+        ];
+
+        for (id, cmd) in expected {
+            let hr = layout
+                .hit_regions
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing Quick Controls hit region '{id}'"));
+            let cx = hr.rect.x + hr.rect.w * 0.5;
+            let cy = hr.rect.y + hr.rect.h * 0.5;
+            st.handle_left_down(cx, cy, &layout);
+            assert_eq!(st.handle_left_up(cx, cy, &layout), Some(cmd));
+        }
     }
 
     #[test]
