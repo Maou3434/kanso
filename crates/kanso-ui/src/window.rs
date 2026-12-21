@@ -1495,7 +1495,18 @@ mod tests {
         assert!(ov_events.is_empty(), "expected no overlay events, got {ov_events:?}");
         assert!(app.has_events(), "expected AppWindow to have queued events");
 
-        let app_events = app.take_events();
+        // Filter out OS-synthesized cursor hover messages (`WM_MOUSEMOVE` / `WM_MOUSELEAVE`)
+        // that Windows may deliver if the desktop pointer rests over the centered test window.
+        let app_events: Vec<AppWindowEvent> = app
+            .take_events()
+            .into_iter()
+            .filter(|ev| {
+                !matches!(
+                    ev,
+                    AppWindowEvent::MouseMove { .. } | AppWindowEvent::MouseLeave
+                )
+            })
+            .collect();
         assert!(
             matches!(
                 app_events.as_slice(),
