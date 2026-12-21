@@ -361,7 +361,15 @@ impl LiquidGlassPass {
         let Some(needed) = (row_pitch as usize).checked_mul(height as usize) else {
             return false;
         };
-        if width == 0 || height == 0 || bgra.len() < needed {
+        // Enforce D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION (16384) explicitly so adapters/WARP
+        // drivers that permit >16K textures cannot allocate oversized backdrop surfaces.
+        const MAX_BACKDROP_DIM: u32 = 16_384;
+        if width == 0
+            || height == 0
+            || width > MAX_BACKDROP_DIM
+            || height > MAX_BACKDROP_DIM
+            || bgra.len() < needed
+        {
             return false;
         }
         let reuse = self
