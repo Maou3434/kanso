@@ -75,6 +75,8 @@ pub fn serialize_settings(bar: &ReplacementTaskbarConfig, notch: &NotchConfig) -
          bar.enable_win_number_shortcuts = {}\n\
          bar.use_kanso_search = {}\n\
          bar.enable_alt_space_search = {}\n\
+         bar.search_exclude_dev_caches = {}\n\
+         bar.search_idle_hibernate_secs = {}\n\
          bar.auto_hide = {}\n\
          bar.hide_in_screenshots = {}\n\
          notch.enabled = {}\n\
@@ -100,6 +102,8 @@ pub fn serialize_settings(bar: &ReplacementTaskbarConfig, notch: &NotchConfig) -
         bar.enable_win_number_shortcuts,
         bar.use_kanso_search,
         bar.enable_alt_space_search,
+        bar.search_exclude_dev_caches,
+        bar.search_idle_hibernate_secs,
         bar.auto_hide,
         bar.hide_in_screenshots,
         notch.enabled,
@@ -236,6 +240,16 @@ pub fn parse_settings(contents: &str) -> (ReplacementTaskbarConfig, NotchConfig)
             "bar.enable_alt_space_search" => {
                 if let Some(b) = parse_bool(val) {
                     bar.enable_alt_space_search = b;
+                }
+            }
+            "bar.search_exclude_dev_caches" => {
+                if let Some(b) = parse_bool(val) {
+                    bar.search_exclude_dev_caches = b;
+                }
+            }
+            "bar.search_idle_hibernate_secs" => {
+                if let Ok(secs) = val.parse::<u32>() {
+                    bar.search_idle_hibernate_secs = secs.min(86_400);
                 }
             }
             "bar.auto_hide" => {
@@ -411,6 +425,8 @@ mod tests {
             enable_win_number_shortcuts: false,
             use_kanso_search: false,
             enable_alt_space_search: false,
+            search_exclude_dev_caches: true,
+            search_idle_hibernate_secs: 300,
             auto_hide: true,
             hide_in_screenshots: false,
         };
@@ -455,6 +471,14 @@ mod tests {
         assert_eq!(
             loaded_bar.enable_alt_space_search,
             bar.enable_alt_space_search
+        );
+        assert_eq!(
+            loaded_bar.search_exclude_dev_caches,
+            bar.search_exclude_dev_caches
+        );
+        assert_eq!(
+            loaded_bar.search_idle_hibernate_secs,
+            bar.search_idle_hibernate_secs
         );
         assert_eq!(loaded_bar.auto_hide, bar.auto_hide);
         assert_eq!(loaded_bar.hide_in_screenshots, bar.hide_in_screenshots);

@@ -20,7 +20,7 @@ use kanso_win32::{MonitorGeometry, shell};
 use crate::interaction::StudioInteractionState;
 use crate::notch_host::NotchHost;
 use crate::reposition_overlay_and_recapture;
-use crate::search_host::SearchHost;
+use crate::search_host::{SearchHost, SearchIndexService};
 use crate::studio_view::{self, build_studio_tree_scrolled};
 use crate::workers::{BackdropFrame, ShellSyncWorker, sequence_screenshot_exclusion_toggle};
 
@@ -53,9 +53,15 @@ impl StudioHost {
         let scale = window.scale();
         let (w_px, h_px) = window.client_size_px();
         // Studio renders opaque solid/rounded cards with no GlassPill commands: skip HLSL glass pass.
-        let renderer =
-            D2dOverlayRenderer::new_with_shared(shared_gpu, window.hwnd(), w_px, h_px, scale, false)
-                .ok()?;
+        let renderer = D2dOverlayRenderer::new_with_shared(
+            shared_gpu,
+            window.hwnd(),
+            w_px,
+            h_px,
+            scale,
+            false,
+        )
+        .ok()?;
         Some(Self {
             window,
             renderer,
@@ -109,6 +115,7 @@ pub(crate) struct StudioEffectCtx<'a> {
     pub(crate) renderer: &'a mut D2dOverlayRenderer,
     pub(crate) notch: Option<&'a mut NotchHost>,
     pub(crate) search_host: Option<&'a mut SearchHost>,
+    pub(crate) search_service: Option<&'a SearchIndexService>,
     pub(crate) shell_sync: &'a ShellSyncWorker,
     pub(crate) shared_config: &'a Arc<Mutex<ReplacementTaskbarConfig>>,
     pub(crate) shared_notch_config: &'a Arc<Mutex<NotchConfig>>,
@@ -245,6 +252,14 @@ pub(crate) fn apply_studio_side_effects(
             .store(ctx.cfg.enable_win_number_shortcuts, Ordering::Release);
         ctx.search_hotkey_enabled
             .store(ctx.cfg.enable_alt_space_search, Ordering::Release);
+    }
+    if act.search_options_changed
+        && let Some(svc) = ctx.search_service
+    {
+        svc.update_options(
+            ctx.cfg.search_exclude_dev_caches,
+            ctx.cfg.search_idle_hibernate_secs,
+        );
     }
     if act.theme_changed {
         ctx.studio

@@ -7,7 +7,7 @@
 
 use crate::engine::{IndexBuildInfo, index_directory};
 use crate::error::IndexerError;
-use crate::store::FileIndex;
+use crate::store::{FileIndex, MetadataProvider, PathBufKey};
 use kanso_win32::{
     CrawlCompleteness, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent, WatchEventKind,
 };
@@ -46,6 +46,7 @@ pub struct DirectorySyncController {
     overflow_count: usize,
     reconciliation_count: usize,
     needs_followup_rescan: bool,
+    pending_rename: Option<(PathBufKey, u32)>,
 }
 
 impl DirectorySyncController {
@@ -69,6 +70,7 @@ impl DirectorySyncController {
                 overflow_count: 0,
                 reconciliation_count: 0,
                 needs_followup_rescan: false,
+                pending_rename: None,
             },
             info,
         ))
@@ -91,6 +93,7 @@ impl DirectorySyncController {
             overflow_count: 0,
             reconciliation_count: 0,
             needs_followup_rescan: false,
+            pending_rename: None,
         }
     }
 
@@ -135,6 +138,33 @@ impl DirectorySyncController {
     #[must_use]
     pub const fn recommended_watcher_buffer_bytes(&self) -> usize {
         self.watcher_buffer_bytes
+    }
+
+    /// Applies a directory watch event incrementally when possible (`Added`, `Removed`, `Renamed*`),
+    /// avoiding full re-crawls on routine filesystem activity. Falls back to `on_watch_event`
+    /// (`ScheduleRescan`) on `Overflow`, `Error`, or if incremental resolution fails.
+    pub fn apply_watch_event_incremental(
+        &mut self,
+        root: &Path,
+        event: DirectoryWatchEvent,
+        provider: &dyn MetadataProvider,
+    ) -> WatchAction {
+        if matches!(event.kind, WatchEventKind::Overflow | WatchEventKind::Error) {
+            self.pending_rename = None;
+            return self.on_watch_event(event);
+        }
+        if self.state == DirectorySyncState::Reconciling {
+            self.needs_followup_rescan = true;
+            return WatchAction::None;
+        }
+        if self
+            .index
+            .apply_directory_watch_event(root, &event, provider, &mut self.pending_rename)
+        {
+            WatchAction::None
+        } else {
+            self.on_watch_event(event)
+        }
     }
 
     /// Feeds a live watch event from [`kanso_win32::DirectoryWatcher`].
@@ -370,5 +400,127 @@ mod tests {
         ctrl.abort_reconciliation();
         assert!(ctrl.needs_rescan());
         assert_eq!(ctrl.state(), DirectorySyncState::NeedsRescan);
+    }
+
+    #[test]
+    fn issue131_incremental_watch_updates_add_rename_delete_without_rescan() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_inc_watch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("old.txt"), "hello").unwrap();
+
+        let (mut ctrl, _) = DirectorySyncController::build(dir.clone(), Some(1)).unwrap();
+        let prov = crate::store::FsMetadataProvider;
+
+        // 1. Add file
+        fs::write(dir.join("sub").join("new.rs"), "fn main() {}").unwrap();
+        let act = ctrl.apply_watch_event_incremental(
+            &dir,
+            DirectoryWatchEvent {
+                kind: WatchEventKind::Added,
+                rel_path: r"sub\new.rs".to_owned(),
+            },
+            &prov,
+        );
+        assert_eq!(act, WatchAction::None);
+        assert!(ctrl.is_current());
+
+        let mut session = SearchSession::with_workers(1);
+        assert_eq!(
+            session
+                .search(
+                    ctrl.index(),
+                    "new.rs",
+                    SearchMode::Substring,
+                    SortOrder::Relevance,
+                    5,
+                    None
+                )
+                .total_matches,
+            1
+        );
+
+        // 2. Rename directory in place (preserves child paths!)
+        fs::rename(dir.join("sub"), dir.join("renamed_sub")).unwrap();
+        assert_eq!(
+            ctrl.apply_watch_event_incremental(
+                &dir,
+                DirectoryWatchEvent {
+                    kind: WatchEventKind::RenamedOld,
+                    rel_path: "sub".to_owned(),
+                },
+                &prov,
+            ),
+            WatchAction::None
+        );
+        assert_eq!(
+            ctrl.apply_watch_event_incremental(
+                &dir,
+                DirectoryWatchEvent {
+                    kind: WatchEventKind::RenamedNew,
+                    rel_path: "renamed_sub".to_owned(),
+                },
+                &prov,
+            ),
+            WatchAction::None
+        );
+        let found = session.search(
+            ctrl.index(),
+            "new.rs",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            5,
+            None,
+        );
+        assert_eq!(found.total_matches, 1);
+        assert!(found.results[0].full_path.contains("renamed_sub"));
+
+        // 3. Remove file
+        fs::remove_file(dir.join("renamed_sub").join("old.txt")).unwrap();
+        assert_eq!(
+            ctrl.apply_watch_event_incremental(
+                &dir,
+                DirectoryWatchEvent {
+                    kind: WatchEventKind::Removed,
+                    rel_path: r"renamed_sub\old.txt".to_owned(),
+                },
+                &prov,
+            ),
+            WatchAction::None
+        );
+        assert_eq!(
+            session
+                .search(
+                    ctrl.index(),
+                    "old.txt",
+                    SearchMode::Substring,
+                    SortOrder::Relevance,
+                    5,
+                    None
+                )
+                .total_matches,
+            0
+        );
+
+        // 4. Overflow still forces rescan
+        let ov = ctrl.apply_watch_event_incremental(
+            &dir,
+            DirectoryWatchEvent {
+                kind: WatchEventKind::Overflow,
+                rel_path: String::new(),
+            },
+            &prov,
+        );
+        assert!(matches!(ov, WatchAction::ScheduleRescan { .. }));
+        assert!(!ctrl.is_current());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

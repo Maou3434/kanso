@@ -675,11 +675,20 @@ fn main() {
                 WorkerMsg::ToggleQuickSearch => {
                     if search_host.is_some() {
                         search_host = None;
+                        if let Some(ref svc) = shutdown_guard.search_service {
+                            svc.on_overlay_dismissed();
+                        }
                         shared_gpu.trim();
                     } else {
-                        if shutdown_guard.search_service.is_none() {
-                            shutdown_guard.search_service =
-                                Some(SearchIndexService::start(hwnd_raw, tx.clone()));
+                        if let Some(ref svc) = shutdown_guard.search_service {
+                            svc.on_overlay_opened();
+                        } else {
+                            shutdown_guard.search_service = Some(SearchIndexService::start(
+                                hwnd_raw,
+                                tx.clone(),
+                                cfg.search_exclude_dev_caches,
+                                cfg.search_idle_hibernate_secs,
+                            ));
                         }
                         search_host = SearchHost::open(
                             shared_gpu.clone(),
@@ -1243,6 +1252,7 @@ fn main() {
                                 renderer: &mut renderer,
                                 notch: notch.as_mut(),
                                 search_host: search_host.as_mut(),
+                                search_service: shutdown_guard.search_service.as_ref(),
                                 shell_sync: &shutdown_guard.shell_sync,
                                 shared_config: &shared_config,
                                 shared_notch_config: &shared_notch_config,
@@ -1293,6 +1303,7 @@ fn main() {
         if close_studio_now {
             studio = None;
             shared_gpu.trim();
+            kanso_win32::trim_process_working_set();
         }
 
         // Process on-demand Liquid Glass Quick Search overlay events and drop to 0 MB on dismiss.
@@ -1371,6 +1382,9 @@ fn main() {
         }
         if close_search_now {
             search_host = None;
+            if let Some(ref svc) = shutdown_guard.search_service {
+                svc.on_overlay_dismissed();
+            }
             shared_gpu.trim();
         }
 
@@ -1543,10 +1557,19 @@ fn apply_bar_commands(
                 if cfg.use_kanso_search {
                     if search_host.is_some() {
                         *search_host = None;
+                        if let Some(ref svc) = *search_service {
+                            svc.on_overlay_dismissed();
+                        }
                     } else {
-                        if search_service.is_none() {
-                            *search_service =
-                                Some(SearchIndexService::start(hwnd_raw, worker_tx.clone()));
+                        if let Some(ref svc) = *search_service {
+                            svc.on_overlay_opened();
+                        } else {
+                            *search_service = Some(SearchIndexService::start(
+                                hwnd_raw,
+                                worker_tx.clone(),
+                                cfg.search_exclude_dev_caches,
+                                cfg.search_idle_hibernate_secs,
+                            ));
                         }
                         *search_host = SearchHost::open(
                             shared_gpu.clone(),

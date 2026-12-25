@@ -508,6 +508,21 @@ impl SearchSession {
         self.last_matches.clear();
     }
 
+    /// Clears the prefix cache AND frees retained heap capacity back to 0 B (used when
+    /// Quick Search is dismissed so broad 1-char queries never pin megabytes while idle).
+    pub fn release_cache_memory(&mut self) {
+        self.has_cache = false;
+        self.last_index_id = 0;
+        self.last_index_version = 0;
+        self.last_query = String::new();
+        self.last_matches = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_matches_capacity(&self) -> usize {
+        self.last_matches.capacity()
+    }
+
     /// Executes a query against `index`, refreshing any stale metadata via `provider` first when
     /// the query depends on `size:`, `dm:`, `SizeDesc`, or `ModifiedDesc`.
     pub fn search_fresh(
@@ -1591,5 +1606,23 @@ mod tests {
         assert_eq!(toml_scores.len(), 3);
         assert!(toml_scores[0] - toml_scores[1] == 45);
         assert!(toml_scores[0] - toml_scores[2] == 60);
+    }
+
+    #[test]
+    fn issue131_release_cache_memory_frees_last_matches_capacity() {
+        let idx = FileIndex::generate_synthetic(5_000);
+        let mut session = SearchSession::with_workers(1);
+        let rep = session.search(
+            &idx,
+            "a",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            25,
+            None,
+        );
+        assert!(rep.total_matches > 0);
+        assert!(session.cached_matches_capacity() > 0);
+        session.release_cache_memory();
+        assert_eq!(session.cached_matches_capacity(), 0);
     }
 }

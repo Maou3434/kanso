@@ -10,14 +10,15 @@
 use crate::error::{IndexerError, PathResolveError};
 use crate::signature::compute_signature;
 use kanso_win32::{
-    CompactCrawledTree, CrawledTree, MftScanBackend, MftScanResult, MftStreamMeta,
-    MftStreamRecord, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,
+    CompactCrawledTree, CrawledTree, DirectoryWatchEvent, MftScanBackend, MftScanResult,
+    MftStreamMeta, MftStreamRecord, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,
     RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent,
-    UsnChangeKind, UsnJournalCheckpoint,
+    UsnChangeKind, UsnJournalCheckpoint, WatchEventKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -26,6 +27,9 @@ static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_index_id() -> u64 {
     NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed)
 }
+
+/// Saved root path key for matching paired `RenamedOld` -> `RenamedNew` watch events.
+pub type PathBufKey = String;
 
 /// Sentinel parent slot for a volume or directory root entry.
 pub const ROOT_PARENT: u32 = u32::MAX;
@@ -1460,7 +1464,9 @@ impl FileIndex {
         mut stream_fn: F,
     ) -> Result<(usize, MftStreamMeta), IndexerError>
     where
-        F: FnMut(&mut dyn FnMut(MftStreamRecord<'_>)) -> Result<MftStreamMeta, kanso_win32::MftError>,
+        F: FnMut(
+            &mut dyn FnMut(MftStreamRecord<'_>),
+        ) -> Result<MftStreamMeta, kanso_win32::MftError>,
     {
         let orig_len = self.name_spans.len();
         let orig_lower_len = self.name_lower_slab.len();
@@ -1955,8 +1961,7 @@ impl FileIndex {
                 self.mtimes[idx] = meta.mtime_unix_secs;
                 self.clear_stale_slot(slot);
                 if let Some(attr_flags) = meta.flags {
-                    let preserved =
-                        u16::from(self.flags[idx]) & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+                    let preserved = u16::from(self.flags[idx]) & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
                     let safe_attrs =
                         attr_flags & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
                     self.flags[idx] = (preserved | safe_attrs) as u8;
@@ -2830,6 +2835,214 @@ impl FileIndex {
             self.version = self.version.wrapping_add(1);
         }
         report
+    }
+
+    fn find_root_slot_for_path(&self, root: &Path) -> Option<u32> {
+        let needle_raw = root.to_string_lossy();
+        let needle_norm = needle_raw.replace('/', "\\");
+        let needle = needle_norm.trim_end_matches('\\');
+        let needle_lower = Self::lower_name_for_match(needle);
+        for (idx, &p) in self.parents.iter().enumerate() {
+            if p != ROOT_PARENT || (u16::from(self.flags[idx]) & FLAG_TOMBSTONE) != 0 {
+                continue;
+            }
+            if self.lower_name_bytes(idx as u32) == needle_lower.as_ref() {
+                return Some(idx as u32);
+            }
+        }
+        None
+    }
+
+    fn find_child_slot(&self, parent_slot: u32, name: &str) -> Option<u32> {
+        let needle = Self::lower_name_for_match(name);
+        for (idx, &p) in self.parents.iter().enumerate() {
+            if p == parent_slot
+                && (u16::from(self.flags[idx]) & FLAG_TOMBSTONE) == 0
+                && self.lower_name_bytes(idx as u32) == needle.as_ref()
+            {
+                return Some(idx as u32);
+            }
+        }
+        None
+    }
+
+    fn resolve_dir_watch_parts(rel_path: &str) -> Vec<&str> {
+        rel_path
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect()
+    }
+
+    /// Applies a single unprivileged `ReadDirectoryChangesW` event incrementally to `self`,
+    /// avoiding 30 s full-volume re-crawls on normal file creates, deletes, and renames.
+    ///
+    /// Returns `true` when handled cleanly (or harmlessly ignored for `Modified`), and `false`
+    /// when caller must schedule a full reconciliation (`Overflow`, `Error`, or unresolved root).
+    pub fn apply_directory_watch_event(
+        &mut self,
+        root: &Path,
+        ev: &DirectoryWatchEvent,
+        provider: &dyn MetadataProvider,
+        pending_rename: &mut Option<(PathBufKey, u32)>,
+    ) -> bool {
+        match ev.kind {
+            WatchEventKind::Overflow | WatchEventKind::Error => {
+                *pending_rename = None;
+                return false;
+            }
+            WatchEventKind::Modified => return true,
+            WatchEventKind::Added
+            | WatchEventKind::Removed
+            | WatchEventKind::RenamedOld
+            | WatchEventKind::RenamedNew => {}
+        }
+
+        let Some(root_slot) = self.find_root_slot_for_path(root) else {
+            return false;
+        };
+        let parts = Self::resolve_dir_watch_parts(&ev.rel_path);
+        let Some((&leaf, dir_parts)) = parts.split_last() else {
+            return true;
+        };
+
+        // Resolve parent chain, creating missing intermediate directory nodes on Added/RenamedNew.
+        let mut parent_slot = root_slot;
+        let create_parents = matches!(ev.kind, WatchEventKind::Added | WatchEventKind::RenamedNew);
+        let mut cur_path = root.to_path_buf();
+        for seg in dir_parts {
+            cur_path.push(seg);
+            if let Some(child) = self.find_child_slot(parent_slot, seg) {
+                parent_slot = child;
+            } else if create_parents {
+                let s = match self.try_push_entry_raw(parent_slot, seg, 0, 0, FLAG_IS_DIR) {
+                    Ok(s) => s,
+                    Err(_) => return false,
+                };
+                parent_slot = s;
+            } else {
+                // Parent not indexed on a remove/rename-old: nothing to drop.
+                if ev.kind == WatchEventKind::RenamedOld {
+                    *pending_rename = None;
+                }
+                return true;
+            }
+        }
+        cur_path.push(leaf);
+
+        match ev.kind {
+            WatchEventKind::Added => {
+                let full_str = cur_path.to_string_lossy();
+                let Ok(meta) = provider.fetch_metadata(&full_str) else {
+                    return true;
+                };
+                let flags = meta.flags.unwrap_or(0) & ALL_KNOWN_FLAGS;
+                if let Some(existing) = self.find_child_slot(parent_slot, leaf) {
+                    if self
+                        .try_update_slot_in_place(
+                            existing,
+                            parent_slot,
+                            leaf,
+                            meta.size,
+                            meta.mtime_unix_secs,
+                            flags,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                } else if self
+                    .try_push_entry_raw(parent_slot, leaf, meta.size, meta.mtime_unix_secs, flags)
+                    .is_err()
+                {
+                    return false;
+                }
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            WatchEventKind::Removed => {
+                if let Some(slot) = self.find_child_slot(parent_slot, leaf)
+                    && slot != root_slot
+                {
+                    self.mark_tombstone_slot(slot);
+                    self.version = self.version.wrapping_add(1);
+                    if self.tombstone_count >= 1024 {
+                        self.compact_tombstones();
+                    }
+                }
+                true
+            }
+            WatchEventKind::RenamedOld => {
+                *pending_rename = self
+                    .find_child_slot(parent_slot, leaf)
+                    .filter(|&s| s != root_slot)
+                    .map(|s| (root.to_string_lossy().into_owned(), s));
+                true
+            }
+            WatchEventKind::RenamedNew => {
+                let full_str = cur_path.to_string_lossy();
+                let meta_opt = provider.fetch_metadata(&full_str).ok();
+                let root_key = root.to_string_lossy();
+                let paired = pending_rename
+                    .take()
+                    .filter(|(rk, _)| rk.eq_ignore_ascii_case(root_key.as_ref()))
+                    .map(|(_, slot)| slot);
+                if let Some(old_slot) = paired {
+                    let is_dir = (u16::from(self.flags[old_slot as usize]) & FLAG_IS_DIR) != 0;
+                    if is_dir && self.is_ancestor_or_self(old_slot, parent_slot) {
+                        return false;
+                    }
+                    let (sz, mt, fl) = match meta_opt {
+                        Some(m) => (m.size, m.mtime_unix_secs, m.flags.unwrap_or(0)),
+                        None => (
+                            self.size_at(old_slot as usize),
+                            self.mtimes[old_slot as usize],
+                            u16::from(self.flags[old_slot as usize])
+                                & !(FLAG_TOMBSTONE | FLAG_MIXED_CASE),
+                        ),
+                    };
+                    if let Some(dup) = self.find_child_slot(parent_slot, leaf)
+                        && dup != old_slot
+                        && dup != root_slot
+                    {
+                        self.mark_tombstone_slot(dup);
+                    }
+                    // Preserve slot in-place so child parent links stay intact on directory rename!
+                    if self
+                        .try_update_slot_in_place(old_slot, parent_slot, leaf, sz, mt, fl)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    self.version = self.version.wrapping_add(1);
+                } else if let Some(meta) = meta_opt {
+                    let flags = meta.flags.unwrap_or(0) & ALL_KNOWN_FLAGS;
+                    if let Some(existing) = self.find_child_slot(parent_slot, leaf) {
+                        let _ = self.try_update_slot_in_place(
+                            existing,
+                            parent_slot,
+                            leaf,
+                            meta.size,
+                            meta.mtime_unix_secs,
+                            flags,
+                        );
+                    } else if self
+                        .try_push_entry_raw(
+                            parent_slot,
+                            leaf,
+                            meta.size,
+                            meta.mtime_unix_secs,
+                            flags,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    self.version = self.version.wrapping_add(1);
+                }
+                true
+            }
+            WatchEventKind::Overflow | WatchEventKind::Error | WatchEventKind::Modified => true,
+        }
     }
 
     /// Reclaims tombstone slots and cascade-removes any descendants whose ancestor was deleted,

@@ -27,18 +27,20 @@ use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
 use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
-    DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, DirectoryWatcher,
-    MonitorGeometry, UsnJournalCheckpoint, WatchEventKind, enumerate_local_volumes,
-    is_process_elevated, logical_cpu_count, poll_usn_journal_bounded,
+    DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, MonitorGeometry,
+    MultiDirectoryWatcher, UsnJournalCheckpoint, WatchEventKind, enumerate_local_volumes,
+    is_process_elevated, logical_cpu_count, poll_usn_journal_bounded, trim_process_working_set,
 };
 
 use crate::interaction::{QuickSearchInteractionState, QuickSearchItem, QuickSearchStatus};
 use crate::search_view::{SEARCH_CANVAS_H_PT, SEARCH_CANVAS_W_PT, build_search_tree};
 use crate::workers::WorkerMsg;
 
-/// Quiet debounce window after structural watch events before auto-rescanning.
+/// Initial IOCP ring buffer size per watched root (64 KiB; grows automatically on overflow).
+const INITIAL_MULTI_WATCHER_BUFFER_BYTES: usize = 64 * 1024;
+/// Quiet debounce window after overflow events before auto-rescanning.
 const WATCH_DEBOUNCE: Duration = Duration::from_secs(5);
-/// Minimum cooldown between consecutive automatic watch-triggered full rescans.
+/// Minimum cooldown between consecutive automatic overflow-triggered full rescans.
 const AUTO_RESCAN_COOLDOWN: Duration = Duration::from_secs(30);
 /// Minimum interval between automatic background `file_index.bin` disk writes.
 const AUTO_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
@@ -288,6 +290,16 @@ impl SearchHost {
 
 enum IndexControl {
     Refresh,
+    WakeFromHibernate,
+    UpdateOptions {
+        exclude_dev_caches: bool,
+        hibernate_secs: u32,
+    },
+}
+
+enum QueryWorkerMsg {
+    Query(u64, String),
+    ClearCache,
 }
 
 enum IndexState {
@@ -325,8 +337,9 @@ pub(crate) struct SearchIndexService {
     query_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     cancel_crawl: Arc<AtomicBool>,
+    overlay_open: Arc<AtomicBool>,
     wake: IndexWakeSignal,
-    query_tx: Option<mpsc::Sender<(u64, String)>>,
+    query_tx: Option<mpsc::Sender<QueryWorkerMsg>>,
     ctrl_tx: Option<mpsc::Sender<IndexControl>>,
     query_handle: Option<JoinHandle<()>>,
     index_handle: Option<JoinHandle<()>>,
@@ -357,6 +370,32 @@ const USER_NOISE_SKIP_DIRS: &[&str] = &[
     "packages",
 ];
 
+/// Additional developer/build cache directory leaf names skipped when `search_exclude_dev_caches` is enabled.
+const DEV_CACHE_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "cache",
+    "code cache",
+    "gpucache",
+    "crashpad",
+    "temp",
+    "tmp",
+    "service worker",
+    "indexeddb",
+    "webcache",
+    "packages",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cargo",
+    ".rustup",
+    ".gradle",
+    ".nuget",
+    ".npm",
+    ".cache",
+    "site-packages",
+];
 fn default_user_search_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -456,22 +495,44 @@ fn spawn_query_worker(
     worker_tx: mpsc::Sender<WorkerMsg>,
     index: Arc<RwLock<IndexState>>,
     query_gen: Arc<AtomicU64>,
-    query_rx: mpsc::Receiver<(u64, String)>,
+    query_rx: mpsc::Receiver<QueryWorkerMsg>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("kanso-search-query".to_owned())
         .spawn(move || {
             let mut session = SearchSession::with_workers(2);
-            while let Ok(mut req) = query_rx.recv() {
-                // Drain superseded keystrokes immediately so fast typing skips obsolete scans.
-                while let Ok(newer) = query_rx.try_recv() {
-                    req = newer;
+            while let Ok(first) = query_rx.recv() {
+                let mut clear_requested = false;
+                let mut latest_query: Option<(u64, String)> = None;
+                match first {
+                    QueryWorkerMsg::ClearCache => clear_requested = true,
+                    QueryWorkerMsg::Query(g, q) => latest_query = Some((g, q)),
                 }
-                let (req_gen, query) = req;
+                // Drain superseded keystrokes immediately so fast typing skips obsolete scans.
+                while let Ok(msg) = query_rx.try_recv() {
+                    match msg {
+                        QueryWorkerMsg::ClearCache => {
+                            clear_requested = true;
+                            latest_query = None;
+                        }
+                        QueryWorkerMsg::Query(g, q) => {
+                            clear_requested = false;
+                            latest_query = Some((g, q));
+                        }
+                    }
+                }
+                if clear_requested {
+                    session.release_cache_memory();
+                    continue;
+                }
+                let Some((req_gen, query)) = latest_query else {
+                    continue;
+                };
                 if query_gen.load(Ordering::Acquire) != req_gen {
                     continue;
                 }
                 if query.trim().is_empty() {
+                    session.release_cache_memory();
                     let _ = worker_tx.send(WorkerMsg::SearchResults {
                         generation: req_gen,
                         results: Vec::new(),
@@ -556,11 +617,21 @@ fn spawn_query_worker(
 impl SearchIndexService {
     /// Starts the background search & index lifecycle threads using default user-space paths.
     #[must_use]
-    pub(crate) fn start(hwnd_raw: isize, worker_tx: mpsc::Sender<WorkerMsg>) -> Self {
+    pub(crate) fn start(
+        hwnd_raw: isize,
+        worker_tx: mpsc::Sender<WorkerMsg>,
+        exclude_dev_caches: bool,
+        hibernate_secs: u32,
+    ) -> Self {
         let snapshot_path = default_snapshot_path();
         let elevated = is_process_elevated();
         let drives = default_ntfs_drives();
         let roots = default_user_search_roots();
+        let skip_dirs = if exclude_dev_caches {
+            DEV_CACHE_SKIP_DIRS
+        } else {
+            USER_NOISE_SKIP_DIRS
+        };
         Self::start_inner(
             hwnd_raw,
             worker_tx,
@@ -568,7 +639,8 @@ impl SearchIndexService {
             elevated,
             drives,
             roots,
-            USER_NOISE_SKIP_DIRS,
+            skip_dirs,
+            hibernate_secs,
         )
     }
 
@@ -587,9 +659,11 @@ impl SearchIndexService {
             vec!['C'],
             vec![root],
             &[],
+            0,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         hwnd_raw: isize,
         worker_tx: mpsc::Sender<WorkerMsg>,
@@ -598,13 +672,15 @@ impl SearchIndexService {
         drives: Vec<char>,
         roots: Vec<PathBuf>,
         skip_dirs: &'static [&'static str],
+        initial_hibernate_secs: u32,
     ) -> Self {
         let index = Arc::new(RwLock::new(IndexState::Empty));
         let query_gen = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(true));
         let cancel_crawl = Arc::new(AtomicBool::new(false));
+        let overlay_open = Arc::new(AtomicBool::new(true));
         let wake = IndexWakeSignal::new();
-        let (query_tx, query_rx) = mpsc::channel::<(u64, String)>();
+        let (query_tx, query_rx) = mpsc::channel::<QueryWorkerMsg>();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<IndexControl>();
 
         let query_handle = spawn_query_worker(
@@ -618,6 +694,7 @@ impl SearchIndexService {
         let idx_store = Arc::clone(&index);
         let run_flag = Arc::clone(&running);
         let cancel_flag = Arc::clone(&cancel_crawl);
+        let open_flag = Arc::clone(&overlay_open);
         let sig = wake.clone();
         let index_handle = std::thread::Builder::new()
             .name("kanso-search-indexer".to_owned())
@@ -633,6 +710,7 @@ impl SearchIndexService {
                     if let Ok(mut w) = idx_store.write() {
                         *w = IndexState::Volume(hydrated);
                     }
+                    trim_process_working_set();
                     notify(QuickSearchStatus::Refreshing {
                         indexed_entries: entries,
                         backend: "snapshot".to_owned(),
@@ -646,13 +724,15 @@ impl SearchIndexService {
                 }
 
                 // Step B: Elevated $MFT + USN journal polling across fixed NTFS drives,
-                // or unprivileged multi-root crawl + IOCP watchers.
+                // or unprivileged multi-root crawl + shared IOCP watcher.
                 if elevated {
                     run_elevated_lifecycle(
                         &drives,
                         &snapshot_path,
                         &idx_store,
                         &run_flag,
+                        &open_flag,
+                        initial_hibernate_secs,
                         &sig,
                         &ctrl_rx,
                         &notify,
@@ -665,6 +745,8 @@ impl SearchIndexService {
                         &idx_store,
                         &run_flag,
                         &cancel_flag,
+                        &open_flag,
+                        initial_hibernate_secs,
                         &sig,
                         &ctrl_rx,
                         &notify,
@@ -679,6 +761,7 @@ impl SearchIndexService {
             query_gen,
             running,
             cancel_crawl,
+            overlay_open,
             wake,
             query_tx: Some(query_tx),
             ctrl_tx: Some(ctrl_tx),
@@ -691,9 +774,41 @@ impl SearchIndexService {
     pub(crate) fn submit_query(&self, query: String) -> u64 {
         let next_gen = self.query_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(ref tx) = self.query_tx {
-            let _ = tx.send((next_gen, query));
+            let _ = tx.send(QueryWorkerMsg::Query(next_gen, query));
         }
         next_gen
+    }
+
+    /// Notifies the service that Quick Search opened (wakes and re-hydrates if hibernated).
+    pub(crate) fn on_overlay_opened(&self) {
+        self.overlay_open.store(true, Ordering::Release);
+        if let Some(ref tx) = self.ctrl_tx {
+            let _ = tx.send(IndexControl::WakeFromHibernate);
+        }
+        self.wake.wake();
+    }
+
+    /// Releases `SearchSession::last_matches` capacity immediately on dismiss and starts the
+    /// optional idle-hibernation timer.
+    pub(crate) fn on_overlay_dismissed(&self) {
+        self.overlay_open.store(false, Ordering::Release);
+        self.query_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref tx) = self.query_tx {
+            let _ = tx.send(QueryWorkerMsg::ClearCache);
+        }
+        self.wake.wake();
+        trim_process_working_set();
+    }
+
+    /// Updates optional Quick Search exclusion and idle-hibernation preferences live.
+    pub(crate) fn update_options(&self, exclude_dev_caches: bool, hibernate_secs: u32) {
+        if let Some(ref tx) = self.ctrl_tx {
+            let _ = tx.send(IndexControl::UpdateOptions {
+                exclude_dev_caches,
+                hibernate_secs,
+            });
+        }
+        self.wake.wake();
     }
 
     /// Requests a background refresh / re-crawl of the active index scope.
@@ -740,11 +855,14 @@ impl Drop for SearchIndexService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_elevated_lifecycle(
     drives: &[char],
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
+    overlay_open: &AtomicBool,
+    initial_hibernate_secs: u32,
     wake: &IndexWakeSignal,
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
@@ -776,6 +894,7 @@ fn run_elevated_lifecycle(
                 if let Ok(mut w) = idx_store.write() {
                     *w = IndexState::Volume(idx);
                 }
+                trim_process_working_set();
                 notify(QuickSearchStatus::Ready {
                     indexed_entries: entries,
                     backend: backend.clone(),
@@ -796,16 +915,69 @@ fn run_elevated_lifecycle(
     };
     let mut dirty_events = 0usize;
     let mut last_persist = Instant::now();
+    let mut hibernate_secs = initial_hibernate_secs;
+    let mut closed_since: Option<Instant> = None;
+    let mut hibernated = false;
 
     while running.load(Ordering::Acquire) {
         if !wake.sleep_or_wake(Duration::from_secs(5), running) {
             break;
         }
         let mut force_refresh = false;
-        while let Ok(IndexControl::Refresh) = ctrl_rx.try_recv() {
-            force_refresh = true;
+        let mut wake_from_hibernate = false;
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                IndexControl::Refresh => force_refresh = true,
+                IndexControl::WakeFromHibernate => wake_from_hibernate = true,
+                IndexControl::UpdateOptions {
+                    hibernate_secs: hs, ..
+                } => {
+                    hibernate_secs = hs;
+                }
+            }
+        }
+
+        if overlay_open.load(Ordering::Acquire) {
+            closed_since = None;
+            if hibernated || wake_from_hibernate {
+                hibernated = false;
+                if let Ok(hydrated) = load_persisted_index(snapshot_path) {
+                    let entries = hydrated.len();
+                    if let Ok(mut w) = idx_store.write() {
+                        *w = IndexState::Volume(hydrated);
+                    }
+                    trim_process_working_set();
+                    notify(QuickSearchStatus::Ready {
+                        indexed_entries: entries,
+                        backend: backend.clone(),
+                        complete,
+                    });
+                } else {
+                    force_refresh = true;
+                }
+            }
+        } else if hibernate_secs > 0 && !hibernated {
+            let since = *closed_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(u64::from(hibernate_secs)) {
+                if let Ok(mut w) = idx_store.write() {
+                    if dirty_events > 0
+                        && let Some(idx) = w.as_index()
+                    {
+                        let _ = persist_index(idx, snapshot_path);
+                        dirty_events = 0;
+                    }
+                    *w = IndexState::Empty;
+                }
+                hibernated = true;
+                trim_process_working_set();
+                continue;
+            }
+        }
+        if hibernated && !force_refresh {
+            continue;
         }
         if force_refresh {
+            hibernated = false;
             let entries = idx_store.read().ok().map_or(0, |g| g.len());
             notify(QuickSearchStatus::Refreshing {
                 indexed_entries: entries,
@@ -879,34 +1051,27 @@ fn run_elevated_lifecycle(
     }
 }
 
-fn start_root_watchers(
+fn start_multi_root_watcher(
     roots: &[PathBuf],
-    watch_tx: &mpsc::Sender<DirectoryWatchEvent>,
-    buffer_bytes: Option<usize>,
-) -> Vec<(PathBuf, DirectoryWatcher)> {
-    let mut out = Vec::with_capacity(roots.len());
-    for root in roots {
-        let w = match buffer_bytes {
-            Some(buf) => {
-                DirectoryWatcher::start_with_buffer_size(root.clone(), watch_tx.clone(), buf)
-                    .or_else(|_| DirectoryWatcher::start(root.clone(), watch_tx.clone()))
-            }
-            None => DirectoryWatcher::start(root.clone(), watch_tx.clone()),
-        };
-        if let Ok(watcher) = w {
-            out.push((root.clone(), watcher));
-        }
+    watch_tx: &mpsc::Sender<(usize, DirectoryWatchEvent)>,
+    buffer_bytes: usize,
+) -> Option<MultiDirectoryWatcher> {
+    if roots.is_empty() {
+        return None;
     }
-    out
+    MultiDirectoryWatcher::start(roots.to_vec(), watch_tx.clone(), buffer_bytes).ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_directory_lifecycle(
     roots: Vec<PathBuf>,
-    skip_dirs: &'static [&'static str],
+    initial_skip_dirs: &'static [&'static str],
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
     cancel_crawl: &AtomicBool,
+    overlay_open: &AtomicBool,
+    initial_hibernate_secs: u32,
     wake: &IndexWakeSignal,
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
@@ -920,13 +1085,18 @@ fn run_directory_lifecycle(
     let mut has_ctrl = false;
     let mut last_rescan = Instant::now();
     let mut last_persist = Instant::now();
+    let mut skip_dirs = initial_skip_dirs;
+    let mut hibernate_secs = initial_hibernate_secs;
+    let mut closed_since: Option<Instant> = None;
+    let mut hibernated = false;
 
-    let try_initial_build = |notify: &dyn Fn(QuickSearchStatus),
+    let try_initial_build = |skip: &'static [&'static str],
+                             notify: &dyn Fn(QuickSearchStatus),
                              backend: &mut String,
                              last_rescan: &mut Instant,
                              last_persist: &mut Instant|
      -> bool {
-        match index_directories_cancellable(&roots, Some(threads), cancel_crawl, skip_dirs) {
+        match index_directories_cancellable(&roots, Some(threads), cancel_crawl, skip) {
             Ok((fresh, info)) => {
                 let ctrl = DirectorySyncController::from_parts(primary_root.clone(), fresh, &info);
                 let _ = persist_index(ctrl.index(), snapshot_path);
@@ -937,6 +1107,7 @@ fn run_directory_lifecycle(
                 }
                 *last_rescan = Instant::now();
                 *last_persist = Instant::now();
+                trim_process_working_set();
                 notify(QuickSearchStatus::Ready {
                     indexed_entries: initial_len,
                     backend: backend.clone(),
@@ -952,70 +1123,165 @@ fn run_directory_lifecycle(
         }
     };
 
-    if try_initial_build(notify, &mut backend, &mut last_rescan, &mut last_persist) {
+    if try_initial_build(
+        skip_dirs,
+        notify,
+        &mut backend,
+        &mut last_rescan,
+        &mut last_persist,
+    ) {
         has_ctrl = true;
     }
 
-    let (watch_tx, watch_rx) = mpsc::channel::<DirectoryWatchEvent>();
-    let mut watchers = if has_ctrl {
-        start_root_watchers(&roots, &watch_tx, None)
+    let (watch_tx, watch_rx) = mpsc::channel::<(usize, DirectoryWatchEvent)>();
+    let mut watcher = if has_ctrl {
+        start_multi_root_watcher(&roots, &watch_tx, INITIAL_MULTI_WATCHER_BUFFER_BYTES)
     } else {
-        Vec::new()
+        None
     };
 
-    let mut pending_auto_rescan = false;
-    let mut last_event_at: Option<Instant> = None;
+    let mut pending_overflow_rescan = false;
+    let mut last_overflow_at: Option<Instant> = None;
     let mut restart_watcher = false;
+    let mut dirty_incremental = 0usize;
+    let provider = FsMetadataProvider;
 
     while running.load(Ordering::Acquire) {
         if !wake.sleep_or_wake(Duration::from_millis(750), running) {
             break;
         }
         let mut force_refresh = false;
-        while let Ok(IndexControl::Refresh) = ctrl_rx.try_recv() {
-            force_refresh = true;
-        }
-
-        let mut queued_events = Vec::new();
-        while let Ok(ev) = watch_rx.try_recv() {
-            if !should_ignore_watch_event(&primary_root, snapshot_path, &ev) {
-                queued_events.push(ev);
-            }
-        }
-
-        if !queued_events.is_empty() {
-            last_event_at = Some(Instant::now());
-            pending_auto_rescan = true;
-            if has_ctrl
-                && let Ok(mut w) = idx_store.write()
-                && let IndexState::Directory(ref mut ctrl) = *w
-            {
-                for ev in queued_events {
-                    if let kanso_indexer::WatchAction::ScheduleRescan {
-                        restart_watcher: rw,
-                    } = ctrl.on_watch_event(ev)
-                    {
-                        restart_watcher |= rw;
+        let mut wake_from_hibernate = false;
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                IndexControl::Refresh => force_refresh = true,
+                IndexControl::WakeFromHibernate => wake_from_hibernate = true,
+                IndexControl::UpdateOptions {
+                    exclude_dev_caches,
+                    hibernate_secs: hs,
+                } => {
+                    hibernate_secs = hs;
+                    let next_skip = if exclude_dev_caches {
+                        DEV_CACHE_SKIP_DIRS
+                    } else {
+                        USER_NOISE_SKIP_DIRS
+                    };
+                    if next_skip.len() != skip_dirs.len() {
+                        skip_dirs = next_skip;
+                        force_refresh = true;
                     }
                 }
             }
         }
 
-        let debounce_ready = pending_auto_rescan
-            && last_event_at.is_some_and(|t| t.elapsed() >= WATCH_DEBOUNCE)
+        if overlay_open.load(Ordering::Acquire) {
+            closed_since = None;
+            if hibernated || wake_from_hibernate {
+                hibernated = false;
+                if let Ok(hydrated) = load_persisted_index(snapshot_path) {
+                    let entries = hydrated.len();
+                    if let Ok(mut w) = idx_store.write() {
+                        *w = IndexState::Volume(hydrated);
+                    }
+                    has_ctrl = false;
+                    trim_process_working_set();
+                    notify(QuickSearchStatus::Ready {
+                        indexed_entries: entries,
+                        backend: backend.clone(),
+                        complete: true,
+                    });
+                } else {
+                    force_refresh = true;
+                }
+            }
+        } else if hibernate_secs > 0 && !hibernated {
+            let since = *closed_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(u64::from(hibernate_secs)) {
+                if let Ok(mut w) = idx_store.write() {
+                    if dirty_incremental > 0
+                        && let Some(idx) = w.as_index()
+                    {
+                        let _ = persist_index(idx, snapshot_path);
+                        dirty_incremental = 0;
+                    }
+                    *w = IndexState::Empty;
+                }
+                if let Some(mut mw) = watcher.take() {
+                    mw.stop();
+                }
+                hibernated = true;
+                has_ctrl = false;
+                trim_process_working_set();
+                continue;
+            }
+        }
+
+        let mut queued_events = Vec::new();
+        while let Ok((root_idx, ev)) = watch_rx.try_recv() {
+            let root = roots.get(root_idx).unwrap_or(&primary_root);
+            if !should_ignore_watch_event(root, snapshot_path, &ev) {
+                queued_events.push((root.clone(), ev));
+            }
+        }
+
+        if !queued_events.is_empty() && has_ctrl && !hibernated {
+            let mut inc_applied = 0usize;
+            if let Ok(mut w) = idx_store.write()
+                && let IndexState::Directory(ref mut ctrl) = *w
+            {
+                for (root, ev) in queued_events {
+                    match ctrl.apply_watch_event_incremental(&root, ev, &provider) {
+                        kanso_indexer::WatchAction::None => {
+                            inc_applied += 1;
+                        }
+                        kanso_indexer::WatchAction::ScheduleRescan {
+                            restart_watcher: rw,
+                        } => {
+                            pending_overflow_rescan = true;
+                            last_overflow_at = Some(Instant::now());
+                            restart_watcher |= rw;
+                        }
+                    }
+                }
+            }
+            if inc_applied > 0 {
+                dirty_incremental += inc_applied;
+                if dirty_incremental >= 64 && last_persist.elapsed() >= AUTO_PERSIST_INTERVAL {
+                    if let Ok(r) = idx_store.read()
+                        && let Some(idx) = r.as_index()
+                    {
+                        let _ = persist_index(idx, snapshot_path);
+                        last_persist = Instant::now();
+                        dirty_incremental = 0;
+                    }
+                }
+            }
+        }
+
+        let debounce_ready = pending_overflow_rescan
+            && last_overflow_at.is_some_and(|t| t.elapsed() >= WATCH_DEBOUNCE)
             && last_rescan.elapsed() >= AUTO_RESCAN_COOLDOWN;
 
         if !(force_refresh || debounce_ready) || !running.load(Ordering::Acquire) {
             continue;
         }
 
-        pending_auto_rescan = false;
-        last_event_at = None;
+        hibernated = false;
+        pending_overflow_rescan = false;
+        last_overflow_at = None;
 
         if !has_ctrl {
-            if try_initial_build(notify, &mut backend, &mut last_rescan, &mut last_persist) {
+            if try_initial_build(
+                skip_dirs,
+                notify,
+                &mut backend,
+                &mut last_rescan,
+                &mut last_persist,
+            ) {
                 has_ctrl = true;
-                watchers = start_root_watchers(&roots, &watch_tx, None);
+                watcher =
+                    start_multi_root_watcher(&roots, &watch_tx, INITIAL_MULTI_WATCHER_BUFFER_BYTES);
+                dirty_incremental = 0;
             }
             continue;
         }
@@ -1044,6 +1310,7 @@ fn run_directory_lifecycle(
                     if should_persist {
                         let _ = persist_index(ctrl.index(), snapshot_path);
                         last_persist = Instant::now();
+                        dirty_incremental = 0;
                     }
                     reconciled_len = ctrl.index().len();
                     if restart_watcher {
@@ -1052,23 +1319,24 @@ fn run_directory_lifecycle(
                 }
                 last_rescan = Instant::now();
                 restart_watcher = false;
-                // Drain any self-emitted watch events produced while persisting snapshot.
-                while let Ok(ev) = watch_rx.try_recv() {
-                    if !should_ignore_watch_event(&primary_root, snapshot_path, &ev) {
-                        pending_auto_rescan = true;
-                        last_event_at = Some(Instant::now());
+                while let Ok((root_idx, ev)) = watch_rx.try_recv() {
+                    let root = roots.get(root_idx).unwrap_or(&primary_root);
+                    if !should_ignore_watch_event(root, snapshot_path, &ev) {
+                        pending_overflow_rescan = true;
+                        last_overflow_at = Some(Instant::now());
                     }
                 }
+                trim_process_working_set();
                 notify(QuickSearchStatus::Ready {
                     indexed_entries: reconciled_len,
                     backend: backend.clone(),
                     complete: reconciled.is_complete,
                 });
                 if let Some(buf) = recommended_buf {
-                    for (_, w) in &mut watchers {
-                        w.stop();
+                    if let Some(mut mw) = watcher.take() {
+                        mw.stop();
                     }
-                    watchers = start_root_watchers(&roots, &watch_tx, Some(buf));
+                    watcher = start_multi_root_watcher(&roots, &watch_tx, buf);
                 }
             }
             Err(err) => {
@@ -1092,8 +1360,8 @@ fn run_directory_lifecycle(
         }
     }
 
-    for (_, w) in &mut watchers {
-        w.stop();
+    if let Some(mut mw) = watcher.take() {
+        mw.stop();
     }
 }
 
@@ -1215,13 +1483,9 @@ mod tests {
             height_px: 720,
         };
         let shared_gpu = SharedGpuContext::new().expect("SharedGpuContext");
-        let mut host = SearchHost::open(
-            shared_gpu,
-            &cfg,
-            offscreen_mon,
-            QuickSearchStatus::Warming,
-        )
-        .expect("open SearchHost");
+        let mut host =
+            SearchHost::open(shared_gpu, &cfg, offscreen_mon, QuickSearchStatus::Warming)
+                .expect("open SearchHost");
         host.render_if_dirty(&cfg);
         assert!(!host.dirty);
         assert!(!host.last_layout.interactive_rects.is_empty());
@@ -1242,13 +1506,9 @@ mod tests {
             height_px: 720,
         };
         let shared_gpu = SharedGpuContext::new().expect("SharedGpuContext");
-        let mut host = SearchHost::open(
-            shared_gpu,
-            &cfg,
-            offscreen_mon,
-            QuickSearchStatus::Warming,
-        )
-        .expect("open SearchHost");
+        let mut host =
+            SearchHost::open(shared_gpu, &cfg, offscreen_mon, QuickSearchStatus::Warming)
+                .expect("open SearchHost");
         let _ = host.window.take_events();
         host.reposition(&cfg, offscreen_mon);
         let events = host.window.take_events();

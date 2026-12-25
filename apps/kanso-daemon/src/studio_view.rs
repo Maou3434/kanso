@@ -102,6 +102,7 @@ pub struct StudioAction {
     pub sync_shell: bool,
     pub screenshots_changed: bool,
     pub hotkeys_changed: bool,
+    pub search_options_changed: bool,
     pub theme_changed: bool,
     pub reset_order: bool,
     pub close_studio: bool,
@@ -330,6 +331,28 @@ pub fn apply_studio_interaction(
                 "Alt + Space Quick Search shortcut disabled".to_owned()
             });
         }
+        "toggle-search-exclude-dev" => {
+            cfg.search_exclude_dev_caches = !cfg.search_exclude_dev_caches;
+            act.config_changed = true;
+            act.search_options_changed = true;
+            act.status_message = Some(if cfg.search_exclude_dev_caches {
+                "Excluded heavy dev/build caches from Quick Search".to_owned()
+            } else {
+                "Included all developer folders in Quick Search".to_owned()
+            });
+        }
+        "search-hibernate-0" => {
+            cfg.search_idle_hibernate_secs = 0;
+            act.config_changed = true;
+            act.search_options_changed = true;
+            act.status_message = Some("Quick Search index stays hot in RAM".to_owned());
+        }
+        "search-hibernate-300" => {
+            cfg.search_idle_hibernate_secs = 300;
+            act.config_changed = true;
+            act.search_options_changed = true;
+            act.status_message = Some("Quick Search index unloads after 5 min idle".to_owned());
+        }
         "btn-reset-order" => {
             act.reset_order = true;
             act.status_message = Some("Reset custom taskbar icon order".to_owned());
@@ -412,6 +435,7 @@ pub fn apply_studio_interaction(
             act.sync_shell = true;
             act.screenshots_changed = true;
             act.hotkeys_changed = true;
+            act.search_options_changed = true;
             act.theme_changed = true;
             act.status_message = Some("Restored all settings to defaults".to_owned());
         }
@@ -1029,6 +1053,37 @@ fn build_tab_body(
                         "Enable Alt + Space Quick Search",
                         "Summon/dismiss Liquid Glass Quick Search overlay anywhere",
                         toggle_switch(p, "toggle-search-hotkey", cfg.enable_alt_space_search),
+                    ),
+                    setting_row(
+                        p,
+                        "Exclude Dev Build Caches",
+                        "Skip target, .venv, __pycache__, .cargo, and .npm folders to cut index RAM",
+                        toggle_switch(
+                            p,
+                            "toggle-search-exclude-dev",
+                            cfg.search_exclude_dev_caches,
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Idle Index Hibernation",
+                        "Keep index hot for instant reopen, or unload after 5 min idle to save RAM",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                (
+                                    "search-hibernate-0",
+                                    "Stay Hot",
+                                    cfg.search_idle_hibernate_secs == 0,
+                                ),
+                                (
+                                    "search-hibernate-300",
+                                    "5 min Idle",
+                                    cfg.search_idle_hibernate_secs > 0,
+                                ),
+                            ],
+                        ),
                     ),
                 ],
             ),
@@ -1803,11 +1858,41 @@ mod tests {
             apply_studio_interaction("toggle-search-hotkey", None, &mut cfg, &mut notch, &mut tab);
         assert!(!cfg.enable_alt_space_search && act.config_changed && act.hotkeys_changed);
 
+        let act = apply_studio_interaction(
+            "toggle-search-exclude-dev",
+            None,
+            &mut cfg,
+            &mut notch,
+            &mut tab,
+        );
+        assert!(cfg.search_exclude_dev_caches && act.config_changed && act.search_options_changed);
+
+        let act =
+            apply_studio_interaction("search-hibernate-300", None, &mut cfg, &mut notch, &mut tab);
+        assert_eq!(cfg.search_idle_hibernate_secs, 300);
+        assert!(act.config_changed && act.search_options_changed);
+
+        let act =
+            apply_studio_interaction("search-hibernate-0", None, &mut cfg, &mut notch, &mut tab);
+        assert_eq!(cfg.search_idle_hibernate_secs, 0);
+        assert!(act.config_changed && act.search_options_changed);
+
+        let _ =
+            apply_studio_interaction("search-hibernate-300", None, &mut cfg, &mut notch, &mut tab);
+
         let act =
             apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(cfg, ReplacementTaskbarConfig::default());
         assert_eq!(notch, NotchConfig::default());
-        assert!(act.reposition && act.sync_shell && act.theme_changed && act.notch_changed);
+        assert!(!cfg.search_exclude_dev_caches);
+        assert_eq!(cfg.search_idle_hibernate_secs, 0);
+        assert!(
+            act.reposition
+                && act.sync_shell
+                && act.theme_changed
+                && act.notch_changed
+                && act.search_options_changed
+        );
     }
 
     #[test]

@@ -296,6 +296,11 @@ pub struct ReplacementTaskbarConfig {
     pub use_kanso_search: bool,
     /// Whether global `Alt + Space` summons or dismisses Kanso Quick Search.
     pub enable_alt_space_search: bool,
+    /// When `true`, excludes heavy developer/build cache folders (`target`, `.venv`, `__pycache__`, etc.)
+    /// from unprivileged Quick Search crawls to shrink RAM and disk footprint.
+    pub search_exclude_dev_caches: bool,
+    /// Optional idle timeout in seconds (`0` = stay hot in RAM; e.g. `300` = unload index 5 min after close).
+    pub search_idle_hibernate_secs: u32,
     /// Whether the taskbar automatically slides out of view until the cursor approaches its edge.
     pub auto_hide: bool,
     /// Excludes the taskbar from Windows screenshots and screen captures (`WDA_EXCLUDEFROMCAPTURE`)
@@ -326,6 +331,8 @@ impl Default for ReplacementTaskbarConfig {
             enable_win_number_shortcuts: true,
             use_kanso_search: true,
             enable_alt_space_search: true,
+            search_exclude_dev_caches: false,
+            search_idle_hibernate_secs: 0,
             auto_hide: false,
             hide_in_screenshots: true,
         }

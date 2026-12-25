@@ -119,6 +119,17 @@ pub fn sample_process_resources() -> ProcessResourceSnapshot {
     }
 }
 
+/// Compacts the process heap and asks Windows to release unused private working-set pages.
+///
+/// Invoke strictly on coarse phase transitions (post-hydration, post-rescan, window close) —
+/// never inside frame or polling hot loops.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::trim_process_working_set();
+    }
+}
+
 /// Returns `true` if the current process token has elevated (Administrator) privileges.
 #[must_use]
 pub fn is_process_elevated() -> bool {
@@ -217,6 +228,21 @@ mod win_imp {
         }
     }
 
+    pub fn trim_process_working_set() {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        use windows_sys::Win32::System::Threading::SetProcessWorkingSetSize;
+        // SAFETY: `GetProcessHeap()` and `GetCurrentProcess()` return valid process handles;
+        // passing `(usize::MAX, usize::MAX)` to `SetProcessWorkingSetSize` is the documented
+        // Win32 signal to trim excess pages from the working set without capping it.
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
     pub fn is_process_elevated() -> bool {
         // SAFETY: Opens the current process token read-only (`TOKEN_QUERY`) and closes it cleanly.
         unsafe {
@@ -262,5 +288,14 @@ mod tests {
         let m = timer.finish();
         assert!(m.elapsed_ms >= 0.0);
         assert!(m.rss_after_bytes > 0);
+    }
+
+    #[test]
+    fn issue131_trim_process_working_set_executes_safely() {
+        let buf = vec![0xA5u8; 2 * 1024 * 1024];
+        drop(buf);
+        trim_process_working_set();
+        let snap = sample_process_resources();
+        assert!(snap.working_set_bytes > 0);
     }
 }

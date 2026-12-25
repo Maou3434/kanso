@@ -554,7 +554,8 @@ pub fn crawl_directory_compact_cancellable(
         .trim_end_matches(['\\', '/'])
         .to_owned();
     let root_bytes = root_name.as_bytes();
-    let root_name_len = u16::try_from(root_bytes.len()).map_err(|_| CrawlError::SlotCapacityExceeded)?;
+    let root_name_len =
+        u16::try_from(root_bytes.len()).map_err(|_| CrawlError::SlotCapacityExceeded)?;
 
     let state = Arc::new((
         Mutex::new(SharedState {
@@ -983,6 +984,79 @@ impl DirectoryWatcher {
 }
 
 impl Drop for DirectoryWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Multiplexed `ReadDirectoryChangesW` watcher monitoring multiple root directories on **one**
+/// IOCP handle and **one** background thread (vs. 1 thread + 256 KiB buffer per root).
+pub struct MultiDirectoryWatcher {
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    dir_handles: Arc<Mutex<Vec<Option<usize>>>>,
+    root_count: usize,
+    buffer_bytes: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MultiDirectoryWatcher {
+    /// Starts watching all `roots` on a single IOCP worker thread with `buffer_bytes` per root.
+    ///
+    /// Roots that fail to open are skipped gracefully; returns `Err` only if no root opens or
+    /// buffer size validation fails.
+    pub fn start(
+        roots: Vec<PathBuf>,
+        tx: Sender<(usize, DirectoryWatchEvent)>,
+        buffer_bytes: usize,
+    ) -> Result<Self, WatcherError> {
+        if !(MIN_WATCHER_BUFFER_BYTES..=MAX_WATCHER_BUFFER_BYTES).contains(&buffer_bytes) {
+            return Err(WatcherError::InvalidBufferSize {
+                size: buffer_bytes,
+                min: MIN_WATCHER_BUFFER_BYTES,
+                max: MAX_WATCHER_BUFFER_BYTES,
+            });
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::start_multi_watcher(roots, tx, buffer_bytes)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (roots, tx);
+            Err(WatcherError::UnsupportedPlatform)
+        }
+    }
+
+    #[must_use]
+    pub const fn root_count(&self) -> usize {
+        self.root_count
+    }
+
+    #[must_use]
+    pub const fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
+    }
+
+    /// Cancels all pending IRPs, wakes the single IOCP worker, and joins it cleanly.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            let guard = self.dir_handles.lock().unwrap_or_else(|e| e.into_inner());
+            for raw_opt in guard.iter() {
+                if let Some(raw) = *raw_opt {
+                    win_imp::cancel_handle_io(raw);
+                }
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MultiDirectoryWatcher {
     fn drop(&mut self) {
         self.stop();
     }
@@ -1685,6 +1759,306 @@ mod win_imp {
         })
     }
 
+    pub fn start_multi_watcher(
+        roots: Vec<PathBuf>,
+        tx: Sender<(usize, DirectoryWatchEvent)>,
+        buffer_bytes: usize,
+    ) -> Result<MultiDirectoryWatcher, WatcherError> {
+        struct SlotInit {
+            root_idx: usize,
+            dir_raw: usize,
+            buf: Vec<u32>,
+        }
+
+        let mut iocp: windows_sys::Win32::Foundation::HANDLE = ptr::null_mut();
+        let mut slot_inits: Vec<SlotInit> = Vec::with_capacity(roots.len());
+        let word_count = buffer_bytes.div_ceil(4);
+
+        for (idx, root) in roots.into_iter().enumerate() {
+            let wide = to_extended_wide_nul(&root);
+            // SAFETY: Opens directory handle for overlapped change notifications.
+            let dir_h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if dir_h == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let key = idx + 1;
+            // SAFETY: Creates or reuses a single IOCP handle across all opened directory handles.
+            let port = unsafe { CreateIoCompletionPort(dir_h, iocp, key, 1) };
+            if port.is_null() {
+                unsafe {
+                    let _ = CloseHandle(dir_h);
+                }
+                continue;
+            }
+            iocp = port;
+            slot_inits.push(SlotInit {
+                root_idx: idx,
+                dir_raw: dir_h as usize,
+                buf: vec![0u32; word_count],
+            });
+        }
+
+        if slot_inits.is_empty() || iocp.is_null() {
+            return Err(WatcherError::OpenDirectoryFailed { os_error: None });
+        }
+
+        let root_count = slot_inits.len();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let iocp_raw = iocp as usize;
+        let dir_handles = Arc::new(Mutex::new(
+            slot_inits
+                .iter()
+                .map(|s| Some(s.dir_raw))
+                .collect::<Vec<_>>(),
+        ));
+        let handles_bg = Arc::clone(&dir_handles);
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let err_handles: Vec<usize> = slot_inits.iter().map(|s| s.dir_raw).collect();
+        let thread = match thread::Builder::new()
+            .name("kanso-dir-watcher-multi".to_owned())
+            .spawn(move || {
+                struct OpenedSlot {
+                    root_idx: usize,
+                    dir_raw: usize,
+                    buf: Vec<u32>,
+                    overlapped: Box<OVERLAPPED>,
+                    irp_pending: bool,
+                }
+                let mut slots: Vec<OpenedSlot> = slot_inits
+                    .into_iter()
+                    .map(|init| OpenedSlot {
+                        root_idx: init.root_idx,
+                        dir_raw: init.dir_raw,
+                        buf: init.buf,
+                        // SAFETY: `OVERLAPPED` is a POD Win32 struct valid when zeroed.
+                        overlapped: Box::new(unsafe {
+                            MaybeUninit::<OVERLAPPED>::zeroed().assume_init()
+                        }),
+                        irp_pending: false,
+                    })
+                    .collect();
+                let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
+                let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+                let issue_slot = |slot: &mut OpenedSlot, handles: &Mutex<Vec<Option<usize>>>| {
+                    // SAFETY: `slot.irp_pending` is false here so zeroing `overlapped` is safe.
+                    *slot.overlapped = unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
+                    let mut dummy = 0u32;
+                    let dir_h = slot.dir_raw as windows_sys::Win32::Foundation::HANDLE;
+                    let guard = handles.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Acquire) || guard.iter().all(Option::is_none) {
+                        return false;
+                    }
+                    let buf_byte_len = slot.buf.len() * std::mem::size_of::<u32>();
+                    // SAFETY: `dir_h` is valid and both `slot.buf` and `slot.overlapped` stay pinned
+                    // at stable heap addresses until completion is dequeued from `iocp_h`.
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_h,
+                            slot.buf.as_mut_ptr().cast(),
+                            buf_byte_len as u32,
+                            1,
+                            notify_mask,
+                            &raw mut dummy,
+                            (&raw mut *slot.overlapped).cast(),
+                            None,
+                        )
+                    };
+                    if ok != 0 {
+                        slot.irp_pending = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                let mut active = 0usize;
+                for slot in &mut slots {
+                    if issue_slot(slot, &handles_bg) {
+                        active += 1;
+                    } else if !stop_bg.load(Ordering::Acquire) {
+                        let err = unsafe { GetLastError() };
+                        let kind = if err == ERROR_NOTIFY_ENUM_DIR {
+                            WatchEventKind::Overflow
+                        } else {
+                            WatchEventKind::Error
+                        };
+                        let _ = tx.send((
+                            slot.root_idx,
+                            DirectoryWatchEvent {
+                                kind,
+                                rel_path: String::new(),
+                            },
+                        ));
+                    }
+                }
+                let _ = armed_tx.send(());
+
+                while active > 0 && !stop_bg.load(Ordering::Acquire) {
+                    let mut transferred = 0u32;
+                    let mut key = 0usize;
+                    let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
+                    // SAFETY: `iocp_h` is valid; waits up to 250 ms so stop requests wake promptly.
+                    let ok = unsafe {
+                        GetQueuedCompletionStatus(
+                            iocp_h,
+                            &raw mut transferred,
+                            &raw mut key,
+                            &raw mut ov_ptr,
+                            250,
+                        )
+                    };
+                    if ov_ptr.is_null() {
+                        if ok == 0 && unsafe { GetLastError() } == WAIT_TIMEOUT {
+                            continue;
+                        }
+                        break;
+                    }
+                    let Some(slot_pos) = key
+                        .checked_sub(1)
+                        .and_then(|rk| slots.iter().position(|s| s.root_idx == rk))
+                    else {
+                        continue;
+                    };
+                    let slot = &mut slots[slot_pos];
+                    slot.irp_pending = false;
+
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    if ok != 0 {
+                        let mut disconnected = false;
+                        if transferred == 0 {
+                            disconnected = tx
+                                .send((
+                                    slot.root_idx,
+                                    DirectoryWatchEvent {
+                                        kind: WatchEventKind::Overflow,
+                                        rel_path: String::new(),
+                                    },
+                                ))
+                                .is_err();
+                        } else {
+                            let buf_byte_len = slot.buf.len() * std::mem::size_of::<u32>();
+                            let valid_len = (transferred as usize).min(buf_byte_len);
+                            let raw = unsafe {
+                                std::slice::from_raw_parts(
+                                    slot.buf.as_ptr().cast::<u8>(),
+                                    valid_len,
+                                )
+                            };
+                            let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+                            let _ = parse_notify_buffer(raw, &sub_tx);
+                            drop(sub_tx);
+                            for ev in sub_rx {
+                                if tx.send((slot.root_idx, ev)).is_err() {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if disconnected {
+                            break;
+                        }
+                        if !issue_slot(slot, &handles_bg) {
+                            active = active.saturating_sub(1);
+                        }
+                    } else {
+                        let err = unsafe { GetLastError() };
+                        let kind = if err == ERROR_NOTIFY_ENUM_DIR {
+                            WatchEventKind::Overflow
+                        } else {
+                            WatchEventKind::Error
+                        };
+                        if tx
+                            .send((
+                                slot.root_idx,
+                                DirectoryWatchEvent {
+                                    kind,
+                                    rel_path: String::new(),
+                                },
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if kind == WatchEventKind::Overflow {
+                            if !issue_slot(slot, &handles_bg) {
+                                active = active.saturating_sub(1);
+                            }
+                        } else {
+                            active = active.saturating_sub(1);
+                        }
+                    }
+                }
+
+                // Drain every still-pending IRP before clearing and closing handles.
+                for slot in &mut slots {
+                    if slot.irp_pending {
+                        let dir_h = slot.dir_raw as windows_sys::Win32::Foundation::HANDLE;
+                        drain_pending_irp(dir_h, iocp_h, &mut slot.overlapped);
+                        slot.irp_pending = false;
+                    }
+                }
+                {
+                    let mut guard = handles_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    for entry in guard.iter_mut() {
+                        *entry = None;
+                    }
+                }
+                for slot in &slots {
+                    let dir_h = slot.dir_raw as windows_sys::Win32::Foundation::HANDLE;
+                    // SAFETY: All IRPs drained and shared handles cleared above.
+                    unsafe {
+                        let _ = CloseHandle(dir_h);
+                    }
+                }
+                // SAFETY: All associated handles closed; closing IOCP last.
+                unsafe {
+                    let _ = CloseHandle(iocp_h);
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                for dir_raw in err_handles {
+                    let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
+                    unsafe {
+                        let _ = CloseHandle(dir_h);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(iocp);
+                }
+                return Err(WatcherError::SpawnThreadFailed(e.to_string()));
+            }
+        };
+
+        let _ = armed_rx.recv_timeout(std::time::Duration::from_secs(2));
+        Ok(MultiDirectoryWatcher {
+            stop_flag,
+            dir_handles,
+            root_count,
+            buffer_bytes,
+            thread: Some(thread),
+        })
+    }
+
     /// Parses raw `FILE_NOTIFY_INFORMATION` records from `buf` without `unsafe` pointer casts.
     ///
     /// Returns `false` if the receiver disconnected while sending an event.
@@ -2056,5 +2430,51 @@ mod tests {
         assert!(tree.entries.iter().any(|e| e.name == "kept.rs"));
         assert!(!tree.entries.iter().any(|e| e.name == "ignored.js"));
         assert_eq!(tree.completeness(), CrawlCompleteness::Complete);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn issue131_multi_directory_watcher_multiplexes_two_roots_on_one_thread() {
+        let base = std::env::temp_dir().join(format!(
+            "kanso_multi_watch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        std::fs::create_dir_all(&root_a).expect("mkdir a");
+        std::fs::create_dir_all(&root_b).expect("mkdir b");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher =
+            MultiDirectoryWatcher::start(vec![root_a.clone(), root_b.clone()], tx, 64 * 1024)
+                .expect("start MultiDirectoryWatcher");
+        assert_eq!(watcher.root_count(), 2);
+
+        std::fs::write(root_a.join("alpha.txt"), b"a").expect("write a");
+        std::fs::write(root_b.join("beta.txt"), b"b").expect("write b");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_a = false;
+        let mut saw_b = false;
+        while std::time::Instant::now() < deadline && !(saw_a && saw_b) {
+            if let Ok((idx, ev)) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                if idx == 0 && ev.rel_path.contains("alpha.txt") {
+                    saw_a = true;
+                } else if idx == 1 && ev.rel_path.contains("beta.txt") {
+                    saw_b = true;
+                }
+            }
+        }
+        watcher.stop();
+        watcher.stop();
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            saw_a && saw_b,
+            "expected events from both roots (saw_a={saw_a}, saw_b={saw_b})"
+        );
     }
 }
