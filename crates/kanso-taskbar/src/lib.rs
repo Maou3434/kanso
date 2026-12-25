@@ -1735,4 +1735,48 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "must leave zero .tmp files");
     }
+
+    #[test]
+    fn persisted_order_stores_only_entry_ids_never_window_titles() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_path =
+            std::env::temp_dir().join(format!("kanso-order-privacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).expect("mkdir");
+        let dir = TempDirGuard(dir_path);
+        let order_path = dir.0.join("taskbar_order.txt");
+        let none_path = dir.0.join("legacy.txt");
+
+        let pins = vec![PinnedShortcut {
+            name: "Browser".to_owned(),
+            lnk_path: "C:\\Users\\Alice\\Desktop\\PrivateBrowser.lnk".to_owned(),
+            target_exe_stem: Some("browser".to_owned()),
+        }];
+        let wins = vec![DesktopWindow {
+            hwnd: 42,
+            pid: 9001,
+            title: "TOP_SECRET_BANK_STATEMENT.pdf - Browser".to_owned(),
+            exe_path: "C:\\Users\\Alice\\Apps\\browser.exe".to_owned(),
+            exe_stem: "browser".to_owned(),
+            is_focused: true,
+            is_minimized: false,
+        }];
+        let merged = merge_taskbar_entries(&pins, &wins, true);
+        let ids: Vec<String> = merged.iter().map(|e| e.id.clone()).collect();
+        try_write_order_to_path(&order_path, &ids).expect("write order ids");
+
+        let raw = std::fs::read_to_string(&order_path).expect("read order file");
+        assert!(!raw.contains("TOP_SECRET_BANK_STATEMENT"));
+        assert!(!raw.contains("Alice"));
+        assert!(!raw.contains("Desktop"));
+        assert_eq!(
+            load_custom_order_from_paths(&order_path, &none_path),
+            vec!["pin:browser".to_owned()]
+        );
+    }
 }

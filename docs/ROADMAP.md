@@ -31,7 +31,7 @@ flowchart LR
 
 ### Completed
 - [x] **On-Demand Kanso Studio**: Two-pane native settings & diagnostics window integrated into `kanso-daemon` that exits cleanly (`0 MB` idle GPU/window overhead when closed).
-- [x] **Local Settings Persistence**: Saves taskbar and Dynamic Notch preferences to `%LOCALAPPDATA%\Kanso\settings.toml` (zero Windows Registry writes).
+- [x] **Local Settings Persistence**: Saves taskbar and Dynamic Notch preferences to `%LOCALAPPDATA%\Kanso\settings.conf` (zero Windows Registry writes).
 
 ### Planned
 - [ ] **Declarative Multi-File Dotfiles (`~/.config/kanso/*.toml`)**: Hot-reloaded `config.toml`, `theme.toml`, and `bar.toml` via `ReadDirectoryChangesW`.

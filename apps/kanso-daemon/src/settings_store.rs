@@ -486,4 +486,31 @@ mod tests {
         assert_eq!(bar, ReplacementTaskbarConfig::default());
         assert_eq!(notch, NotchConfig::default());
     }
+
+    #[test]
+    fn serialized_settings_contains_only_config_keys_and_no_runtime_secrets() {
+        let bar = ReplacementTaskbarConfig::default();
+        let notch = NotchConfig::default();
+        let raw = serialize_settings(&bar, &notch);
+        let forbidden = ["title", "secret", "password", "C:\\", "track", "artist"];
+        for token in forbidden {
+            assert!(
+                !raw.to_ascii_lowercase()
+                    .contains(&token.to_ascii_lowercase()),
+                "settings.conf leaked unexpected token {token:?}: {raw}"
+            );
+        }
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (key, _) = trimmed.split_once('=').expect("valid key = value line");
+            let key = key.trim();
+            assert!(
+                key.starts_with("bar.") || key.starts_with("notch."),
+                "unexpected persisted settings key: {key}"
+            );
+        }
+    }
 }

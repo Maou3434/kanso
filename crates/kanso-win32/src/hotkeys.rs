@@ -755,4 +755,25 @@ mod tests {
         assert!(!win_imp::is_notch_enabled_for_test());
         assert!(!win_imp::has_live_threads());
     }
+
+    #[test]
+    fn hotkey_errors_expose_only_operational_diagnostics() {
+        let errs = [
+            HotkeyError::UnsupportedPlatform,
+            HotkeyError::HookInstallFailed { os_error: Some(5) },
+            HotkeyError::StartupInterrupted,
+            HotkeyError::ThreadSpawnFailed("resource limit".to_owned()),
+        ];
+        for err in &errs {
+            let msg = format!("{err}");
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("HWND"));
+            assert!(!msg.contains("C:\\"));
+        }
+        assert!(
+            HotkeyError::HookInstallFailed { os_error: Some(5) }
+                .to_string()
+                .contains("os_error=Some(5)")
+        );
+    }
 }

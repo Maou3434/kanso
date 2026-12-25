@@ -68,7 +68,7 @@ Because Kanso holds in-memory shell state (`ShowWindow(SW_HIDE)` on `Shell_TrayW
    .\run-kanso.bat
    ```
 
-User preferences stored under `%LOCALAPPDATA%\Kanso\` (`settings.toml`, `taskbar_order.txt`, and optional `file_index.bin`) are preserved automatically across updates. First-run migration copies legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` if present.
+User preferences stored under `%LOCALAPPDATA%\Kanso\` (`settings.conf`, `taskbar_order.txt`, and optional `file_index.bin`) are preserved automatically across updates. First-run migration copies legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` if present.
 
 ---
 
@@ -78,7 +78,7 @@ User preferences stored under `%LOCALAPPDATA%\Kanso\` (`settings.toml`, `taskbar
 1. Exit Kanso cleanly (`Restore Windows Taskbar & Quit` or `.\restore-taskbar.bat`).
 2. Check out the previous Git tag/commit (or restore the previous `kanso-daemon.exe`).
 3. Rebuild with `cargo build --release --bin kanso-daemon` and relaunch.
-4. If an older build rejects a newer `settings.toml` or `file_index.bin` schema, remove or rename only that file under `%LOCALAPPDATA%\Kanso\`; Kanso regenerates defaults safely.
+4. If an older build rejects a newer `settings.conf` or `file_index.bin` schema, remove or rename only that file under `%LOCALAPPDATA%\Kanso\`; Kanso regenerates defaults safely.
 
 ### Complete Uninstall
 1. Restore the native taskbar and exit:

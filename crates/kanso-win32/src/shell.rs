@@ -1426,4 +1426,15 @@ mod tests {
             [i32::MAX - 10, i32::MAX - 10, i32::MAX, i32::MAX],
         );
     }
+
+    #[test]
+    fn shell_diagnostic_types_omit_sensitive_user_strings() {
+        let outcome = WatchdogOutcome::RecoveredAfterAbnormalExit;
+        let geom = MonitorGeometry::default();
+        let combined = format!("{outcome:?} {geom:?}");
+        assert!(!combined.contains("C:\\"));
+        assert!(!combined.contains("Users"));
+        assert!(combined.contains("RecoveredAfterAbnormalExit"));
+        assert!(combined.contains("width_px"));
+    }
 }

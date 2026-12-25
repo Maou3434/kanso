@@ -56,6 +56,7 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 - **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide, hotkeys & multi-monitor boundaries
 - **[docs/SUPPORT_AND_OPERATIONS.md](docs/SUPPORT_AND_OPERATIONS.md)** — Installation, safe update, rollback, uninstall, recovery & compatibility matrix
 - **[docs/ROADMAP.md](docs/ROADMAP.md)** — Completed milestones & upcoming customization phases
+- **[docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md)** — Threat model, data/privacy boundaries, zero-network posture & disable controls
 - **[docs/INDEXER_SECURITY.md](docs/INDEXER_SECURITY.md)** — Snapshot integrity, authenticity & untrusted local-file threat model
 - **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** — Open-source crate credits & architectural acknowledgements
 
