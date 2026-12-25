@@ -11,7 +11,8 @@
 use crate::pool::SearchPool;
 use crate::signature::{filter_signatures_indices, query_char_mask, query_substring_mask};
 use crate::store::{
-    FLAG_IS_DIR, FLAG_METADATA_STALE, FLAG_TOMBSTONE, FileIndex, MetadataProvider, ROOT_PARENT,
+    FLAG_HIDDEN, FLAG_IS_DIR, FLAG_METADATA_STALE, FLAG_SYSTEM, FLAG_TOMBSTONE, FileIndex,
+    MetadataProvider, ROOT_PARENT,
 };
 use memchr::memmem;
 use std::cmp::Reverse;
@@ -72,6 +73,36 @@ pub struct ParsedQuery {
     pub force_fuzzy: bool,
 }
 
+/// Splits a raw query string into tokens while respecting double-quoted spans
+/// (e.g. `path:"Program Files"`, `"my report"`, `!"skip me"`, `~"foo bar"`).
+/// Unclosed trailing quotes are handled gracefully without panicking.
+fn tokenize_query(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut saw_quote = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                saw_quote = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                saw_quote = false;
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() || (saw_quote && !current.is_empty()) {
+        tokens.push(current);
+    }
+    tokens
+}
+
 impl ParsedQuery {
     /// Parses a user query string into structured filters and search terms.
     #[must_use]
@@ -81,7 +112,7 @@ impl ParsedQuery {
             ..Self::default()
         };
 
-        for token in raw.split_whitespace() {
+        for token in tokenize_query(raw) {
             if let Some(neg) = token.strip_prefix('!') {
                 if !neg.is_empty() {
                     parsed.exclude_terms_lower.push(neg.to_lowercase());
@@ -568,6 +599,7 @@ impl SearchSession {
             .first()
             .map(String::as_bytes)
             .unwrap_or(&[]);
+        let lnk_ext_id = index.ext_table.lookup("lnk");
 
         if can_use_cache {
             let finder = (!primary_bytes.is_empty()).then(|| memmem::Finder::new(primary_bytes));
@@ -588,30 +620,24 @@ impl SearchSession {
                 }
                 scanned += 1;
                 let idx = slot as usize;
-                if idx >= index.flags.len() || (index.flags[idx] & FLAG_TOMBSTONE) != 0 {
+                let flags = index.flags.get(idx).copied().unwrap_or(FLAG_TOMBSTONE);
+                if (flags & FLAG_TOMBSTONE) != 0 {
                     continue;
                 }
                 if (index.sig_masks[idx] & sig_mask) != sig_mask {
                     continue;
                 }
                 let name = index.lower_name_bytes(slot);
+                let bonus = score_entry_bonuses(flags, index.name_spans[idx].ext_id, lnk_ext_id);
                 if let Some(ref f) = finder {
                     if let Some(pos) = f.find(name) {
-                        let mut score = score_substring(name, primary_bytes, pos);
-                        if (index.flags[idx] & FLAG_IS_DIR) != 0 {
-                            score += 8;
-                        }
+                        let score = score_substring(name, primary_bytes, pos).saturating_add(bonus);
                         next_matches.push(slot);
                         scored.push((slot, score));
                     }
                 } else {
-                    let score = if (index.flags[idx] & FLAG_IS_DIR) != 0 {
-                        8
-                    } else {
-                        0
-                    };
                     next_matches.push(slot);
-                    scored.push((slot, score));
+                    scored.push((slot, bonus));
                 }
             }
 
@@ -734,10 +760,11 @@ impl SearchSession {
                         }
                         if let Some(ref bits) = ancestor_bits {
                             let p = index.parents[idx];
-                            if p == ROOT_PARENT
-                                || (p as usize) >= index.len()
-                                || !bitset_get(bits, p as usize)
-                            {
+                            let self_match = bitset_get(bits, idx);
+                            let parent_match = p != ROOT_PARENT
+                                && (p as usize) < index.len()
+                                && bitset_get(bits, p as usize);
+                            if !self_match && !parent_match {
                                 continue;
                             }
                         }
@@ -793,9 +820,9 @@ impl SearchSession {
                             continue;
                         }
 
-                        if (flags & FLAG_IS_DIR) != 0 {
-                            score = score.saturating_add(8);
-                        }
+                        let bonus =
+                            score_entry_bonuses(flags, index.name_spans[idx].ext_id, lnk_ext_id);
+                        score = score.saturating_add(bonus);
                         hits.push((slot, score));
                     }
 
@@ -864,11 +891,30 @@ fn score_substring(lower_name: &[u8], needle: &[u8], match_pos: usize) -> i32 {
         s += 60;
         if lower_name.len() == needle.len() {
             s += 80;
+        } else if lower_name.get(needle.len()) == Some(&b'.') {
+            s += 55;
         }
     } else if matches!(lower_name[match_pos - 1], b'_' | b'-' | b'.' | b' ') {
         s += 30;
     }
     s.saturating_sub(lower_name.len().saturating_sub(needle.len()).min(40) as i32)
+}
+
+#[inline]
+fn score_entry_bonuses(flags: u16, ext_id: u16, lnk_ext_id: Option<u16>) -> i32 {
+    let mut bonus = 0i32;
+    if (flags & FLAG_IS_DIR) != 0 {
+        bonus += 8;
+    } else if lnk_ext_id == Some(ext_id) {
+        bonus += 25;
+    }
+    if (flags & FLAG_HIDDEN) != 0 {
+        bonus -= 45;
+    }
+    if (flags & FLAG_SYSTEM) != 0 {
+        bonus -= 60;
+    }
+    bonus
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,7 +1370,7 @@ mod tests {
 
         let mut session = SearchSession::with_workers(1);
 
-        // 1. `path:` / `in:` with forward slashes and trailing backslashes.
+        // 1. `path:` / `in:` with forward slashes and trailing backslashes (matches dir itself + children).
         let r_fwd = session.search(
             &idx,
             "path:src/sub",
@@ -1333,7 +1379,18 @@ mod tests {
             10,
             None,
         );
-        assert_eq!(r_fwd.total_matches, 2);
+        assert_eq!(r_fwd.total_matches, 3);
+        assert!(r_fwd.results.iter().any(|r| r.is_dir && r.name == "Sub"));
+
+        let r_fwd_files = session.search(
+            &idx,
+            "type:file path:src/sub",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
+        assert_eq!(r_fwd_files.total_matches, 2);
 
         let r_trail = session.search(
             &idx,
@@ -1353,7 +1410,7 @@ mod tests {
             10,
             None,
         );
-        assert_eq!(r_in.total_matches, 2);
+        assert_eq!(r_in.total_matches, 3);
 
         // 2. Unicode case-folding: "über" matches "Über.txt" and display_name preserves "Über.txt".
         let r_uni = session.search(
@@ -1448,5 +1505,86 @@ mod tests {
         let miss_dir = idx.slot_for_file_id(0, 40).unwrap() as usize;
         assert!(bitset_get(&bits, hit_dir));
         assert!(!bitset_get(&bits, miss_dir));
+    }
+
+    #[test]
+    fn quoted_queries_path_self_match_and_ranking_bonuses() {
+        let mut idx = FileIndex::new();
+        let root = idx
+            .try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR)
+            .unwrap();
+        let pf = idx
+            .try_push_entry(root, "Program Files", 0, 0, FLAG_IS_DIR)
+            .unwrap();
+        let _ = idx.try_push_entry(pf, "my report.txt", 10, 0, 0).unwrap();
+        let _ = idx
+            .try_push_entry(pf, "my report skip me.txt", 10, 0, 0)
+            .unwrap();
+        // Exact-stem vs prefix-match, .lnk boost, and hidden/system demotion.
+        let _ = idx
+            .try_push_entry(root, "config_extra.toml", 10, 0, 0)
+            .unwrap();
+        let _ = idx.try_push_entry(root, "config.toml", 10, 0, 0).unwrap();
+        let _ = idx
+            .try_push_entry(root, "config.toml", 10, 0, FLAG_HIDDEN)
+            .unwrap();
+        let _ = idx
+            .try_push_entry(root, "config.toml", 10, 0, FLAG_SYSTEM)
+            .unwrap();
+        let _ = idx.try_push_entry(root, "config.lnk", 10, 0, 0).unwrap();
+
+        let mut session = SearchSession::with_workers(1);
+
+        // Quoted path + phrase + exclude.
+        let r_quoted = session.search(
+            &idx,
+            r#"path:"Program Files" "my report" !"skip me""#,
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
+        assert_eq!(r_quoted.total_matches, 1);
+        assert_eq!(r_quoted.results[0].name, "my report.txt");
+
+        // Unclosed quote and quoted fuzzy parse cleanly without panicking.
+        let p_unclosed = ParsedQuery::parse(r#"~"foo bar" "trailing"#, 0);
+        assert!(p_unclosed.force_fuzzy);
+        assert!(p_unclosed.terms_lower.contains(&"foo bar".to_owned()));
+        assert!(p_unclosed.terms_lower.contains(&"trailing".to_owned()));
+
+        // Ranking: exact-stem .lnk > exact-stem normal > prefix; hidden/system demoted below normal.
+        let r_rank = session.search(
+            &idx,
+            "config",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
+        let names: Vec<&str> = r_rank.results.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[0], "config.lnk");
+        assert_eq!(names[1], "config.toml");
+        let idx_normal = r_rank
+            .results
+            .iter()
+            .position(|r| r.name == "config.toml")
+            .unwrap();
+        let idx_prefix = r_rank
+            .results
+            .iter()
+            .position(|r| r.name == "config_extra.toml")
+            .unwrap();
+        assert!(idx_normal < idx_prefix, "exact-stem must outrank prefix");
+        // Among the three `config.toml` rows (normal, hidden, system), scores must strictly decrease.
+        let toml_scores: Vec<i32> = r_rank
+            .results
+            .iter()
+            .filter(|r| r.name == "config.toml")
+            .map(|r| r.score)
+            .collect();
+        assert_eq!(toml_scores.len(), 3);
+        assert!(toml_scores[0] - toml_scores[1] == 45);
+        assert!(toml_scores[0] - toml_scores[2] == 60);
     }
 }
