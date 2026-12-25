@@ -664,8 +664,14 @@ fn main() {
                     if let Some(ref mut sh) = search_host {
                         sh.state.index_status = status.clone();
                         sh.dirty = true;
-                        if matches!(status, QuickSearchStatus::Ready { .. })
-                            && !sh.state.query.trim().is_empty()
+                        if matches!(
+                            status,
+                            QuickSearchStatus::Ready { .. }
+                                | QuickSearchStatus::Refreshing {
+                                    indexed_entries: 1..,
+                                    ..
+                                }
+                        ) && !sh.state.query.trim().is_empty()
                             && let Some(ref svc) = shutdown_guard.search_service
                         {
                             sh.latest_query_gen = svc.submit_query(sh.state.query.clone());

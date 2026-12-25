@@ -1007,15 +1007,43 @@ impl FileIndex {
 
     /// Builds a [`FileIndex`] from a [`CrawledTree`] with checked slot/offset conversions.
     pub fn try_from_crawled_tree(tree: CrawledTree) -> Result<Self, IndexerError> {
-        let mut index = Self::with_capacity(tree.entries.len(), 22);
-        for entry in tree.entries {
-            index.try_push_entry_raw(
-                entry.parent_slot,
-                &entry.name,
-                entry.size,
-                entry.mtime_unix_secs,
-                entry.flags,
-            )?;
+        Self::try_from_crawled_trees(vec![tree])
+    }
+
+    /// Builds a single [`FileIndex`] merging multiple [`CrawledTree`] roots cleanly by remapping
+    /// each tree's local `parent_slot` indices to its base offset so every root coexists with
+    /// accurate full-path resolution.
+    pub fn try_from_crawled_trees(trees: Vec<CrawledTree>) -> Result<Self, IndexerError> {
+        let total: usize = trees.iter().map(|t| t.entries.len()).sum();
+        let mut index = Self::with_capacity(total, 22);
+        for tree in trees {
+            let base = checked_slot_index(index.len())?;
+            let tree_len = tree.entries.len();
+            for entry in tree.entries {
+                let remapped_parent = if entry.parent_slot == ROOT_PARENT {
+                    ROOT_PARENT
+                } else {
+                    if (entry.parent_slot as usize) >= tree_len {
+                        return Err(IndexerError::InvalidParent {
+                            slot: base.saturating_add(entry.parent_slot),
+                            parent: entry.parent_slot,
+                        });
+                    }
+                    base.checked_add(entry.parent_slot)
+                        .ok_or(IndexerError::CapacityExceeded {
+                            field: "slot_index",
+                            value: usize::MAX,
+                            max: (ROOT_PARENT - 1) as usize,
+                        })?
+                };
+                index.try_push_entry_raw(
+                    remapped_parent,
+                    &entry.name,
+                    entry.size,
+                    entry.mtime_unix_secs,
+                    entry.flags,
+                )?;
+            }
         }
         debug_assert!(index.validate_invariants().is_ok());
         Ok(index)

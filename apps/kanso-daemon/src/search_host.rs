@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use kanso_indexer::{
     DirectorySyncController, FileIndex, FsMetadataProvider, IndexerMode, ParsedQuery, SearchMode,
-    SearchSession, SortOrder, default_snapshot_path, index_directory_cancellable, index_volume,
-    load_persisted_index, persist_index,
+    SearchSession, SortOrder, default_snapshot_path, index_all_ntfs_volumes,
+    index_directories_cancellable, load_persisted_index, persist_index,
 };
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
@@ -28,8 +28,8 @@ use kanso_ui::renderer::D2dOverlayRenderer;
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
     DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, DirectoryWatcher,
-    MonitorGeometry, UsnJournalCheckpoint, WatchEventKind, is_process_elevated, logical_cpu_count,
-    poll_usn_journal_bounded,
+    MonitorGeometry, UsnJournalCheckpoint, WatchEventKind, enumerate_local_volumes,
+    is_process_elevated, logical_cpu_count, poll_usn_journal_bounded,
 };
 
 use crate::interaction::{QuickSearchInteractionState, QuickSearchItem, QuickSearchStatus};
@@ -335,16 +335,115 @@ fn default_system_drive() -> char {
         .map_or('C', |c| c.to_ascii_uppercase())
 }
 
-fn default_user_crawl_root() -> PathBuf {
+/// High-churn cache/build directory leaf names excluded from unprivileged crawls to cut
+/// snapshot size and avoid thrashing on browser/IDE/package-manager caches.
+const USER_NOISE_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "cache",
+    "code cache",
+    "gpucache",
+    "crashpad",
+    "temp",
+    "tmp",
+    "service worker",
+    "indexeddb",
+    "webcache",
+    "packages",
+];
+
+fn default_user_search_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.exists() {
+            return;
+        }
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !roots
+            .iter()
+            .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key)
+        {
+            roots.push(p);
+        }
+    };
+
     if let Ok(profile) = std::env::var("USERPROFILE")
         && !profile.trim().is_empty()
     {
-        let p = PathBuf::from(profile);
-        if p.exists() {
-            return p;
+        push_unique(PathBuf::from(profile));
+    } else {
+        push_unique(PathBuf::from("C:\\Users"));
+    }
+
+    // System-wide Start Menu shortcuts so installed Windows apps appear in unprivileged search.
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_owned());
+    push_unique(
+        PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs"),
+    );
+
+    // Top-level user project/data folders on the system drive (e.g. C:\ML_Projects, C:\Projects).
+    let sys_drive_root = PathBuf::from(format!("{}:\\", default_system_drive()));
+    const EXCLUDED_SYSTEM_DIRS: &[&str] = &[
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "users",
+        "$recycle.bin",
+        "system volume information",
+        "recovery",
+        "perflogs",
+        "intel",
+        "amd",
+        "nvidia",
+        "msocache",
+        "onedrivetemp",
+        "inetpub",
+        "config.msi",
+        "documents and settings",
+    ];
+    if let Ok(rd) = std::fs::read_dir(&sys_drive_root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.is_empty()
+                && !name.starts_with('$')
+                && !EXCLUDED_SYSTEM_DIRS.contains(&name.as_str())
+            {
+                push_unique(path);
+            }
         }
     }
-    PathBuf::from("C:\\Users")
+
+    if roots.is_empty() {
+        roots.push(PathBuf::from("C:\\Users"));
+    }
+    roots
+}
+
+fn default_ntfs_drives() -> Vec<char> {
+    let mut drives: Vec<char> = enumerate_local_volumes()
+        .into_iter()
+        .filter(|v| v.is_fixed && v.is_ntfs)
+        .map(|v| v.letter.to_ascii_uppercase())
+        .collect();
+    if drives.is_empty() {
+        drives.push(default_system_drive());
+    }
+    drives.sort_unstable();
+    drives.dedup();
+    drives
 }
 
 fn spawn_query_worker(
@@ -455,9 +554,17 @@ impl SearchIndexService {
     pub(crate) fn start(hwnd_raw: isize, worker_tx: mpsc::Sender<WorkerMsg>) -> Self {
         let snapshot_path = default_snapshot_path();
         let elevated = is_process_elevated();
-        let drive = default_system_drive();
-        let root = default_user_crawl_root();
-        Self::start_inner(hwnd_raw, worker_tx, snapshot_path, elevated, drive, root)
+        let drives = default_ntfs_drives();
+        let roots = default_user_search_roots();
+        Self::start_inner(
+            hwnd_raw,
+            worker_tx,
+            snapshot_path,
+            elevated,
+            drives,
+            roots,
+            USER_NOISE_SKIP_DIRS,
+        )
     }
 
     #[cfg(test)]
@@ -467,7 +574,15 @@ impl SearchIndexService {
         snapshot_path: PathBuf,
         root: PathBuf,
     ) -> Self {
-        Self::start_inner(hwnd_raw, worker_tx, snapshot_path, false, 'C', root)
+        Self::start_inner(
+            hwnd_raw,
+            worker_tx,
+            snapshot_path,
+            false,
+            vec!['C'],
+            vec![root],
+            &[],
+        )
     }
 
     fn start_inner(
@@ -475,8 +590,9 @@ impl SearchIndexService {
         worker_tx: mpsc::Sender<WorkerMsg>,
         snapshot_path: PathBuf,
         elevated: bool,
-        drive: char,
-        root: PathBuf,
+        drives: Vec<char>,
+        roots: Vec<PathBuf>,
+        skip_dirs: &'static [&'static str],
     ) -> Self {
         let index = Arc::new(RwLock::new(IndexState::Empty));
         let query_gen = Arc::new(AtomicU64::new(0));
@@ -524,10 +640,11 @@ impl SearchIndexService {
                     return;
                 }
 
-                // Step B: Elevated $MFT + USN journal polling, or unprivileged crawl + IOCP watcher.
+                // Step B: Elevated $MFT + USN journal polling across fixed NTFS drives,
+                // or unprivileged multi-root crawl + IOCP watchers.
                 if elevated {
                     run_elevated_lifecycle(
-                        drive,
+                        &drives,
                         &snapshot_path,
                         &idx_store,
                         &run_flag,
@@ -537,7 +654,8 @@ impl SearchIndexService {
                     );
                 } else {
                     run_directory_lifecycle(
-                        root,
+                        roots,
+                        skip_dirs,
                         &snapshot_path,
                         &idx_store,
                         &run_flag,
@@ -618,7 +736,7 @@ impl Drop for SearchIndexService {
 }
 
 fn run_elevated_lifecycle(
-    drive: char,
+    drives: &[char],
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
@@ -626,15 +744,27 @@ fn run_elevated_lifecycle(
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
 ) {
-    let build = || -> Option<(String, bool, Option<UsnJournalCheckpoint>)> {
-        match index_volume(drive, IndexerMode::Auto) {
+    let build = || -> Option<(String, bool, Vec<(usize, char, UsnJournalCheckpoint)>)> {
+        match index_all_ntfs_volumes(drives, IndexerMode::Auto) {
             Ok((idx, info)) => {
                 let _ = persist_index(&idx, snapshot_path);
-                let cp = idx.volumes().first().map(|v| UsnJournalCheckpoint {
-                    journal_id: v.journal_id,
-                    first_usn: v.first_usn,
-                    next_usn: v.last_usn,
-                });
+                let cps: Vec<(usize, char, UsnJournalCheckpoint)> = idx
+                    .volumes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.journal_id != 0)
+                    .map(|(vi, v)| {
+                        (
+                            vi,
+                            v.drive_letter,
+                            UsnJournalCheckpoint {
+                                journal_id: v.journal_id,
+                                first_usn: v.first_usn,
+                                next_usn: v.last_usn,
+                            },
+                        )
+                    })
+                    .collect();
                 let entries = idx.len();
                 let backend = info.backend_used.to_owned();
                 let complete = info.is_complete;
@@ -646,7 +776,7 @@ fn run_elevated_lifecycle(
                     backend: backend.clone(),
                     complete,
                 });
-                Some((backend, complete, cp))
+                Some((backend, complete, cps))
             }
             Err(err) => {
                 notify(QuickSearchStatus::Error(err.to_string()));
@@ -655,9 +785,9 @@ fn run_elevated_lifecycle(
         }
     };
 
-    let (mut backend, mut complete, mut checkpoint) = match build() {
+    let (mut backend, mut complete, mut checkpoints) = match build() {
         Some(res) => res,
-        None => ("mft".to_owned(), false, None),
+        None => ("mft".to_owned(), false, Vec::new()),
     };
     let mut dirty_events = 0usize;
     let mut last_persist = Instant::now();
@@ -676,64 +806,98 @@ fn run_elevated_lifecycle(
                 indexed_entries: entries,
                 backend: backend.clone(),
             });
-            if let Some((b, c, cp)) = build() {
+            if let Some((b, c, cps)) = build() {
                 backend = b;
                 complete = c;
-                checkpoint = cp;
+                checkpoints = cps;
                 dirty_events = 0;
                 last_persist = Instant::now();
             }
             continue;
         }
-        if let Some(ref mut cp) = checkpoint
-            && cp.journal_id != 0
-        {
-            match poll_usn_journal_bounded(drive, cp, DEFAULT_MAX_USN_POLL_EVENTS) {
+
+        let mut need_rescan = false;
+        let mut any_updated = false;
+        for (vi, drive, cp) in &mut checkpoints {
+            match poll_usn_journal_bounded(*drive, cp, DEFAULT_MAX_USN_POLL_EVENTS) {
                 Ok(batch) if !batch.events.is_empty() => {
                     let count = batch.events.len();
                     if let Ok(mut w) = idx_store.write()
                         && let Some(idx) = w.as_index_mut()
                     {
-                        idx.apply_usn_events(0, &batch.events);
+                        idx.apply_usn_events(*vi, &batch.events);
                         cp.next_usn = batch.next_usn;
                         dirty_events += count;
-                        if dirty_events >= 64 && last_persist.elapsed() >= AUTO_PERSIST_INTERVAL {
-                            let _ = persist_index(idx, snapshot_path);
-                            dirty_events = 0;
-                            last_persist = Instant::now();
-                        }
-                        notify(QuickSearchStatus::Ready {
-                            indexed_entries: idx.len(),
-                            backend: backend.clone(),
-                            complete,
-                        });
+                        any_updated = true;
                     }
                 }
                 Ok(_) => {}
                 Err(err) if err.requires_full_rescan() => {
-                    let entries = idx_store.read().ok().map_or(0, |g| g.len());
-                    notify(QuickSearchStatus::Refreshing {
-                        indexed_entries: entries,
-                        backend: backend.clone(),
-                    });
-                    if let Some((b, c, new_cp)) = build() {
-                        backend = b;
-                        complete = c;
-                        checkpoint = new_cp;
-                        dirty_events = 0;
-                        last_persist = Instant::now();
-                    }
+                    need_rescan = true;
+                    break;
                 }
                 Err(_) => {
-                    checkpoint = None;
+                    cp.journal_id = 0;
                 }
             }
+        }
+        checkpoints.retain(|(_, _, cp)| cp.journal_id != 0);
+
+        if need_rescan {
+            let entries = idx_store.read().ok().map_or(0, |g| g.len());
+            notify(QuickSearchStatus::Refreshing {
+                indexed_entries: entries,
+                backend: backend.clone(),
+            });
+            if let Some((b, c, new_cps)) = build() {
+                backend = b;
+                complete = c;
+                checkpoints = new_cps;
+                dirty_events = 0;
+                last_persist = Instant::now();
+            }
+        } else if any_updated
+            && let Ok(r) = idx_store.read()
+            && let Some(idx) = r.as_index()
+        {
+            if dirty_events >= 64 && last_persist.elapsed() >= AUTO_PERSIST_INTERVAL {
+                let _ = persist_index(idx, snapshot_path);
+                dirty_events = 0;
+                last_persist = Instant::now();
+            }
+            notify(QuickSearchStatus::Ready {
+                indexed_entries: idx.len(),
+                backend: backend.clone(),
+                complete,
+            });
         }
     }
 }
 
+fn start_root_watchers(
+    roots: &[PathBuf],
+    watch_tx: &mpsc::Sender<DirectoryWatchEvent>,
+    buffer_bytes: Option<usize>,
+) -> Vec<(PathBuf, DirectoryWatcher)> {
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let w = match buffer_bytes {
+            Some(buf) => {
+                DirectoryWatcher::start_with_buffer_size(root.clone(), watch_tx.clone(), buf)
+                    .or_else(|_| DirectoryWatcher::start(root.clone(), watch_tx.clone()))
+            }
+            None => DirectoryWatcher::start(root.clone(), watch_tx.clone()),
+        };
+        if let Ok(watcher) = w {
+            out.push((root.clone(), watcher));
+        }
+    }
+    out
+}
+
 fn run_directory_lifecycle(
-    root: PathBuf,
+    roots: Vec<PathBuf>,
+    skip_dirs: &'static [&'static str],
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
@@ -742,6 +906,10 @@ fn run_directory_lifecycle(
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
 ) {
+    let primary_root = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("C:\\Users"));
     let threads = logical_cpu_count().clamp(2, 4);
     let mut backend = "parallel-findfirstex-large-fetch".to_owned();
     let mut has_ctrl = false;
@@ -753,9 +921,9 @@ fn run_directory_lifecycle(
                              last_rescan: &mut Instant,
                              last_persist: &mut Instant|
      -> bool {
-        match index_directory_cancellable(&root, Some(threads), cancel_crawl, &[]) {
+        match index_directories_cancellable(&roots, Some(threads), cancel_crawl, skip_dirs) {
             Ok((fresh, info)) => {
-                let ctrl = DirectorySyncController::from_parts(root.clone(), fresh, &info);
+                let ctrl = DirectorySyncController::from_parts(primary_root.clone(), fresh, &info);
                 let _ = persist_index(ctrl.index(), snapshot_path);
                 *backend = info.backend_used.to_owned();
                 let initial_len = ctrl.index().len();
@@ -784,10 +952,10 @@ fn run_directory_lifecycle(
     }
 
     let (watch_tx, watch_rx) = mpsc::channel::<DirectoryWatchEvent>();
-    let mut watcher = if has_ctrl {
-        DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok()
+    let mut watchers = if has_ctrl {
+        start_root_watchers(&roots, &watch_tx, None)
     } else {
-        None
+        Vec::new()
     };
 
     let mut pending_auto_rescan = false;
@@ -805,7 +973,7 @@ fn run_directory_lifecycle(
 
         let mut queued_events = Vec::new();
         while let Ok(ev) = watch_rx.try_recv() {
-            if !should_ignore_watch_event(&root, snapshot_path, &ev) {
+            if !should_ignore_watch_event(&primary_root, snapshot_path, &ev) {
                 queued_events.push(ev);
             }
         }
@@ -842,7 +1010,7 @@ fn run_directory_lifecycle(
         if !has_ctrl {
             if try_initial_build(notify, &mut backend, &mut last_rescan, &mut last_persist) {
                 has_ctrl = true;
-                watcher = DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok();
+                watchers = start_root_watchers(&roots, &watch_tx, None);
             }
             continue;
         }
@@ -858,7 +1026,7 @@ fn run_directory_lifecycle(
             ctrl.begin_reconciliation();
         }
 
-        match index_directory_cancellable(&root, Some(threads), cancel_crawl, &[]) {
+        match index_directories_cancellable(&roots, Some(threads), cancel_crawl, skip_dirs) {
             Ok((fresh, reconciled)) => {
                 let mut recommended_buf = None;
                 let mut reconciled_len = 0usize;
@@ -881,7 +1049,7 @@ fn run_directory_lifecycle(
                 restart_watcher = false;
                 // Drain any self-emitted watch events produced while persisting snapshot.
                 while let Ok(ev) = watch_rx.try_recv() {
-                    if !should_ignore_watch_event(&root, snapshot_path, &ev) {
+                    if !should_ignore_watch_event(&primary_root, snapshot_path, &ev) {
                         pending_auto_rescan = true;
                         last_event_at = Some(Instant::now());
                     }
@@ -892,16 +1060,10 @@ fn run_directory_lifecycle(
                     complete: reconciled.is_complete,
                 });
                 if let Some(buf) = recommended_buf {
-                    if let Some(ref mut old) = watcher {
-                        old.stop();
+                    for (_, w) in &mut watchers {
+                        w.stop();
                     }
-                    watcher = DirectoryWatcher::start_with_buffer_size(
-                        root.clone(),
-                        watch_tx.clone(),
-                        buf,
-                    )
-                    .or_else(|_| DirectoryWatcher::start(root.clone(), watch_tx.clone()))
-                    .ok();
+                    watchers = start_root_watchers(&roots, &watch_tx, Some(buf));
                 }
             }
             Err(err) => {
@@ -925,7 +1087,7 @@ fn run_directory_lifecycle(
         }
     }
 
-    if let Some(ref mut w) = watcher {
+    for (_, w) in &mut watchers {
         w.stop();
     }
 }
@@ -1160,5 +1322,23 @@ mod tests {
             "manual refresh must wake and complete promptly"
         );
         svc.shutdown();
+    }
+
+    #[test]
+    fn default_user_search_roots_includes_profile_and_excludes_os_dirs() {
+        let roots = default_user_search_roots();
+        assert!(!roots.is_empty());
+        for r in &roots {
+            let low = r.to_string_lossy().to_ascii_lowercase();
+            assert!(!low.ends_with("\\windows"), "must exclude C:\\Windows");
+            assert!(
+                !low.ends_with("\\program files"),
+                "must exclude C:\\Program Files"
+            );
+            assert!(
+                !low.ends_with("\\$recycle.bin"),
+                "must exclude $Recycle.Bin"
+            );
+        }
     }
 }
