@@ -9,7 +9,12 @@
 ```mermaid
 flowchart LR
     subgraph Daemon["apps/kanso-daemon (bin: kanso-daemon)"]
-        MAIN["main.rs (Blocking Event Loop, Spring Pop-Out, Tray, Poller, Media Worker, Auto-Hide, Backdrop & Hotkeys)"]
+        MAIN["main.rs (Component Wiring, Event Loop & Menu Dispatch)"]
+        CLI["cli.rs (CLI Parsing & Passive Recovery Watchdog)"]
+        SHOST["studio_host.rs (On-Demand Studio Host & Side Effects)"]
+        NHOST["notch_host.rs (Dynamic Notch Host & Spring Controller)"]
+        WORKERS["workers.rs (ShellSyncWorker, Polling, Media, Backdrop & Auto-Hide Threads)"]
+        STORE["settings_store.rs (Atomic Local settings.conf Persistence)"]
         INTER["interaction.rs (Pure-Rust Taskbar, Notch & Studio Pointer/Drag State Machines)"]
         VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
         NVIEW["notch_view.rs (Declarative Dynamic Notch Tree & Minimal Top Indicator)"]
