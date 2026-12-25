@@ -60,8 +60,11 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [profile.release]
-codegen-units = 16
-incremental = true
+# Measured in docs/ARCHITECTURE.md (#28): cuts release exe sizes by 53-61%
+# (kanso-daemon.exe 2.57 MiB -> 1.22 MiB) for ~14 s (+13.5%) clean build time.
+lto = "thin"
+codegen-units = 1
+incremental = false
 strip = "symbols"
 
 [workspace.lints.rust]
