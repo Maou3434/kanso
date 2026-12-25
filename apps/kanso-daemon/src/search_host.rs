@@ -24,7 +24,7 @@ use kanso_indexer::{
 };
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
     DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, DirectoryWatcher,
@@ -171,6 +171,7 @@ impl SearchHost {
     }
 
     pub(crate) fn open(
+        shared_gpu: SharedGpuContext,
         cfg: &ReplacementTaskbarConfig,
         monitor: MonitorGeometry,
         initial_status: QuickSearchStatus,
@@ -197,8 +198,15 @@ impl SearchHost {
             cfg.hide_in_screenshots,
         )
         .ok()?;
-        let mut renderer =
-            D2dOverlayRenderer::new(window.hwnd(), w_px as u32, h_px as u32, scale).ok()?;
+        let mut renderer = D2dOverlayRenderer::new_with_shared(
+            shared_gpu,
+            window.hwnd(),
+            w_px as u32,
+            h_px as u32,
+            scale,
+            true,
+        )
+        .ok()?;
         if has_backdrop && !backdrop_bgra.is_empty() {
             renderer.upload_backdrop_bgra(bw, bh, &backdrop_bgra);
         }
@@ -1206,8 +1214,14 @@ mod tests {
             width_px: 1280,
             height_px: 720,
         };
-        let mut host = SearchHost::open(&cfg, offscreen_mon, QuickSearchStatus::Warming)
-            .expect("open SearchHost");
+        let shared_gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let mut host = SearchHost::open(
+            shared_gpu,
+            &cfg,
+            offscreen_mon,
+            QuickSearchStatus::Warming,
+        )
+        .expect("open SearchHost");
         host.render_if_dirty(&cfg);
         assert!(!host.dirty);
         assert!(!host.last_layout.interactive_rects.is_empty());
@@ -1227,8 +1241,14 @@ mod tests {
             width_px: 1280,
             height_px: 720,
         };
-        let mut host = SearchHost::open(&cfg, offscreen_mon, QuickSearchStatus::Warming)
-            .expect("open SearchHost");
+        let shared_gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let mut host = SearchHost::open(
+            shared_gpu,
+            &cfg,
+            offscreen_mon,
+            QuickSearchStatus::Warming,
+        )
+        .expect("open SearchHost");
         let _ = host.window.take_events();
         host.reposition(&cfg, offscreen_mon);
         let events = host.window.take_events();

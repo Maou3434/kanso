@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use kanso_notch::{NotchConfig, NotchSurface};
 use kanso_taskbar::{BarPosition, BarTheme, ReplacementTaskbarConfig, save_custom_order};
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::{AppWindow, OverlayWindow};
 use kanso_win32::{MonitorGeometry, shell};
 
@@ -41,14 +41,21 @@ pub(crate) const STUDIO_MIN_WIDTH_PT: f32 = 760.0;
 pub(crate) const STUDIO_MIN_HEIGHT_PT: f32 = 480.0;
 
 impl StudioHost {
-    pub(crate) fn open(cfg: &ReplacementTaskbarConfig, monitor: MonitorGeometry) -> Option<Self> {
+    pub(crate) fn open(
+        shared_gpu: SharedGpuContext,
+        cfg: &ReplacementTaskbarConfig,
+        monitor: MonitorGeometry,
+    ) -> Option<Self> {
         let initial_scale = monitor.scale.max(1.0);
         let dark = cfg.theme != BarTheme::DaylightGlass;
         let window = AppWindow::new("Kanso Studio", 940.0, 640.0, initial_scale, dark).ok()?;
         window.set_min_client_size_pt(STUDIO_MIN_WIDTH_PT, STUDIO_MIN_HEIGHT_PT);
         let scale = window.scale();
         let (w_px, h_px) = window.client_size_px();
-        let renderer = D2dOverlayRenderer::new(window.hwnd(), w_px, h_px, scale).ok()?;
+        // Studio renders opaque solid/rounded cards with no GlassPill commands: skip HLSL glass pass.
+        let renderer =
+            D2dOverlayRenderer::new_with_shared(shared_gpu, window.hwnd(), w_px, h_px, scale, false)
+                .ok()?;
         Some(Self {
             window,
             renderer,

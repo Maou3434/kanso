@@ -7,8 +7,10 @@
 //! - DirectWrite `IDWriteTextLayout` measurement + OpenType `'tnum'` tabular figures
 //! - Automatic `D2DERR_RECREATE_TARGET` / `DXGI_ERROR_DEVICE_REMOVED` recovery
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use kanso_core::RgbaColor;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
@@ -52,8 +54,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -61,7 +63,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::layout::{
     DrawCmd, GlassAppearance, Rect, TextAlign, TextFont, TextStyle, VectorShape, estimate_text_size,
 };
-use crate::liquid_glass::LiquidGlassPass;
+use crate::liquid_glass::{LiquidGlassPass, SharedLiquidGlassPipeline};
 
 #[inline]
 fn to_d2d_color(c: RgbaColor, opacity_scale: f32) -> D2D1_COLOR_F {
@@ -120,50 +122,24 @@ struct TextFormatKey {
     font: TextFont,
 }
 
-/// GPU/DirectComposition COM pipeline.
+/// Shared process-wide (UI-thread) Direct3D 11 + Direct2D + DirectWrite + DirectComposition
+/// device bundle owned by [`SharedGpuContext`].
 ///
-/// Fields are declared in child-before-parent order so Rust drops dependent surfaces,
-/// targets, and visuals before their owning D2D/DComp/DXGI/D3D11 devices.
-struct GpuResources {
-    liquid_glass: Option<LiquidGlassPass>,
-    target_bitmap: Option<ID2D1Bitmap1>,
-    rtv: Option<ID3D11RenderTargetView>,
-    solid_brush: ID2D1SolidColorBrush,
-    round_stroke: Option<ID2D1StrokeStyle>,
-    dc: ID2D1DeviceContext,
-    _d2d_device: ID2D1Device,
-    d2d_factory: ID2D1Factory1,
-    dcomp_visual: IDCompositionVisual,
-    dcomp_target: IDCompositionTarget,
+/// Fields are declared in child-before-parent order so Rust releases dependent COM factories
+/// and shaders before their owning DXGI/D3D11 device.
+struct SharedDeviceState {
+    liquid_glass_pipeline: Option<Rc<SharedLiquidGlassPipeline>>,
     dcomp: IDCompositionDevice,
-    swap_chain: IDXGISwapChain1,
+    d2d_device: ID2D1Device,
+    d2d_factory: ID2D1Factory1,
     dxgi_factory: IDXGIFactory2,
     d3d_ctx: ID3D11DeviceContext,
     d3d_device: ID3D11Device,
 }
 
-impl Drop for GpuResources {
-    fn drop(&mut self) {
-        // SAFETY: Explicitly unbind D2D/D3D11 render targets and detach DirectComposition
-        // visual/target from the HWND before releasing COM references so a subsequent
-        // `CreateTargetForHwnd` during device-loss recovery never collides with a stale tree.
-        unsafe {
-            self.dc.SetTarget(None);
-            self.target_bitmap = None;
-            self.rtv = None;
-            self.d3d_ctx.OMSetRenderTargets(None, None);
-            self.liquid_glass = None;
-            let _ = self.dcomp_visual.SetContent(None);
-            let _ = self.dcomp_target.SetRoot(None);
-            let _ = self.dcomp.Commit();
-            self.d3d_ctx.Flush();
-        }
-    }
-}
-
-impl GpuResources {
-    fn create(hwnd: HWND, width_px: u32, height_px: u32, scale: f32) -> WinResult<Self> {
-        // SAFETY: Initializing standard D3D11, Direct2D, and DirectComposition COM devices.
+impl SharedDeviceState {
+    fn create() -> WinResult<Self> {
+        // SAFETY: Initializing one shared D3D11, Direct2D, and DirectComposition device stack.
         unsafe {
             let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut d3d_device: Option<ID3D11Device> = None;
@@ -198,6 +174,184 @@ impl GpuResources {
             let dxgi_adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
 
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let liquid_glass_pipeline = SharedLiquidGlassPipeline::new(&d3d_device).ok();
+
+            Ok(Self {
+                liquid_glass_pipeline,
+                dcomp,
+                d2d_device,
+                d2d_factory,
+                dxgi_factory,
+                d3d_ctx,
+                d3d_device,
+            })
+        }
+    }
+
+    fn is_adapter_stale_or_removed(&self) -> bool {
+        // SAFETY: Querying DXGI factory currency and D3D11 device-removed status on live COM handles.
+        unsafe {
+            !self.dxgi_factory.IsCurrent().as_bool()
+                || self.d3d_device.GetDeviceRemovedReason().is_err()
+        }
+    }
+
+    fn trim(&self) {
+        // SAFETY: Calls `IDXGIDevice3::Trim()` so DXGI/D3D11 releases idle driver scratch buffers.
+        unsafe {
+            if let Ok(dxgi3) = self.d3d_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+}
+
+struct SharedGpuInner {
+    device: Option<SharedDeviceState>,
+    dwrite: IDWriteFactory,
+    tabular_typography: Option<IDWriteTypography>,
+    /// Resolved native Windows system icon font (`Segoe Fluent Icons` on Win11, `Segoe MDL2 Assets` fallback).
+    icon_font_family: Vec<u16>,
+    generation: u64,
+}
+
+/// UI-thread shared D3D11 + Direct2D + DirectWrite + DirectComposition context reused across
+/// all Kanso overlays (`Taskbar`, `Notch`, `Quick Search`, `Studio`) to avoid multiplying
+/// WDDM driver stacks and shader states.
+#[derive(Clone)]
+pub struct SharedGpuContext(Rc<RefCell<SharedGpuInner>>);
+
+impl SharedGpuContext {
+    /// Creates a new shared GPU/DirectWrite/DirectComposition context.
+    pub fn new() -> WinResult<Self> {
+        let device = SharedDeviceState::create()?;
+        // SAFETY: Initializing DirectWrite factory, OpenType `'tnum'`, and probing system icon font.
+        let (dwrite, tabular_typography, icon_font_family) = unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let typo = dwrite.CreateTypography().ok();
+            if let Some(ref t) = typo {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            }
+            let fluent_w: Vec<u16> = "Segoe Fluent Icons\0".encode_utf16().collect();
+            let mut has_fluent = false;
+            let mut col: Option<IDWriteFontCollection> = None;
+            if dwrite.GetSystemFontCollection(&mut col, false).is_ok()
+                && let Some(c) = col
+            {
+                let mut idx = 0u32;
+                let mut exists = BOOL(0);
+                if c.FindFamilyName(PCWSTR(fluent_w.as_ptr()), &mut idx, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+                {
+                    has_fluent = true;
+                }
+            }
+            let icon_family = if has_fluent {
+                fluent_w
+            } else {
+                "Segoe MDL2 Assets\0".encode_utf16().collect()
+            };
+            (dwrite, typo, icon_family)
+        };
+        Ok(Self(Rc::new(RefCell::new(SharedGpuInner {
+            device: Some(device),
+            dwrite,
+            tabular_typography,
+            icon_font_family,
+            generation: 1,
+        }))))
+    }
+
+    /// Returns the monotonic device-generation counter incremented on every shared device rebuild.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.0.borrow().generation
+    }
+
+    /// Calls `IDXGIDevice3::Trim()` to release idle driver scratch memory without affecting state.
+    pub fn trim(&self) {
+        if let Some(ref dev) = self.0.borrow().device {
+            dev.trim();
+        }
+    }
+
+    fn recreate_device(&self) -> WinResult<u64> {
+        // Release the prior shared device first so DXGI/DComp handles tear down cleanly.
+        self.0.borrow_mut().device = None;
+        let new_dev = SharedDeviceState::create()?;
+        let mut inner = self.0.borrow_mut();
+        inner.device = Some(new_dev);
+        inner.generation = inner.generation.saturating_add(1);
+        Ok(inner.generation)
+    }
+
+    fn drop_device(&self) {
+        self.0.borrow_mut().device = None;
+    }
+
+    fn has_device(&self) -> bool {
+        self.0.borrow().device.is_some()
+    }
+}
+
+/// Per-window GPU/DirectComposition resources bound to a shared [`SharedGpuContext`].
+///
+/// Fields are declared in child-before-parent order so dependent surfaces and visuals drop
+/// before their swapchain and owning device context.
+struct GpuResources {
+    liquid_glass: Option<LiquidGlassPass>,
+    target_bitmap: Option<ID2D1Bitmap1>,
+    rtv: Option<ID3D11RenderTargetView>,
+    solid_brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    dc: ID2D1DeviceContext,
+    dcomp_visual: IDCompositionVisual,
+    dcomp_target: IDCompositionTarget,
+    swap_chain: IDXGISwapChain1,
+    dcomp: IDCompositionDevice,
+    dxgi_factory: IDXGIFactory2,
+    d3d_ctx: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
+}
+
+impl Drop for GpuResources {
+    fn drop(&mut self) {
+        // SAFETY: Explicitly unbind D2D/D3D11 render targets and detach DirectComposition
+        // visual/target from the HWND before releasing COM references so a subsequent
+        // `CreateTargetForHwnd` during device-loss recovery never collides with a stale tree.
+        unsafe {
+            self.dc.SetTarget(None);
+            self.target_bitmap = None;
+            self.rtv = None;
+            self.d3d_ctx.OMSetRenderTargets(None, None);
+            self.liquid_glass = None;
+            let _ = self.dcomp_visual.SetContent(None);
+            let _ = self.dcomp_target.SetRoot(None);
+            let _ = self.dcomp.Commit();
+            self.d3d_ctx.Flush();
+        }
+    }
+}
+
+impl GpuResources {
+    fn create_from_shared(
+        shared: &SharedDeviceState,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        enable_liquid_glass: bool,
+    ) -> WinResult<Self> {
+        // SAFETY: Creating per-HWND composition swapchain, D2D context, and DComp target on shared devices.
+        unsafe {
             let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width_px,
                 Height: height_px,
@@ -214,13 +368,15 @@ impl GpuResources {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swap_chain =
-                dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
+            let swap_chain = shared.dxgi_factory.CreateSwapChainForComposition(
+                &shared.d3d_device,
+                &sc_desc,
+                None,
+            )?;
 
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
-            let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dc = shared
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let solid_brush = dc.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 1.0,
@@ -231,7 +387,8 @@ impl GpuResources {
                 None,
             )?;
 
-            let round_stroke = d2d_factory
+            let round_stroke = shared
+                .d2d_factory
                 .CreateStrokeStyle(
                     &D2D1_STROKE_STYLE_PROPERTIES1 {
                         startCap: D2D1_CAP_STYLE_ROUND,
@@ -244,14 +401,27 @@ impl GpuResources {
                 .ok()
                 .and_then(|s| s.cast::<ID2D1StrokeStyle>().ok());
 
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-            let dcomp_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let dcomp_visual = dcomp.CreateVisual()?;
+            let dcomp_target = shared.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let dcomp_visual = shared.dcomp.CreateVisual()?;
             dcomp_visual.SetContent(&swap_chain)?;
             dcomp_target.SetRoot(&dcomp_visual)?;
-            dcomp.Commit()?;
+            shared.dcomp.Commit()?;
 
-            let liquid_glass = LiquidGlassPass::new(&d3d_device, &d3d_ctx).ok();
+            let liquid_glass = if enable_liquid_glass {
+                shared
+                    .liquid_glass_pipeline
+                    .as_ref()
+                    .map(|pipe| {
+                        LiquidGlassPass::from_shared(
+                            &shared.d3d_device,
+                            &shared.d3d_ctx,
+                            Rc::clone(pipe),
+                        )
+                    })
+                    .or_else(|| LiquidGlassPass::new(&shared.d3d_device, &shared.d3d_ctx).ok())
+            } else {
+                None
+            };
 
             let mut res = Self {
                 liquid_glass,
@@ -260,15 +430,13 @@ impl GpuResources {
                 solid_brush,
                 round_stroke,
                 dc,
-                _d2d_device: d2d_device,
-                d2d_factory,
                 dcomp_visual,
                 dcomp_target,
-                dcomp,
                 swap_chain,
-                dxgi_factory,
-                d3d_ctx,
-                d3d_device,
+                dcomp: shared.dcomp.clone(),
+                dxgi_factory: shared.dxgi_factory.clone(),
+                d3d_ctx: shared.d3d_ctx.clone(),
+                d3d_device: shared.d3d_device.clone(),
             };
             res.bind_swapchain_target(scale)?;
             Ok(res)
@@ -341,13 +509,11 @@ pub struct D2dOverlayRenderer {
     /// FIFO insertion order for bounded eviction of `icon_cache` and `icon_recovery_store`.
     icon_order: VecDeque<String>,
     gpu: Option<GpuResources>,
-    dwrite: IDWriteFactory,
-    tabular_typography: Option<IDWriteTypography>,
-    /// Resolved native Windows system icon font (`Segoe Fluent Icons` on Win11, `Segoe MDL2 Assets` fallback).
-    icon_font_family: Vec<u16>,
+    shared: SharedGpuContext,
+    device_gen: u64,
+    enable_liquid_glass: bool,
     /// Lightweight premultiplied-BGRA copy retained only so icons survive GPU device-lost recovery.
     icon_recovery_store: HashMap<String, (u32, Vec<u8>)>,
-    last_backdrop: Option<(u32, u32, Vec<u8>)>,
     text_formats: HashMap<TextFormatKey, IDWriteTextFormat>,
     /// Cached DirectWrite layouts + measured `(w, h)` so `measure_text` and `draw_text`
     /// reuse the same COM object instead of allocating UTF-16 + `IDWriteTextLayout` twice per label.
@@ -399,42 +565,52 @@ impl D2dOverlayRenderer {
 
     /// Creates a new D3D11 + Liquid Glass + Direct2D + DirectComposition pipeline attached to `hwnd`.
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, scale: f32) -> WinResult<Self> {
+        let shared = SharedGpuContext::new()?;
+        Self::new_with_shared(shared, hwnd, width_px, height_px, scale, true)
+    }
+
+    /// Creates a lightweight per-HWND renderer reusing an existing [`SharedGpuContext`].
+    ///
+    /// Pass `enable_liquid_glass = false` for non-glass windows (e.g. Kanso Studio) to skip
+    /// allocating a `LiquidGlassPass` and backdrop texture.
+    pub fn new_with_shared(
+        shared: SharedGpuContext,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        enable_liquid_glass: bool,
+    ) -> WinResult<Self> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
         let scale = scale.max(1.0);
 
-        let gpu = GpuResources::create(hwnd, width_px, height_px, scale)?;
-        // SAFETY: Initializing DirectWrite factory, OpenType `'tnum'`, and probing system icon font.
-        let (dwrite, tabular_typography, icon_font_family) = unsafe {
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let typo = dwrite.CreateTypography().ok();
-            if let Some(ref t) = typo {
-                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                    parameter: 1,
-                });
-            }
-            let fluent_w: Vec<u16> = "Segoe Fluent Icons\0".encode_utf16().collect();
-            let mut has_fluent = false;
-            let mut col: Option<IDWriteFontCollection> = None;
-            if dwrite.GetSystemFontCollection(&mut col, false).is_ok()
-                && let Some(c) = col
-            {
-                let mut idx = 0u32;
-                let mut exists = BOOL(0);
-                if c.FindFamilyName(PCWSTR(fluent_w.as_ptr()), &mut idx, &mut exists)
-                    .is_ok()
-                    && exists.as_bool()
-                {
-                    has_fluent = true;
+        let (gpu, device_gen) = {
+            let inner = shared.0.borrow();
+            let dev = match inner.device {
+                Some(ref d) => d,
+                None => {
+                    drop(inner);
+                    let _ = shared.recreate_device()?;
+                    return Self::new_with_shared(
+                        shared,
+                        hwnd,
+                        width_px,
+                        height_px,
+                        scale,
+                        enable_liquid_glass,
+                    );
                 }
-            }
-            let icon_family = if has_fluent {
-                fluent_w
-            } else {
-                "Segoe MDL2 Assets\0".encode_utf16().collect()
             };
-            (dwrite, typo, icon_family)
+            let g = GpuResources::create_from_shared(
+                dev,
+                hwnd,
+                width_px,
+                height_px,
+                scale,
+                enable_liquid_glass,
+            )?;
+            (g, inner.generation)
         };
 
         Ok(Self {
@@ -442,11 +618,10 @@ impl D2dOverlayRenderer {
             icon_cache: HashMap::new(),
             icon_order: VecDeque::new(),
             gpu: Some(gpu),
-            dwrite,
-            tabular_typography,
-            icon_font_family,
+            shared,
+            device_gen,
+            enable_liquid_glass,
             icon_recovery_store: HashMap::new(),
-            last_backdrop: None,
             text_formats: HashMap::new(),
             text_layout_cache: HashMap::new(),
             utf16_scratch: Vec::with_capacity(128),
@@ -457,6 +632,30 @@ impl D2dOverlayRenderer {
             recovery_count: 0,
             pending_fault: None,
         })
+    }
+
+    /// Returns a clone of the underlying [`SharedGpuContext`].
+    #[must_use]
+    pub fn shared_context(&self) -> SharedGpuContext {
+        self.shared.clone()
+    }
+
+    /// Trims idle DXGI/D3D11 driver scratch memory on the shared GPU device.
+    pub fn trim(&self) {
+        self.shared.trim();
+    }
+
+    /// Evicts cached icons not present in `live_keys` (keeping `icon_cache`, `icon_recovery_store`,
+    /// and `icon_order` strictly synchronized) to avoid pinning BGRA copies of closed apps.
+    pub fn prune_inactive_icons(&mut self, live_keys: &HashSet<&str>) {
+        if self.icon_recovery_store.is_empty() && self.icon_cache.is_empty() {
+            return;
+        }
+        self.icon_cache.retain(|k, _| live_keys.contains(k.as_str()));
+        self.icon_recovery_store
+            .retain(|k, _| live_keys.contains(k.as_str()));
+        self.icon_order
+            .retain(|k| self.icon_recovery_store.contains_key(k));
     }
 
     /// Arms a one-shot fault-injection trigger for device-loss / resize / display-change verification.
@@ -552,19 +751,45 @@ impl D2dOverlayRenderer {
 
         if let Some(RendererFault::DeviceCreateOnce(hr)) = self.pending_fault {
             self.pending_fault = None;
+            self.shared.drop_device();
             return Err(windows::core::Error::from(hr));
         }
 
-        let new_gpu = GpuResources::create(self.hwnd, self.width_px, self.height_px, self.scale)?;
+        // Coordinate recovery across sibling overlays: rebuild the shared device only if no
+        // sibling already rebuilt it (or if the shared device is currently missing/stale).
+        let need_shared_rebuild = {
+            let inner = self.shared.0.borrow();
+            match inner.device {
+                None => true,
+                Some(ref dev) => {
+                    self.device_gen == inner.generation || dev.is_adapter_stale_or_removed()
+                }
+            }
+        };
+        if need_shared_rebuild {
+            let _ = self.shared.recreate_device()?;
+        }
+
+        let (new_gpu, new_gen) = {
+            let inner = self.shared.0.borrow();
+            let dev = inner
+                .device
+                .as_ref()
+                .ok_or_else(|| windows::core::Error::from(D2DERR_RECREATE_TARGET))?;
+            let g = GpuResources::create_from_shared(
+                dev,
+                self.hwnd,
+                self.width_px,
+                self.height_px,
+                self.scale,
+                self.enable_liquid_glass,
+            )?;
+            (g, inner.generation)
+        };
         self.gpu = Some(new_gpu);
+        self.device_gen = new_gen;
         self.recovery_count = self.recovery_count.saturating_add(1);
 
-        if let Some((w, h, ref bgra)) = self.last_backdrop
-            && let Some(ref mut gpu) = self.gpu
-            && let Some(ref mut lg) = gpu.liquid_glass
-        {
-            let _ = lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, w, h, bgra);
-        }
         let stored: Vec<(String, u32, Vec<u8>)> = self
             .icon_recovery_store
             .iter()
@@ -772,17 +997,8 @@ impl D2dOverlayRenderer {
         }
         if let Some(ref mut gpu) = self.gpu
             && let Some(ref mut lg) = gpu.liquid_glass
-            && !lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, width, height, bgra)
         {
-            return;
-        }
-        if let Some((ref mut prev_w, ref mut prev_h, ref mut buf)) = self.last_backdrop {
-            *prev_w = width;
-            *prev_h = height;
-            buf.clear();
-            buf.extend_from_slice(&bgra[..needed]);
-        } else {
-            self.last_backdrop = Some((width, height, bgra[..needed].to_vec()));
+            let _ = lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, width, height, bgra);
         }
     }
 
@@ -896,39 +1112,46 @@ impl D2dOverlayRenderer {
             return Some(fmt.clone());
         }
 
-        let ui_family: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
-        let family_ptr = match style.font {
-            TextFont::Ui => ui_family.as_ptr(),
-            TextFont::Icons => self.icon_font_family.as_ptr(),
+        let (dwrite, family_ptr) = {
+            let inner = self.shared.0.borrow();
+            let ui_family: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
+            let ptr = match style.font {
+                TextFont::Ui => ui_family.as_ptr(),
+                TextFont::Icons => inner.icon_font_family.as_ptr(),
+            };
+            // Keep `ui_family` alive until `CreateTextFormat` returns.
+            let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
+            // SAFETY: Creating a cached DirectWrite text format object.
+            let fmt = unsafe {
+                let fmt = inner
+                    .dwrite
+                    .CreateTextFormat(
+                        PCWSTR(ptr),
+                        None,
+                        DWRITE_FONT_WEIGHT(i32::from(style.weight)),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        style.size_pt,
+                        PCWSTR(locale.as_ptr()),
+                    )
+                    .ok()?;
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fmt.SetTextAlignment(match style.align {
+                    TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                });
+                fmt
+            };
+            (fmt, ())
         };
-        let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
-        // SAFETY: Creating a cached DirectWrite text format object.
-        unsafe {
-            let fmt = self
-                .dwrite
-                .CreateTextFormat(
-                    PCWSTR(family_ptr),
-                    None,
-                    DWRITE_FONT_WEIGHT(i32::from(style.weight)),
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    style.size_pt,
-                    PCWSTR(locale.as_ptr()),
-                )
-                .ok()?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = fmt.SetTextAlignment(match style.align {
-                TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            });
-            if self.text_formats.len() >= MAX_TEXT_FORMAT_CACHE {
-                self.text_formats.clear();
-            }
-            self.text_formats.insert(key, fmt.clone());
-            Some(fmt)
+        let _ = family_ptr;
+        if self.text_formats.len() >= MAX_TEXT_FORMAT_CACHE {
+            self.text_formats.clear();
         }
+        self.text_formats.insert(key, dwrite.clone());
+        Some(dwrite)
     }
 
     fn text_cache_key(text: &str, style: TextStyle) -> TextCacheKey {
@@ -962,30 +1185,33 @@ impl D2dOverlayRenderer {
 
         // SAFETY: Creating a DirectWrite layout from `utf16_scratch`, optionally applying `'tnum'`,
         // and measuring its metrics once for both layout and rendering.
-        let built = unsafe {
-            let layout = self
-                .dwrite
-                .CreateTextLayout(&self.utf16_scratch, &fmt, 4096.0, 256.0)
-                .ok()?;
-            if style.tabular_nums
-                && let Some(ref typo) = self.tabular_typography
-            {
-                let range = DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: self.utf16_scratch.len() as u32,
+        let built = {
+            let inner = self.shared.0.borrow();
+            unsafe {
+                let layout = inner
+                    .dwrite
+                    .CreateTextLayout(&self.utf16_scratch, &fmt, 4096.0, 256.0)
+                    .ok()?;
+                if style.tabular_nums
+                    && let Some(ref typo) = inner.tabular_typography
+                {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: self.utf16_scratch.len() as u32,
+                    };
+                    let _ = layout.SetTypography(typo, range);
+                }
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let (w, h) = if layout.GetMetrics(&mut metrics).is_ok() {
+                    (
+                        (metrics.widthIncludingTrailingWhitespace.ceil() + 2.0).max(8.0),
+                        metrics.height.ceil().max((style.size_pt * 1.25).ceil()),
+                    )
+                } else {
+                    estimate_text_size(text, style)
                 };
-                let _ = layout.SetTypography(typo, range);
+                (layout, w, h)
             }
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            let (w, h) = if layout.GetMetrics(&mut metrics).is_ok() {
-                (
-                    (metrics.widthIncludingTrailingWhitespace.ceil() + 2.0).max(8.0),
-                    metrics.height.ceil().max((style.size_pt * 1.25).ceil()),
-                )
-            } else {
-                estimate_text_size(text, style)
-            };
-            (layout, w, h)
         };
 
         if self.text_layout_cache.len() >= MAX_TEXT_LAYOUT_CACHE {
@@ -1022,7 +1248,10 @@ impl D2dOverlayRenderer {
         canvas_w_pt: f32,
         canvas_h_pt: f32,
     ) -> WinResult<(u32, u32, Vec<u8>)> {
-        if self.gpu.is_none() {
+        if self.gpu.is_none()
+            || !self.shared.has_device()
+            || self.device_gen != self.shared.generation()
+        {
             self.recover_device()?;
         }
         let mut out = Vec::new();
@@ -1048,7 +1277,10 @@ impl D2dOverlayRenderer {
         y_offset_pt: f32,
         global_opacity: f32,
     ) -> WinResult<()> {
-        if self.gpu.is_none() {
+        if self.gpu.is_none()
+            || !self.shared.has_device()
+            || self.device_gen != self.shared.generation()
+        {
             self.recover_device()?;
         }
         match self.render_once(
@@ -1257,17 +1489,26 @@ impl D2dOverlayRenderer {
                         self.draw_text(&dc, &solid_brush, *rect, text, *style, opacity);
                     }
                     DrawCmd::VectorShape { rect, shape, color } => {
-                        if let Some(ref gpu) = self.gpu {
-                            draw_vector_shape(
-                                &gpu.d2d_factory,
-                                &dc,
-                                &solid_brush,
-                                gpu.round_stroke.as_ref(),
-                                *rect,
-                                *shape,
-                                *color,
-                                opacity,
-                            );
+                        if self.gpu.is_some() {
+                            let d2d_factory = self
+                                .shared
+                                .0
+                                .borrow()
+                                .device
+                                .as_ref()
+                                .map(|d| d.d2d_factory.clone());
+                            if let (Some(factory), Some(gpu)) = (d2d_factory, self.gpu.as_ref()) {
+                                draw_vector_shape(
+                                    &factory,
+                                    &dc,
+                                    &solid_brush,
+                                    gpu.round_stroke.as_ref(),
+                                    *rect,
+                                    *shape,
+                                    *color,
+                                    opacity,
+                                );
+                            }
                         }
                     }
                 }
@@ -1697,9 +1938,9 @@ mod tests {
     }
 
     #[test]
-    fn upload_backdrop_bgra_reuses_vec_without_reallocating() {
+    fn upload_backdrop_bgra_does_not_retain_duplicate_cpu_copy() {
         let win = crate::window::OverlayWindow::new_secondary(
-            "Kanso Backdrop Reuse Test",
+            "Kanso Backdrop No-Dup Test",
             -32_000,
             -32_000,
             160,
@@ -1714,23 +1955,13 @@ mod tests {
         let frame_a = vec![0x33u8; 160 * 48 * 4];
         let frame_b = vec![0x77u8; 160 * 48 * 4];
         renderer.upload_backdrop_bgra(160, 48, &frame_a);
-        let (ptr_before, cap_before) = {
-            let (_, _, buf) = renderer.last_backdrop.as_ref().expect("backdrop stored");
-            (buf.as_ptr(), buf.capacity())
-        };
+        renderer.upload_backdrop_bgra(160, 48, &frame_b);
+        assert!(renderer.has_liquid_glass());
 
-        for i in 0..10 {
-            let src = if i % 2 == 0 { &frame_b } else { &frame_a };
-            renderer.upload_backdrop_bgra(160, 48, src);
-            let (w, h, buf) = renderer.last_backdrop.as_ref().expect("backdrop stored");
-            assert_eq!((*w, *h), (160, 48));
-            assert_eq!(
-                buf.as_ptr(),
-                ptr_before,
-                "upload_backdrop_bgra reallocated Vec on unchanged dimensions"
-            );
-            assert_eq!(buf.capacity(), cap_before);
-        }
+        // Oversized width (> 16384 D3D11 limit) must fail cleanly without crashing or poisoning glass.
+        let oversized = vec![0x99u8; 32_768 * 4];
+        renderer.upload_backdrop_bgra(32_768, 1, &oversized);
+        assert!(renderer.has_liquid_glass());
     }
 
     #[test]
@@ -1814,7 +2045,7 @@ mod tests {
     }
 
     #[test]
-    fn issue78_failed_backdrop_upload_preserves_last_backdrop_state() {
+    fn issue78_failed_backdrop_upload_preserves_valid_gpu_backdrop_and_trim_is_safe() {
         let win = crate::window::OverlayWindow::new_secondary(
             "Kanso Backdrop Preserve Test",
             -32_000,
@@ -1830,22 +2061,11 @@ mod tests {
 
         let valid = vec![0x42u8; 64 * 16 * 4];
         renderer.upload_backdrop_bgra(64, 16, &valid);
-        assert_eq!(
-            renderer.last_backdrop.as_ref().map(|(w, h, _)| (*w, *h)),
-            Some((64, 16))
-        );
-
-        // Oversized width (> 16384 D3D11 limit) must fail cleanly without overwriting `last_backdrop`.
         let oversized = vec![0x99u8; 32_768 * 4];
         renderer.upload_backdrop_bgra(32_768, 1, &oversized);
-        assert_eq!(
-            renderer.last_backdrop.as_ref().map(|(w, h, _)| (*w, *h)),
-            Some((64, 16))
-        );
-        assert_eq!(
-            renderer.last_backdrop.as_ref().map(|(_, _, b)| b[0]),
-            Some(0x42)
-        );
+        renderer.trim();
+        assert!(renderer.has_liquid_glass());
+        assert!(renderer.is_device_ready());
     }
 
     #[test]

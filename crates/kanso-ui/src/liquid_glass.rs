@@ -5,9 +5,10 @@
 //! sheer architectural tint, seamless ambient drop shadow, and 360° directional Fresnel caustics.
 
 use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::OnceLock;
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
@@ -21,7 +22,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::core::{PCSTR, Result as WinResult};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::{HRESULT, Interface, PCSTR, Result as WinResult, s, w};
 
 use crate::layout::{GlassAppearance, Rect};
 
@@ -212,60 +214,135 @@ fn synthesize_fallback_bgra(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// D3D11 optical Liquid Glass shader pass sharing the renderer's `ID3D11Device`.
-///
-/// `!Send + !Sync` because `draw_pills` mutates the dynamic constant buffer and interacts with
-/// the non-thread-safe D3D11 immediate context.
-pub struct LiquidGlassPass {
+/// Device-level compiled HLSL shaders and immutable D3D11 pipeline state shared across overlays.
+pub struct SharedLiquidGlassPipeline {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuf: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
+    _not_send_sync: std::marker::PhantomData<*const ()>,
+}
+
+/// D3D11 optical Liquid Glass shader pass sharing the renderer's `ID3D11Device` and pipeline state.
+///
+/// `!Send + !Sync` because `draw_pills` mutates the dynamic constant buffer and interacts with
+/// the non-thread-safe D3D11 immediate context.
+pub struct LiquidGlassPass {
+    pipeline: Rc<SharedLiquidGlassPipeline>,
     backdrop_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
     _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
-fn compile_hlsl(entry: &[u8], target: &[u8]) -> WinResult<ID3DBlob> {
-    let mut blob: Option<ID3DBlob> = None;
-    let mut err: Option<ID3DBlob> = None;
-    // SAFETY: Compiling embedded ASCII HLSL source via `d3dcompiler_47.dll`.
-    unsafe {
-        D3DCompile(
-            LIQUID_GLASS_HLSL.as_ptr().cast::<c_void>(),
-            LIQUID_GLASS_HLSL.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            0,
-            0,
-            &mut blob,
-            Some(&mut err),
-        )?;
-        Ok(blob.expect("compiled shader blob"))
+const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+type D3DCompileFn = unsafe extern "system" fn(
+    psrcdata: *const c_void,
+    srcdatasize: usize,
+    psourcename: PCSTR,
+    pdefines: *const c_void,
+    pinclude: *mut c_void,
+    pentrypoint: PCSTR,
+    ptarget: PCSTR,
+    flags1: u32,
+    flags2: u32,
+    ppcode: *mut *mut c_void,
+    pperrormsgs: *mut *mut c_void,
+) -> HRESULT;
+
+struct LibraryGuard(HMODULE);
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        // SAFETY: Releases the `d3dcompiler_47.dll` module handle acquired by `LoadLibraryW`
+        // after all `ID3DBlob` COM interfaces created by it have already been dropped.
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
     }
 }
 
-impl LiquidGlassPass {
-    /// Compiles the HLSL Liquid Glass shaders, initializes D3D11 state, and uploads a fallback texture.
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> WinResult<Self> {
-        let vs_blob = compile_hlsl(b"vs_main\0", b"vs_5_0\0")?;
-        let ps_blob = compile_hlsl(b"ps_main\0", b"ps_5_0\0")?;
+fn compile_hlsl_dynamic_raw(entry: &[u8], target: &[u8]) -> WinResult<(Vec<u8>, String)> {
+    // SAFETY: Dynamically loads `d3dcompiler_47.dll`, resolves `D3DCompile`, copies bytecode and
+    // any diagnostic message into owned Rust buffers, and drops both `ID3DBlob` instances strictly
+    // inside the inner scope BEFORE `LibraryGuard` calls `FreeLibrary`.
+    let _lib = unsafe { LibraryGuard(LoadLibraryW(w!("d3dcompiler_47.dll"))?) };
+    let sym = unsafe { GetProcAddress(_lib.0, s!("D3DCompile")) }.ok_or_else(|| {
+        windows::core::Error::from(HRESULT::from_win32(127)) // ERROR_PROC_NOT_FOUND
+    })?;
+    // SAFETY: `D3DCompile` ABI matches `windows::Win32::Graphics::Direct3D::Fxc::D3DCompile`.
+    let d3d_compile: D3DCompileFn = unsafe { std::mem::transmute(sym) };
+
+    let (bytecode, warnings) = {
+        let mut raw_code: *mut c_void = std::ptr::null_mut();
+        let mut raw_err: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Compiling embedded ASCII HLSL source via dynamically loaded `d3dcompiler_47.dll`.
+        let hr = unsafe {
+            d3d_compile(
+                LIQUID_GLASS_HLSL.as_ptr().cast::<c_void>(),
+                LIQUID_GLASS_HLSL.len(),
+                PCSTR::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                PCSTR(entry.as_ptr()),
+                PCSTR(target.as_ptr()),
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut raw_code,
+                &mut raw_err,
+            )
+        };
+        // Wrap returned COM pointers immediately so they drop before `_lib` unloads the DLL.
+        let code_blob: Option<ID3DBlob> =
+            (!raw_code.is_null()).then(|| unsafe { ID3DBlob::from_raw(raw_code) });
+        let err_blob: Option<ID3DBlob> =
+            (!raw_err.is_null()).then(|| unsafe { ID3DBlob::from_raw(raw_err) });
+        let warnings = err_blob
+            .as_ref()
+            .map(|b| unsafe {
+                let bytes =
+                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                String::from_utf8_lossy(bytes).into_owned()
+            })
+            .unwrap_or_default();
+        hr.ok()?;
+        let code = code_blob.ok_or_else(|| windows::core::Error::from(HRESULT(-2147467259)))?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+                .to_vec()
+        };
+        (bytes, warnings)
+    };
+    drop(_lib);
+    Ok((bytecode, warnings))
+}
+
+fn cached_shader_bytecode() -> WinResult<&'static (Vec<u8>, Vec<u8>)> {
+    static SHADER_BYTECODE: OnceLock<Result<(Vec<u8>, Vec<u8>), i32>> = OnceLock::new();
+    let res = SHADER_BYTECODE.get_or_init(|| {
+        let vs = compile_hlsl_dynamic_raw(b"vs_main\0", b"vs_5_0\0")
+            .map(|(b, _)| b)
+            .map_err(|e| e.code().0)?;
+        let ps = compile_hlsl_dynamic_raw(b"ps_main\0", b"ps_5_0\0")
+            .map(|(b, _)| b)
+            .map_err(|e| e.code().0)?;
+        Ok((vs, ps))
+    });
+    match res {
+        Ok(pair) => Ok(pair),
+        Err(code) => Err(windows::core::Error::from(HRESULT(*code))),
+    }
+}
+
+impl SharedLiquidGlassPipeline {
+    /// Compiles (once per process, unloading `d3dcompiler_47.dll` immediately) and creates shared
+    /// D3D11 Liquid Glass shaders and immutable pipeline state objects for `device`.
+    pub fn new(device: &ID3D11Device) -> WinResult<Rc<Self>> {
+        let (vs_bytes, ps_bytes) = cached_shader_bytecode()?;
 
         // SAFETY: Creating D3D11 vertex/pixel shaders, constant buffer, sampler, and alpha blend state.
-        let mut this = unsafe {
-            let vs_bytes = std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer().cast::<u8>(),
-                vs_blob.GetBufferSize(),
-            );
-            let ps_bytes = std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer().cast::<u8>(),
-                ps_blob.GetBufferSize(),
-            );
-
+        unsafe {
             let mut vs: Option<ID3D11VertexShader> = None;
             device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
             let vs = vs.expect("vertex shader");
@@ -324,22 +401,41 @@ impl LiquidGlassPass {
             device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
             let rasterizer = rasterizer.expect("rasterizer state");
 
-            Self {
+            Ok(Rc::new(Self {
                 vs,
                 ps,
                 cbuf,
                 sampler,
                 blend,
                 rasterizer,
-                backdrop_tex: None,
                 _not_send_sync: std::marker::PhantomData,
-            }
-        };
+            }))
+        }
+    }
+}
 
+impl LiquidGlassPass {
+    /// Creates a Liquid Glass pass sharing an already-initialized [`SharedLiquidGlassPipeline`].
+    pub fn from_shared(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        pipeline: Rc<SharedLiquidGlassPipeline>,
+    ) -> Self {
+        let mut this = Self {
+            pipeline,
+            backdrop_tex: None,
+            _not_send_sync: std::marker::PhantomData,
+        };
         // Pre-seed an ambient fallback strip so glass pills are never invisible before capture.
         let fallback = synthesize_fallback_bgra(64, 16);
         let _ = this.upload_backdrop(device, ctx, 64, 16, &fallback);
-        Ok(this)
+        this
+    }
+
+    /// Compiles the HLSL Liquid Glass shaders, initializes D3D11 state, and uploads a fallback texture.
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> WinResult<Self> {
+        let pipeline = SharedLiquidGlassPipeline::new(device)?;
+        Ok(Self::from_shared(device, ctx, pipeline))
     }
 
     /// Uploads raw top-down `BGRA8` desktop pixels into the D3D11 shader resource texture.
@@ -458,16 +554,16 @@ impl LiquidGlassPass {
                 MaxDepth: 1.0,
             };
             ctx.RSSetViewports(Some(&[vp]));
-            ctx.RSSetState(&self.rasterizer);
+            ctx.RSSetState(&self.pipeline.rasterizer);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+            ctx.OMSetBlendState(&self.pipeline.blend, None, 0xFFFF_FFFF);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
+            ctx.VSSetShader(&self.pipeline.vs, None);
+            ctx.PSSetShader(&self.pipeline.ps, None);
             ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
-            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.pipeline.sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.pipeline.cbuf.clone())]));
 
             let sx = width_px as f32 / canvas_w_pt.max(1.0);
             let sy = height_px as f32 / canvas_h_pt.max(1.0);
@@ -519,7 +615,13 @@ impl LiquidGlassPass {
 
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 if ctx
-                    .Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .Map(
+                        &self.pipeline.cbuf,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )
                     .is_ok()
                 {
                     std::ptr::copy_nonoverlapping(
@@ -527,7 +629,7 @@ impl LiquidGlassPass {
                         mapped.pData.cast::<GlassConstants>(),
                         1,
                     );
-                    ctx.Unmap(&self.cbuf, 0);
+                    ctx.Unmap(&self.pipeline.cbuf, 0);
                     ctx.RSSetScissorRects(Some(&[scissor]));
                     ctx.Draw(3, 0);
                 }
@@ -705,36 +807,27 @@ mod tests {
         assert!(LIQUID_GLASS_HLSL.contains("backdropTex.SampleLevel("));
         assert!(LIQUID_GLASS_HLSL.contains("smoothstep(0.08,"));
 
-        let mut blob: Option<ID3DBlob> = None;
-        let mut err: Option<ID3DBlob> = None;
-        // SAFETY: Compiling embedded ASCII HLSL source via `d3dcompiler_47.dll` and inspecting
-        // any warning/error diagnostics blob.
-        unsafe {
-            D3DCompile(
-                LIQUID_GLASS_HLSL.as_ptr().cast::<c_void>(),
-                LIQUID_GLASS_HLSL.len(),
-                PCSTR::null(),
-                None,
-                None,
-                PCSTR(b"ps_main\0".as_ptr()),
-                PCSTR(b"ps_5_0\0".as_ptr()),
-                0,
-                0,
-                &mut blob,
-                Some(&mut err),
-            )
-            .expect("ps_main must compile");
-            if let Some(err_blob) = err {
-                let msg_bytes = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer().cast::<u8>(),
-                    err_blob.GetBufferSize(),
-                );
-                let msg = String::from_utf8_lossy(msg_bytes);
-                assert!(
-                    msg.trim().is_empty(),
-                    "expected zero FXC warnings for ps_main, got: {msg}"
-                );
-            }
-        }
+        let (ps_bytes, msg) =
+            compile_hlsl_dynamic_raw(b"ps_main\0", b"ps_5_0\0").expect("ps_main must compile");
+        assert!(!ps_bytes.is_empty());
+        assert!(
+            msg.trim().is_empty(),
+            "expected zero FXC warnings for ps_main, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn d3dcompiler_is_unloaded_after_compilation() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let _ = cached_shader_bytecode().expect("shader bytecode must compile and cache");
+        let (bytes, _) =
+            compile_hlsl_dynamic_raw(b"vs_main\0", b"vs_5_0\0").expect("vs_main must compile");
+        assert!(!bytes.is_empty());
+        // SAFETY: Querying whether `d3dcompiler_47.dll` remains mapped in the current process.
+        let loaded = unsafe { GetModuleHandleW(w!("d3dcompiler_47.dll")) };
+        assert!(
+            loaded.is_err(),
+            "d3dcompiler_47.dll must be unloaded after HLSL compilation finishes"
+        );
     }
 }

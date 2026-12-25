@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use kanso_core::RgbaColor;
 use kanso_ui::layout::compute_layout;
-use kanso_ui::renderer::{D2dOverlayRenderer, RendererFault, is_device_lost};
+use kanso_ui::renderer::{D2dOverlayRenderer, RendererFault, SharedGpuContext, is_device_lost};
 use kanso_ui::window::{OverlayEvent, OverlayWindow, SingleInstanceGuard};
 use kanso_ui::{Align, DrawCmd, GlassAppearance, Insets, Rect, Spring, TextStyle, UiNode};
 use windows::Win32::Foundation::{
@@ -475,4 +475,84 @@ fn issue_20_explorer_restart_taskbar_created_message_emits_overlay_event() {
             .any(|e| matches!(e, OverlayEvent::TaskbarCreated)),
         "OverlayWindow must emit OverlayEvent::TaskbarCreated on Explorer restart, got {events:?}"
     );
+}
+
+#[test]
+fn issue_132_shared_gpu_context_multi_window_trim_prune_and_coordinated_recovery() {
+    use std::collections::HashSet;
+
+    let _guard = GPU_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = SharedGpuContext::new().expect("SharedGpuContext init");
+    let gen0 = shared.generation();
+
+    let win_bar =
+        OverlayWindow::new_secondary("Kanso Shared Bar", -32000, -32000, 320, 64, 1.0, true)
+            .expect("bar hwnd");
+    let win_studio =
+        OverlayWindow::new_secondary("Kanso Shared Studio", -32000, -32000, 320, 240, 1.0, true)
+            .expect("studio hwnd");
+
+    let mut r_bar =
+        D2dOverlayRenderer::new_with_shared(shared.clone(), win_bar.hwnd(), 320, 64, 1.0, true)
+            .expect("bar renderer");
+    let mut r_studio =
+        D2dOverlayRenderer::new_with_shared(shared.clone(), win_studio.hwnd(), 320, 240, 1.0, false)
+            .expect("studio renderer");
+
+    assert!(r_bar.has_liquid_glass());
+    assert!(
+        !r_studio.has_liquid_glass(),
+        "Studio renderer must skip LiquidGlassPass allocation"
+    );
+    assert_eq!(shared.generation(), gen0);
+
+    let icon = vec![180u8; 8 * 8 * 4];
+    r_bar.upload_icon_rgba("keep".to_owned(), 8, &icon);
+    r_bar.upload_icon_rgba("closed".to_owned(), 8, &icon);
+    assert!(r_bar.has_icon("keep"));
+    assert!(r_bar.has_icon("closed"));
+
+    let mut live = HashSet::new();
+    live.insert("keep");
+    r_bar.prune_inactive_icons(&live);
+    assert!(r_bar.has_icon("keep"));
+    assert!(
+        !r_bar.has_icon("closed"),
+        "closed app icon must be pruned from cache and recovery store"
+    );
+
+    let cmds = vec![DrawCmd::FillRoundedRect {
+        rect: Rect::new(4.0, 4.0, 64.0, 32.0),
+        radius: 6.0,
+        color: RgbaColor::rgb(40, 80, 160),
+    }];
+    r_bar.render(&cmds, 320.0, 64.0).expect("bar render");
+    r_studio.render(&cmds, 320.0, 240.0).expect("studio render");
+
+    // Device loss on bar rebuilds the shared context once; studio rebinds without recreating it again.
+    r_bar.inject_fault(RendererFault::Present(DXGI_ERROR_DEVICE_REMOVED));
+    r_bar
+        .render(&cmds, 320.0, 64.0)
+        .expect("bar recovers shared device");
+    let gen1 = shared.generation();
+    assert_eq!(gen1, gen0 + 1);
+    assert!(r_bar.has_icon("keep"));
+    assert!(!r_bar.has_icon("closed"));
+
+    r_studio
+        .render(&cmds, 320.0, 240.0)
+        .expect("studio rebinds to already-recovered shared device");
+    assert_eq!(
+        shared.generation(),
+        gen1,
+        "sibling renderer must reuse recovered shared device without a second rebuild"
+    );
+
+    // Dropping studio and trimming shared context keeps bar healthy.
+    drop(r_studio);
+    drop(win_studio);
+    shared.trim();
+    r_bar
+        .render(&cmds, 320.0, 64.0)
+        .expect("bar remains healthy after sibling drop and DXGI Trim");
 }

@@ -17,7 +17,7 @@ use kanso_notch::{
 use kanso_taskbar::{BarPosition, ReplacementTaskbarConfig};
 use kanso_ui::Spring;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
     DesktopStripCapturer, MasterAudioState, MonitorGeometry, SystemMetricsSnapshot, shell,
@@ -64,6 +64,7 @@ impl NotchHost {
     }
 
     pub(crate) fn new(
+        shared_gpu: SharedGpuContext,
         cfg: &NotchConfig,
         bar_cfg: &ReplacementTaskbarConfig,
         monitor: MonitorGeometry,
@@ -79,8 +80,15 @@ impl NotchHost {
             bar_cfg.hide_in_screenshots,
         )
         .ok()?;
-        let renderer =
-            D2dOverlayRenderer::new(window.hwnd(), w as u32, h as u32, monitor.scale).ok()?;
+        let renderer = D2dOverlayRenderer::new_with_shared(
+            shared_gpu,
+            window.hwnd(),
+            w as u32,
+            h as u32,
+            monitor.scale,
+            true,
+        )
+        .ok()?;
         let init_mode = if !cfg.enabled || bar_cfg.position == BarPosition::Top {
             NotchMode::Hidden
         } else if cfg.auto_hide {
@@ -133,6 +141,7 @@ impl NotchHost {
             || bar_cfg.position == BarPosition::Top
         {
             self.has_glass_backdrop = false;
+            self.backdrop_scratch = Vec::new();
             return;
         }
         let need_hide = !bar_cfg.hide_in_screenshots;
@@ -307,8 +316,10 @@ impl NotchHost {
                 let _ = self.input.reset_pointer_state();
                 self.window.set_interactive_regions(Vec::new(), &[], false);
                 self.window.set_visible(false);
+                self.backdrop_scratch = Vec::new();
                 self.dirty = false;
                 self.repaint_dirty = false;
+                self.renderer.trim();
                 return false;
             }
             self.window.set_visible(true);

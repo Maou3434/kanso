@@ -44,7 +44,7 @@ use kanso_taskbar::{
 };
 use kanso_ui::Spring;
 use kanso_ui::layout::compute_layout_with_measure;
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::{AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow};
 #[cfg(test)]
 use kanso_win32::MonitorGeometry;
@@ -321,15 +321,30 @@ fn main() {
         }
     };
 
-    let mut renderer =
-        match D2dOverlayRenderer::new(window.hwnd(), w_px as u32, h_px as u32, monitor.scale) {
-            Ok(r) => r,
-            Err(_) => {
-                shell::restore_native_taskbar_if_modified();
-                shell::mark_process_clean_exit();
-                return;
-            }
-        };
+    let shared_gpu = match SharedGpuContext::new() {
+        Ok(ctx) => ctx,
+        Err(_) => {
+            shell::restore_native_taskbar_if_modified();
+            shell::mark_process_clean_exit();
+            return;
+        }
+    };
+
+    let mut renderer = match D2dOverlayRenderer::new_with_shared(
+        shared_gpu.clone(),
+        window.hwnd(),
+        w_px as u32,
+        h_px as u32,
+        monitor.scale,
+        true,
+    ) {
+        Ok(r) => r,
+        Err(_) => {
+            shell::restore_native_taskbar_if_modified();
+            shell::mark_process_clean_exit();
+            return;
+        }
+    };
 
     let entries_for_hook = shared_entries.clone();
     hotkeys::start_win_number_hook(hotkeys_enabled.clone(), move |hk| {
@@ -347,7 +362,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let (media_cmd_tx, media_cmd_rx) = mpsc::channel::<MediaCommand>();
     let hwnd_raw = window.hwnd_raw();
-    let mut notch = NotchHost::new(&notch_cfg, &cfg, monitor);
+    let mut notch = NotchHost::new(shared_gpu.clone(), &notch_cfg, &cfg, monitor);
 
     let mut excluded_hwnds = vec![hwnd_raw];
     if let Some(ref n) = notch {
@@ -480,6 +495,9 @@ fn main() {
     let mut last_frame_time = loop_started;
     let mut uploaded_backdrop_gen = 0u64;
     let mut uploaded_notch_backdrop_gen = 0u64;
+    let mut last_bar_recovery_count = renderer.recovery_count();
+    let mut last_notch_recovery_count = notch.as_ref().map_or(0, |n| n.renderer.recovery_count());
+    let mut idle_trimmed = false;
     let mut dirty = true;
     let mut repaint_dirty = false;
     let mut settings_dirty = false;
@@ -487,7 +505,7 @@ fn main() {
     let mut animating = reveal_spring.is_animating();
     let mut notch_animating = false;
     let mut studio: Option<StudioHost> = if open_studio_now {
-        StudioHost::open(&cfg, monitor)
+        StudioHost::open(shared_gpu.clone(), &cfg, monitor)
     } else {
         None
     };
@@ -543,9 +561,16 @@ fn main() {
         {
             window.poll_events()
         } else {
+            if !idle_trimmed {
+                shared_gpu.trim();
+                idle_trimmed = true;
+            }
             let timeout = if notch_needs_timer { Some(33) } else { None };
             window.wait_for_events(timeout)
         };
+        if dirty || repaint_dirty || animating || notch_animating {
+            idle_trimmed = false;
+        }
 
         let now = Instant::now();
         let raw_dt_sec = now.duration_since(last_frame_time).as_secs_f32();
@@ -562,6 +587,9 @@ fn main() {
                     } else {
                         entries = next;
                         pending_entries = None;
+                        let live_keys: std::collections::HashSet<&str> =
+                            entries.iter().map(|e| e.icon_key.as_str()).collect();
+                        renderer.prune_inactive_icons(&live_keys);
                         dirty = true;
                     }
                 }
@@ -647,12 +675,14 @@ fn main() {
                 WorkerMsg::ToggleQuickSearch => {
                     if search_host.is_some() {
                         search_host = None;
+                        shared_gpu.trim();
                     } else {
                         if shutdown_guard.search_service.is_none() {
                             shutdown_guard.search_service =
                                 Some(SearchIndexService::start(hwnd_raw, tx.clone()));
                         }
                         search_host = SearchHost::open(
+                            shared_gpu.clone(),
                             &cfg,
                             shell::primary_monitor_geometry(),
                             search_status.clone(),
@@ -704,26 +734,33 @@ fn main() {
             }
         }
 
-        // Upload new backdrop pixels into D3D11 if generation advanced (repaint-only, no layout rebuild!).
+        // Upload new backdrop pixels into D3D11 if generation advanced (or device recovered!).
+        let bar_rec = renderer.recovery_count();
+        let bar_recovered = bar_rec != last_bar_recovery_count;
         if let Ok(bd) = shared_backdrop.lock()
-            && bd.generation != uploaded_backdrop_gen
+            && (bar_recovered || bd.generation != uploaded_backdrop_gen)
             && bd.width > 0
             && bd.height > 0
         {
             renderer.upload_backdrop_bgra(bd.width, bd.height, &bd.bgra);
             uploaded_backdrop_gen = bd.generation;
+            last_bar_recovery_count = bar_rec;
             repaint_dirty = true;
         }
-        if let Some(ref mut n) = notch
-            && let Ok(nbd) = shared_notch_backdrop.lock()
-            && nbd.generation != uploaded_notch_backdrop_gen
-            && nbd.width > 0
-            && nbd.height > 0
-        {
-            n.renderer
-                .upload_backdrop_bgra(nbd.width, nbd.height, &nbd.bgra);
-            uploaded_notch_backdrop_gen = nbd.generation;
-            n.repaint_dirty = true;
+        if let Some(ref mut n) = notch {
+            let notch_rec = n.renderer.recovery_count();
+            let notch_recovered = notch_rec != last_notch_recovery_count;
+            if let Ok(nbd) = shared_notch_backdrop.lock()
+                && (notch_recovered || nbd.generation != uploaded_notch_backdrop_gen)
+                && nbd.width > 0
+                && nbd.height > 0
+            {
+                n.renderer
+                    .upload_backdrop_bgra(nbd.width, nbd.height, &nbd.bgra);
+                uploaded_notch_backdrop_gen = nbd.generation;
+                last_notch_recovery_count = notch_rec;
+                n.repaint_dirty = true;
+            }
         }
 
         for ev in events {
@@ -743,6 +780,7 @@ fn main() {
                         &shared_order,
                         &shared_entries,
                         &hold_open_count,
+                        &shared_gpu,
                         &mut studio,
                         &mut search_host,
                         &mut shutdown_guard.search_service,
@@ -802,6 +840,7 @@ fn main() {
                         &shared_order,
                         &shared_entries,
                         &hold_open_count,
+                        &shared_gpu,
                         &mut studio,
                         &mut search_host,
                         &mut shutdown_guard.search_service,
@@ -832,6 +871,7 @@ fn main() {
                         &shared_order,
                         &shared_entries,
                         &hold_open_count,
+                        &shared_gpu,
                         &mut studio,
                         &mut search_host,
                         &mut shutdown_guard.search_service,
@@ -850,6 +890,7 @@ fn main() {
                         &shared_order,
                         &shared_entries,
                         &hold_open_count,
+                        &shared_gpu,
                         &mut studio,
                         &mut search_host,
                         &mut shutdown_guard.search_service,
@@ -868,6 +909,7 @@ fn main() {
                         &shared_order,
                         &shared_entries,
                         &hold_open_count,
+                        &shared_gpu,
                         &mut studio,
                         &mut search_host,
                         &mut shutdown_guard.search_service,
@@ -971,7 +1013,11 @@ fn main() {
                             if let Some(ref st) = studio {
                                 st.window.focus();
                             } else {
-                                studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
+                                studio = StudioHost::open(
+                                    shared_gpu.clone(),
+                                    &cfg,
+                                    shell::primary_monitor_geometry(),
+                                );
                             }
                         }
                         Some(CMD_TRAY_RESTORE_QUIT) => break 'main_loop,
@@ -982,7 +1028,11 @@ fn main() {
                     if let Some(ref st) = studio {
                         st.window.focus();
                     } else {
-                        studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
+                        studio = StudioHost::open(
+                            shared_gpu.clone(),
+                            &cfg,
+                            shell::primary_monitor_geometry(),
+                        );
                     }
                 }
                 OverlayEvent::PasteText(_) => {}
@@ -1106,7 +1156,9 @@ fn main() {
                 st.state.active_tab = StudioTab::Notch;
                 st.dirty = true;
                 st.window.focus();
-            } else if let Some(mut st) = StudioHost::open(&cfg, shell::primary_monitor_geometry()) {
+            } else if let Some(mut st) =
+                StudioHost::open(shared_gpu.clone(), &cfg, shell::primary_monitor_geometry())
+            {
                 st.state.active_tab = StudioTab::Notch;
                 st.dirty = true;
                 studio = Some(st);
@@ -1240,6 +1292,7 @@ fn main() {
         }
         if close_studio_now {
             studio = None;
+            shared_gpu.trim();
         }
 
         // Process on-demand Liquid Glass Quick Search overlay events and drop to 0 MB on dismiss.
@@ -1318,6 +1371,7 @@ fn main() {
         }
         if close_search_now {
             search_host = None;
+            shared_gpu.trim();
         }
 
         let now_ms = loop_started.elapsed().as_millis() as u64;
@@ -1448,6 +1502,7 @@ fn apply_bar_commands(
     shared_order: &Arc<Mutex<Vec<String>>>,
     shared_entries: &Arc<Mutex<Vec<TaskbarEntry>>>,
     hold_open_count: &Arc<AtomicUsize>,
+    shared_gpu: &SharedGpuContext,
     studio: &mut Option<StudioHost>,
     search_host: &mut Option<SearchHost>,
     search_service: &mut Option<SearchIndexService>,
@@ -1494,6 +1549,7 @@ fn apply_bar_commands(
                                 Some(SearchIndexService::start(hwnd_raw, worker_tx.clone()));
                         }
                         *search_host = SearchHost::open(
+                            shared_gpu.clone(),
                             cfg,
                             shell::primary_monitor_geometry(),
                             search_status.clone(),
@@ -1510,7 +1566,11 @@ fn apply_bar_commands(
                 if let Some(st) = studio.as_ref() {
                     st.window.focus();
                 } else {
-                    *studio = StudioHost::open(cfg, shell::primary_monitor_geometry());
+                    *studio = StudioHost::open(
+                        shared_gpu.clone(),
+                        cfg,
+                        shell::primary_monitor_geometry(),
+                    );
                 }
             }
             TaskbarCommand::ShowDesktop => actions::show_desktop(),
