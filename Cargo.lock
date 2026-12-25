@@ -176,6 +176,7 @@ version = "0.3.0"
 dependencies = [
  "kanso-core",
  "taffy",
+ "thiserror",
  "windows",
  "windows-numerics",
 ]
