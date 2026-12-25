@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kanso_core::RgbaColor;
 use kanso_indexer::{
-    FileIndex, MmapSnapshotView, SearchMode, SearchSession, SortOrder, save_snapshot,
+    FileIndex, MmapSnapshotView, SearchMode, SearchSession, SortOrder, load_snapshot_mmap,
+    save_snapshot,
 };
 use kanso_taskbar::{load_custom_order_from_paths, sample_taskbar_entries};
 use kanso_ui::layout::compute_layout;
 use kanso_ui::{Align, TextStyle, UiNode};
-use kanso_win32::{ResourceTimer, sample_process_resources};
+use kanso_win32::{ResourceTimer, crawl_directory_compact_cancellable, sample_process_resources};
 
 /// Serializes budget tests so process-wide `private_delta_bytes` measurements are never
 /// perturbed by concurrent allocations from sibling tests in the same test binary.
@@ -43,13 +44,19 @@ impl Drop for TempDirGuard {
 #[test]
 fn indexer_soa_ram_and_snapshot_storage_stay_within_budget() {
     let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let index = FileIndex::generate_synthetic(25_000);
+    let mut index = FileIndex::generate_synthetic(25_000);
+    index.shrink_to_fit();
     let bd = index.memory_breakdown();
     assert_eq!(bd.entry_count, 25_000);
     assert!(
-        bd.bytes_per_entry <= 120.0,
-        "SoA RAM budget exceeded: {:.2} B/entry > 120.0",
+        bd.bytes_per_entry <= 100.0,
+        "SoA RAM budget exceeded: {:.2} B/entry > 100.0",
         bd.bytes_per_entry
+    );
+    let spare = index.spare_capacity_ratio();
+    assert!(
+        spare <= 1.05,
+        "SoA spare capacity ratio budget exceeded: {spare:.3}x > 1.05x"
     );
 
     let dir = TempDirGuard::new("kanso_budget_snap");
@@ -58,13 +65,52 @@ fn indexer_soa_ram_and_snapshot_storage_stay_within_budget() {
     let bytes = save_snapshot(&index, &snap).expect("save_snapshot");
     let disk_bpe = bytes as f64 / index.len() as f64;
     assert!(
-        disk_bpe <= 110.0,
-        "snapshot storage budget exceeded: {:.2} B/entry > 110.0",
+        disk_bpe <= 95.0,
+        "snapshot storage budget exceeded: {:.2} B/entry > 95.0",
         disk_bpe
     );
 
     let view = MmapSnapshotView::open(&snap).expect("MmapSnapshotView::open");
     assert_eq!(view.entry_count, 25_000);
+}
+
+#[test]
+fn compact_crawl_and_stream_hydrate_stay_within_budget() {
+    let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDirGuard::new("kanso_budget_compact_crawl");
+    let root = dir.path().join("tree");
+    for d in 0..8 {
+        let sub = root.join(format!("pkg_{d:02}"));
+        fs::create_dir_all(&sub).expect("create fixture subdir");
+        for f in 0..50 {
+            fs::write(
+                sub.join(format!("module_{d:02}_{f:02}.rs")),
+                b"fn ok() {}\n",
+            )
+            .expect("write fixture file");
+        }
+    }
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let compact =
+        crawl_directory_compact_cancellable(&root, 2, &cancel, &[]).expect("compact crawl");
+    assert!(compact.entries.len() >= 400);
+    let crawl_bpe = compact.heap_bytes() as f64 / compact.entries.len() as f64;
+    assert!(
+        crawl_bpe <= 80.0,
+        "compact crawl intermediate RAM budget exceeded: {crawl_bpe:.2} B/entry > 80.0"
+    );
+
+    let index = FileIndex::generate_synthetic(10_000);
+    let snap = dir.path().join("stream_hydrate.bin");
+    save_snapshot(&index, &snap).expect("save_snapshot");
+    let hydrated = load_snapshot_mmap(&snap).expect("load_snapshot_mmap");
+    assert_eq!(hydrated.len(), 10_000);
+    let spare = hydrated.spare_capacity_ratio();
+    assert!(
+        spare <= 1.05,
+        "stream-hydrated spare capacity ratio exceeded: {spare:.3}x > 1.05x"
+    );
 }
 
 #[test]

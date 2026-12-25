@@ -10,14 +10,15 @@
 //!   and release binary sizes on disk.
 //! - Resource Budgets (`--check-budgets`): deterministic pass/fail regression gates.
 //! - JSON Report Schema (`--json PATH`): versioned typed structs serialized via `serde_json`
-//!   (`schema_version = 2`; includes `environment` metadata, `LatencyStats` with warm-up/samples/
-//!   p50/p95/p99/stddev, and a reproducible `real_fs_workload` crawl+query benchmark. GPU metrics
-//!   emit `null` when `--skip-gpu` is set, and missing release binaries emit `null` in
-//!   `storage.release_binaries_bytes`).
+//!   (`schema_version = 3`; includes `environment` metadata, `LatencyStats` with warm-up/samples/
+//!   p50/p95/p99/stddev, `process_standard_table`, and a reproducible `real_fs_workload` crawl+query
+//!   benchmark. GPU metrics emit `null` when `--skip-gpu` is set, and missing release binaries emit
+//!   `null` in `storage.release_binaries_bytes`).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,12 +34,13 @@ use kanso_taskbar::{
     load_custom_order_from_paths, merge_taskbar_entries, sample_taskbar_entries,
 };
 use kanso_ui::layout::compute_layout;
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, SharedGpuContext};
 use kanso_ui::window::{AppWindow, OverlayWindow};
 use kanso_ui::{Align, GlassAppearance, Insets, Spring, TextStyle, UiNode};
 use kanso_win32::{
-    CpuMemMeasurement, DesktopWindow, DirectoryWatcher, PinnedShortcut, ResourceTimer,
-    downsample_rgba_box, is_process_elevated, logical_cpu_count, sample_process_resources,
+    CpuMemMeasurement, DEFAULT_WATCHER_BUFFER_BYTES, DesktopWindow, MultiDirectoryWatcher,
+    PinnedShortcut, ResourceTimer, crawl_directory_compact_cancellable, downsample_rgba_box,
+    is_process_elevated, logical_cpu_count, sample_process_resources, trim_process_working_set,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,7 +449,17 @@ fn build_bench_studio_tree(tab_idx: usize, width_pt: f32, height_pt: f32) -> UiN
         .child(content)
 }
 
-const REPORT_SCHEMA_VERSION: u32 = 2;
+const REPORT_SCHEMA_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ProcessStandardRow {
+    subsystem: String,
+    private_mb: Option<f64>,
+    working_set_mb: Option<f64>,
+    metric: String,
+    budget: String,
+    status: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct EnvironmentInfo {
@@ -496,6 +508,7 @@ struct BenchReport {
     storage: StorageReport,
     budgets_all_passed: bool,
     budgets: Vec<BudgetCheckReport>,
+    process_standard_table: Vec<ProcessStandardRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -517,12 +530,19 @@ struct CpuAndLatencyReport {
 struct RamReport {
     gpu_has_liquid_glass: Option<bool>,
     gpu_overlay_private_delta_mb: Option<f64>,
+    gpu_shared_extra_window_delta_mb: Option<f64>,
+    gpu_after_trim_private_mb: Option<f64>,
     gpu_studio_private_delta_mb: Option<f64>,
     gpu_studio_reclaimed_mb: Option<f64>,
     studio_post_drop_residual_mb: Option<f64>,
     soa_entries: usize,
     soa_total_mb: f64,
     soa_bytes_per_entry: f64,
+    soa_spare_capacity_ratio: f64,
+    snapshot_hydrate_peak_delta_mb: f64,
+    snapshot_hydrate_peak_ratio: f64,
+    crawl_intermediate_bytes_per_entry: f64,
+    multi_watcher_private_delta_mb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -743,9 +763,14 @@ fn main() {
     // 2. GPU & Window RAM Lifecycle Benchmark
     // -------------------------------------------------------------------------
     let mut gpu_overlay_priv_delta_mb = 0.0f64;
+    let mut gpu_overlay_ws_mb = 0.0f64;
+    let mut gpu_shared_extra_window_delta_mb = 0.0f64;
+    let mut gpu_shared_extra_ws_mb = 0.0f64;
+    let mut gpu_after_trim_private_mb = 0.0f64;
     let mut gpu_frame_p50_ms = 0.0f64;
     let mut gpu_frame_stats: Option<LatencyStats> = None;
     let mut gpu_studio_priv_delta_mb = 0.0f64;
+    let mut gpu_studio_ws_mb = 0.0f64;
     let mut gpu_studio_reclaimed_mb = 0.0f64;
     let mut studio_post_drop_residual_mb = 0.0f64;
     let mut gpu_has_liquid_glass = false;
@@ -754,15 +779,23 @@ fn main() {
 
     if !args.skip_gpu {
         println!(
-            "\n[2/5 GPU & Window RAM Lifecycle (D3D11 + Direct2D + DirectComposition + HLSL)]"
+            "\n[2/5 GPU & Window RAM Lifecycle (Shared D3D11 + Direct2D + DirectComposition + HLSL)]"
         );
+        let shared_gpu = SharedGpuContext::new().expect("create SharedGpuContext");
         let ov_init_t = ResourceTimer::start();
         let ov_win =
             OverlayWindow::new("Kanso Bench Overlay", -32000, -32000, 1920, 104, 1.0, true)
                 .expect("create offscreen OverlayWindow");
         ov_win.set_visible(false);
-        let mut renderer =
-            D2dOverlayRenderer::new(ov_win.hwnd(), 1920, 104, 1.0).expect("create renderer");
+        let mut renderer = D2dOverlayRenderer::new_with_shared(
+            shared_gpu.clone(),
+            ov_win.hwnd(),
+            1920,
+            104,
+            1.0,
+            true,
+        )
+        .expect("create renderer");
         let ov_init_m = ov_init_t.finish();
         gpu_has_liquid_glass = renderer.has_liquid_glass();
         gpu_adapter = renderer.adapter_name();
@@ -775,7 +808,8 @@ fn main() {
             "hardware_d3d11".to_owned()
         };
         gpu_overlay_priv_delta_mb = mb_i64(ov_init_m.private_delta_bytes);
-        print_cpu_mem("overlay+D3D11/HLSL init", ov_init_m);
+        gpu_overlay_ws_mb = mb(ov_init_m.rss_after_bytes);
+        print_cpu_mem("overlay+shared D3D11/HLSL init", ov_init_m);
         println!(
             "  GPU adapter: {} ({gpu_backend}) | HLSL LiquidGlassPass active: {gpu_has_liquid_glass}",
             gpu_adapter.as_deref().unwrap_or("unknown")
@@ -825,20 +859,104 @@ fn main() {
             render_m.cpu_pct_machine,
             mb(render_m.peak_rss_bytes)
         );
-        drop(renderer);
-        drop(ov_win);
+
+        // Measure incremental cost of Notch + Quick Search + Studio sharing the SAME SharedGpuContext
+        let before_extra = sample_process_resources();
+        {
+            let notch_win =
+                OverlayWindow::new("Kanso Bench Notch", -32000, -32000, 380, 72, 1.0, true)
+                    .expect("create offscreen Notch OverlayWindow");
+            notch_win.set_visible(false);
+            let mut notch_ren = D2dOverlayRenderer::new_with_shared(
+                shared_gpu.clone(),
+                notch_win.hwnd(),
+                380,
+                72,
+                1.0,
+                true,
+            )
+            .expect("create notch renderer");
+            let notch_cmds =
+                compute_layout(&build_bench_studio_tree(0, 380.0, 72.0), 380.0, 72.0).commands;
+            notch_ren
+                .render(&notch_cmds, 380.0, 72.0)
+                .expect("render notch frame");
+
+            let search_win =
+                OverlayWindow::new("Kanso Bench Search", -32000, -32000, 680, 440, 1.0, true)
+                    .expect("create offscreen Search OverlayWindow");
+            search_win.set_visible(false);
+            let mut search_ren = D2dOverlayRenderer::new_with_shared(
+                shared_gpu.clone(),
+                search_win.hwnd(),
+                680,
+                440,
+                1.0,
+                true,
+            )
+            .expect("create search renderer");
+            let search_cmds =
+                compute_layout(&build_bench_studio_tree(0, 680.0, 440.0), 680.0, 440.0).commands;
+            search_ren
+                .render(&search_cmds, 680.0, 440.0)
+                .expect("render search frame");
+
+            let st_win = AppWindow::new("Kanso Bench Studio Shared", 940.0, 640.0, 1.0, true)
+                .expect("create Studio AppWindow host");
+            let mut st_ren = D2dOverlayRenderer::new_with_shared(
+                shared_gpu.clone(),
+                st_win.hwnd(),
+                940,
+                640,
+                1.0,
+                false,
+            )
+            .expect("create studio shared renderer");
+            let st_cmds =
+                compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
+            st_ren
+                .render(&st_cmds, 940.0, 640.0)
+                .expect("render studio shared frame");
+
+            let with_extra = sample_process_resources();
+            gpu_shared_extra_window_delta_mb =
+                mb_i64(with_extra.private_bytes as i64 - before_extra.private_bytes as i64);
+            gpu_shared_extra_ws_mb = mb(with_extra.working_set_bytes);
+            drop(st_ren);
+            drop(st_win);
+            drop(search_ren);
+            drop(search_win);
+            drop(notch_ren);
+            drop(notch_win);
+        }
+        shared_gpu.trim();
+        trim_process_working_set();
+        let after_trim = sample_process_resources();
+        gpu_after_trim_private_mb = mb(after_trim.private_bytes);
+        println!(
+            "  +3 shared windows (Notch+Search+Studio) dPriv={:+.2} MB | WS={:.2} MB | after trim priv={:.2} MB",
+            gpu_shared_extra_window_delta_mb, gpu_shared_extra_ws_mb, gpu_after_trim_private_mb
+        );
 
         // Simulate on-demand Studio GPU window open + close memory reclamation across 3 cycles
         let mut st_open_deltas = Vec::with_capacity(3);
+        let mut st_ws_after = Vec::with_capacity(3);
         let mut st_post_deltas = Vec::with_capacity(3);
         let mut st_reclaimed = Vec::with_capacity(3);
         for _ in 0..3 {
             let before_studio = sample_process_resources();
-            let open_delta_mb = {
+            let (open_delta_mb, open_ws_mb) = {
                 let st_win = AppWindow::new("Kanso Bench Studio", 940.0, 640.0, 1.0, true)
                     .expect("create Studio AppWindow host");
-                let mut st_ren =
-                    D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
+                let mut st_ren = D2dOverlayRenderer::new_with_shared(
+                    shared_gpu.clone(),
+                    st_win.hwnd(),
+                    940,
+                    640,
+                    1.0,
+                    false,
+                )
+                .expect("studio renderer");
                 let st_cmds =
                     compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0)
                         .commands;
@@ -846,22 +964,32 @@ fn main() {
                     .render(&st_cmds, 940.0, 640.0)
                     .expect("studio render");
                 let during_studio = sample_process_resources();
-                mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64)
+                (
+                    mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64),
+                    mb(during_studio.working_set_bytes),
+                )
             };
+            shared_gpu.trim();
+            trim_process_working_set();
             let after_studio = sample_process_resources();
             let post_delta_mb =
                 mb_i64(after_studio.private_bytes as i64 - before_studio.private_bytes as i64);
             st_open_deltas.push(open_delta_mb);
+            st_ws_after.push(open_ws_mb);
             st_post_deltas.push(post_delta_mb);
             st_reclaimed.push((open_delta_mb - post_delta_mb).max(0.0));
         }
         gpu_studio_priv_delta_mb = median_f64(&st_open_deltas);
+        gpu_studio_ws_mb = median_f64(&st_ws_after);
         studio_post_drop_residual_mb = median_f64(&st_post_deltas);
         gpu_studio_reclaimed_mb = median_f64(&st_reclaimed);
         println!(
-            "  studio_lifecycle (940x640 x3 med) open_dPriv={:+.2} MB | post_drop_dPriv={:+.2} MB | reclaimed={:.2} MB",
+            "  studio_lifecycle (940x640 shared x3 med) open_dPriv={:+.2} MB | post_drop_dPriv={:+.2} MB | reclaimed={:.2} MB",
             gpu_studio_priv_delta_mb, studio_post_drop_residual_mb, gpu_studio_reclaimed_mb
         );
+        drop(renderer);
+        drop(ov_win);
+        drop(shared_gpu);
     } else {
         println!("\n[2/5 GPU & Window RAM Lifecycle: SKIPPED via --skip-gpu]");
     }
@@ -872,20 +1000,23 @@ fn main() {
     let entry_target = args.mode.index_entries();
     println!("\n[3/5 File Indexer CPU, RAM & Query Benchmarks ({entry_target} entries)]");
     let gen_t = ResourceTimer::start();
-    let index = FileIndex::generate_synthetic(entry_target);
+    let mut index = FileIndex::generate_synthetic(entry_target);
+    index.shrink_to_fit();
     let gen_m = gen_t.finish();
     print_cpu_mem("generate_synthetic + SoA", gen_m);
 
     let bd = index.memory_breakdown();
+    let soa_spare_capacity_ratio = index.spare_capacity_ratio();
     println!(
-        "  SoA breakdown: entries={} dirs={} | hot={:.2} MB | cold={:.2} MB | orig={:.2} MB | total={:.2} MB ({:.2} B/entry)",
+        "  SoA breakdown: entries={} dirs={} | hot={:.2} MB | cold={:.2} MB | orig={:.2} MB | total={:.2} MB ({:.2} B/entry, spare={:.3}x)",
         bd.entry_count,
         bd.dir_count,
         mb(bd.hot_bytes as u64),
         mb(bd.cold_bytes as u64),
         mb(bd.orig_bytes as u64),
         mb(bd.total_bytes as u64),
-        bd.bytes_per_entry
+        bd.bytes_per_entry,
+        soa_spare_capacity_ratio
     );
 
     // Real parallel crawl over workspace `crates/` (resolved to an absolute path for `\\?\` Win32 APIs)
@@ -1002,6 +1133,13 @@ fn main() {
     let (fx_idx, _fx_info) =
         index_directory(&fixture_root, None).expect("index_directory on real-fs fixture");
     let fx_crawl_m = fx_crawl_t.finish();
+    let cancel_crawl = AtomicBool::new(false);
+    let compact_tree = crawl_directory_compact_cancellable(&fixture_root, 2, &cancel_crawl, &[])
+        .expect("compact crawl on real-fs fixture");
+    let crawl_intermediate_bytes_per_entry =
+        compact_tree.heap_bytes() as f64 / compact_tree.entries.len().max(1) as f64;
+    let compact_heap_mb = mb(compact_tree.heap_bytes() as u64);
+    drop(compact_tree);
     let fx_bd = fx_idx.memory_breakdown();
     let fx_warmup = 3usize;
     for _ in 0..fx_warmup {
@@ -1069,6 +1207,8 @@ fn main() {
     let hydrated = load_snapshot_mmap(&snap_path).expect("load_snapshot_mmap");
     assert_eq!(hydrated.len(), index.len());
     let hydrate_m = hydrate_t.finish();
+    let snapshot_hydrate_peak_delta_mb = mb_i64(hydrate_m.private_delta_bytes).max(0.0);
+    let snapshot_hydrate_peak_ratio = snapshot_hydrate_peak_delta_mb / mb(snap_bytes).max(0.01);
 
     println!(
         "  snapshot save: {:.2} MB ({:.2} B/entry) in {:.2} ms ({:.1} MB/s)",
@@ -1078,10 +1218,12 @@ fn main() {
         save_mb_s
     );
     println!(
-        "  mmap open (w1+x5 med): {:.3} ms | mmap+blake3 hydrate: {:.2} ms ({:.1} MB/s)",
+        "  mmap open (w1+x5 med): {:.3} ms | stream+blake3 hydrate: {:.2} ms ({:.1} MB/s, dPriv={:.2} MB, {:.2}x disk)",
         mmap_open_ms,
         hydrate_m.elapsed_ms,
-        mb(snap_bytes) / (hydrate_m.elapsed_ms / 1000.0).max(1e-6)
+        mb(snap_bytes) / (hydrate_m.elapsed_ms / 1000.0).max(1e-6),
+        snapshot_hydrate_peak_delta_mb,
+        snapshot_hydrate_peak_ratio
     );
 
     // Taskbar order storage
@@ -1096,18 +1238,24 @@ fn main() {
     let order_bytes = fs::metadata(&order_path).map(|m| m.len()).unwrap_or(0);
     println!("  taskbar_order.txt: {order_bytes} B on disk | round-trip={order_rt_us:.1} us");
 
-    // Live IOCP watcher idle CPU/RAM
-    let watch_dir = bench_tmp.join("watch");
-    fs::create_dir_all(&watch_dir).expect("mkdir watch");
+    // Live 4-root consolidated IOCP MultiDirectoryWatcher idle CPU/RAM
+    let mut watch_roots = Vec::with_capacity(4);
+    for i in 0..4 {
+        let wd = bench_tmp.join(format!("watch_{i}"));
+        fs::create_dir_all(&wd).expect("mkdir watch root");
+        watch_roots.push(wd);
+    }
     let (w_tx, w_rx) = mpsc::channel();
-    let mut watcher = DirectoryWatcher::start(watch_dir.clone(), w_tx).expect("DirectoryWatcher");
+    let mut watcher = MultiDirectoryWatcher::start(watch_roots, w_tx, DEFAULT_WATCHER_BUFFER_BYTES)
+        .expect("MultiDirectoryWatcher");
     let watch_ms = args.mode.watch_ms();
     let w_t = ResourceTimer::start();
     std::thread::sleep(Duration::from_millis(watch_ms));
     while w_rx.try_recv().is_ok() {}
     let w_m = w_t.finish();
+    let multi_watcher_private_delta_mb = mb_i64(w_m.private_delta_bytes).max(0.0);
     watcher.stop();
-    print_cpu_mem(&format!("IOCP watcher idle ({watch_ms}ms)"), w_m);
+    print_cpu_mem(&format!("4-root IOCP watcher idle ({watch_ms}ms)"), w_m);
 
     // Release binary sizes on disk
     let bin_names = [
@@ -1149,16 +1297,30 @@ fn main() {
         BudgetCheck {
             name: "soa_bytes_per_entry",
             actual: bd.bytes_per_entry,
-            limit: 120.0,
+            limit: 100.0,
             unit: "B/entry",
-            passed: bd.bytes_per_entry <= 120.0,
+            passed: bd.bytes_per_entry <= 100.0,
+        },
+        BudgetCheck {
+            name: "soa_spare_capacity_ratio",
+            actual: soa_spare_capacity_ratio,
+            limit: 1.05,
+            unit: "x",
+            passed: soa_spare_capacity_ratio <= 1.05,
         },
         BudgetCheck {
             name: "snapshot_disk_bytes_per_entry",
             actual: disk_bytes_per_entry,
-            limit: 110.0,
+            limit: 95.0,
             unit: "B/entry",
-            passed: disk_bytes_per_entry <= 110.0,
+            passed: disk_bytes_per_entry <= 95.0,
+        },
+        BudgetCheck {
+            name: "crawl_intermediate_bytes_per_entry",
+            actual: crawl_intermediate_bytes_per_entry,
+            limit: 80.0,
+            unit: "B/entry",
+            passed: crawl_intermediate_bytes_per_entry <= 80.0,
         },
         BudgetCheck {
             name: "mmap_open_ms",
@@ -1213,11 +1375,18 @@ fn main() {
             passed: gpu_overlay_priv_delta_mb <= 128.0,
         });
         budgets.push(BudgetCheck {
+            name: "gpu_shared_extra_window_delta_mb",
+            actual: gpu_shared_extra_window_delta_mb,
+            limit: 32.0,
+            unit: "MB",
+            passed: gpu_shared_extra_window_delta_mb <= 32.0,
+        });
+        budgets.push(BudgetCheck {
             name: "studio_open_private_delta_mb",
             actual: gpu_studio_priv_delta_mb,
-            limit: 128.0,
+            limit: 48.0,
             unit: "MB",
-            passed: gpu_studio_priv_delta_mb <= 128.0,
+            passed: gpu_studio_priv_delta_mb <= 48.0,
         });
         budgets.push(BudgetCheck {
             name: "studio_post_drop_residual_mb",
@@ -1236,6 +1405,164 @@ fn main() {
     }
     if let Some(check) = daemon_exe_size_budget(daemon_bytes, args.check_budgets) {
         budgets.push(check);
+    }
+
+    let process_standard_table = vec![
+        ProcessStandardRow {
+            subsystem: "Process baseline".to_owned(),
+            private_mb: Some(baseline_priv_mb),
+            working_set_mb: Some(mb(base_res.working_set_bytes)),
+            metric: format!(
+                "{} CPUs / {}",
+                cpus,
+                if is_debug { "debug" } else { "release" }
+            ),
+            budget: "<= 32.0 MB priv".to_owned(),
+            status: if baseline_priv_mb <= 32.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "Primary Taskbar GPU (shared)".to_owned(),
+            private_mb: (!args.skip_gpu).then_some(gpu_overlay_priv_delta_mb),
+            working_set_mb: (!args.skip_gpu).then_some(gpu_overlay_ws_mb),
+            metric: if args.skip_gpu {
+                "skipped".to_owned()
+            } else {
+                format!("p50={gpu_frame_p50_ms:.2} ms")
+            },
+            budget: "<= 128.0 MB dPriv".to_owned(),
+            status: if args.skip_gpu {
+                "SKIP"
+            } else if gpu_overlay_priv_delta_mb <= 128.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "+3 Shared Windows (Notch+Search+Studio)".to_owned(),
+            private_mb: (!args.skip_gpu).then_some(gpu_shared_extra_window_delta_mb),
+            working_set_mb: (!args.skip_gpu).then_some(gpu_shared_extra_ws_mb),
+            metric: if args.skip_gpu {
+                "skipped".to_owned()
+            } else {
+                format!("trim priv={gpu_after_trim_private_mb:.2} MB")
+            },
+            budget: "<= 32.0 MB dPriv".to_owned(),
+            status: if args.skip_gpu {
+                "SKIP"
+            } else if gpu_shared_extra_window_delta_mb <= 32.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "Studio open/close + trim residual".to_owned(),
+            private_mb: (!args.skip_gpu).then_some(studio_post_drop_residual_mb),
+            working_set_mb: (!args.skip_gpu).then_some(gpu_studio_ws_mb),
+            metric: if args.skip_gpu {
+                "skipped".to_owned()
+            } else {
+                format!("open={gpu_studio_priv_delta_mb:+.2} MB")
+            },
+            budget: "<= 48.0 / <= 16.0 MB".to_owned(),
+            status: if args.skip_gpu {
+                "SKIP"
+            } else if gpu_studio_priv_delta_mb <= 48.0 && studio_post_drop_residual_mb <= 16.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "FileIndex SoA (post-shrink)".to_owned(),
+            private_mb: Some(mb(bd.total_bytes as u64)),
+            working_set_mb: None,
+            metric: format!(
+                "{:.2} B/e, spare={soa_spare_capacity_ratio:.3}x",
+                bd.bytes_per_entry
+            ),
+            budget: "<= 100 B/e, <= 1.05x".to_owned(),
+            status: if bd.bytes_per_entry <= 100.0 && soa_spare_capacity_ratio <= 1.05 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "Compact FS Crawl intermediate".to_owned(),
+            private_mb: Some(compact_heap_mb),
+            working_set_mb: None,
+            metric: format!("{crawl_intermediate_bytes_per_entry:.2} B/entry"),
+            budget: "<= 80.0 B/entry".to_owned(),
+            status: if crawl_intermediate_bytes_per_entry <= 80.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "KIDX v3 Snapshot (disk + stream hydrate)".to_owned(),
+            private_mb: Some(snapshot_hydrate_peak_delta_mb),
+            working_set_mb: None,
+            metric: format!(
+                "{disk_bytes_per_entry:.2} B/e, {snapshot_hydrate_peak_ratio:.2}x disk"
+            ),
+            budget: "<= 95.0 B/entry disk".to_owned(),
+            status: if disk_bytes_per_entry <= 95.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+        ProcessStandardRow {
+            subsystem: "MultiDirectoryWatcher (4 roots, 1 IOCP)".to_owned(),
+            private_mb: Some(multi_watcher_private_delta_mb),
+            working_set_mb: Some(mb(w_m.rss_after_bytes)),
+            metric: format!("idle host CPU={:.2}%", w_m.cpu_pct_machine),
+            budget: "<= 10.0% host CPU".to_owned(),
+            status: if w_m.cpu_pct_machine <= 10.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+            .to_owned(),
+        },
+    ];
+
+    println!("\n=== Process & Subsystem RAM Standard Table ===");
+    println!(
+        "  {:<42} | {:>12} | {:>14} | {:<24} | {:<20} | {}",
+        "Subsystem / Scenario",
+        "Private (MB)",
+        "Working Set",
+        "Metric / Delta",
+        "Standard Budget",
+        "Status"
+    );
+    println!("  {}", "-".repeat(126));
+    for row in &process_standard_table {
+        let priv_s = row
+            .private_mb
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
+        let ws_s = row
+            .working_set_mb
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} MB"));
+        println!(
+            "  {:<42} | {:>12} | {:>14} | {:<24} | {:<20} | {}",
+            row.subsystem, priv_s, ws_s, row.metric, row.budget, row.status
+        );
     }
 
     println!("\n[5/5 Resource Budget Verification]");
@@ -1294,6 +1621,9 @@ fn main() {
             ram: RamReport {
                 gpu_has_liquid_glass: (!args.skip_gpu).then_some(gpu_has_liquid_glass),
                 gpu_overlay_private_delta_mb: (!args.skip_gpu).then_some(gpu_overlay_priv_delta_mb),
+                gpu_shared_extra_window_delta_mb: (!args.skip_gpu)
+                    .then_some(gpu_shared_extra_window_delta_mb),
+                gpu_after_trim_private_mb: (!args.skip_gpu).then_some(gpu_after_trim_private_mb),
                 gpu_studio_private_delta_mb: (!args.skip_gpu).then_some(gpu_studio_priv_delta_mb),
                 gpu_studio_reclaimed_mb: (!args.skip_gpu).then_some(gpu_studio_reclaimed_mb),
                 studio_post_drop_residual_mb: (!args.skip_gpu)
@@ -1301,6 +1631,11 @@ fn main() {
                 soa_entries: bd.entry_count,
                 soa_total_mb: mb(bd.total_bytes as u64),
                 soa_bytes_per_entry: bd.bytes_per_entry,
+                soa_spare_capacity_ratio,
+                snapshot_hydrate_peak_delta_mb,
+                snapshot_hydrate_peak_ratio,
+                crawl_intermediate_bytes_per_entry,
+                multi_watcher_private_delta_mb,
             },
             real_fs_workload,
             storage: StorageReport {
@@ -1323,6 +1658,7 @@ fn main() {
                     passed: b.passed,
                 })
                 .collect(),
+            process_standard_table,
         };
         let json = serialize_report_json(&report).expect("serialize benchmark json report");
         fs::write(json_path, json).expect("write benchmark json report");
@@ -1491,12 +1827,19 @@ mod tests {
             ram: RamReport {
                 gpu_has_liquid_glass: None,
                 gpu_overlay_private_delta_mb: None,
+                gpu_shared_extra_window_delta_mb: None,
+                gpu_after_trim_private_mb: None,
                 gpu_studio_private_delta_mb: None,
                 gpu_studio_reclaimed_mb: None,
                 studio_post_drop_residual_mb: None,
                 soa_entries: 50_000,
                 soa_total_mb: 4.5,
                 soa_bytes_per_entry: 94.37,
+                soa_spare_capacity_ratio: 1.01,
+                snapshot_hydrate_peak_delta_mb: 4.2,
+                snapshot_hydrate_peak_ratio: 1.05,
+                crawl_intermediate_bytes_per_entry: 48.5,
+                multi_watcher_private_delta_mb: 0.4,
             },
             real_fs_workload: RealFsWorkloadReport {
                 fixture_entries: 1200,
@@ -1523,16 +1866,30 @@ mod tests {
                 unit: "MB (\"quoted\" \\ raw)".to_owned(),
                 passed: true,
             }],
+            process_standard_table: vec![ProcessStandardRow {
+                subsystem: "Process baseline".to_owned(),
+                private_mb: Some(9.5),
+                working_set_mb: Some(14.25),
+                metric: "12 CPUs / release".to_owned(),
+                budget: "<= 32.0 MB priv".to_owned(),
+                status: "PASS".to_owned(),
+            }],
         };
 
         let json = serialize_report_json(&report).expect("serialize report");
         let parsed_val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-        assert_eq!(parsed_val["schema_version"], serde_json::json!(2));
+        assert_eq!(parsed_val["schema_version"], serde_json::json!(3));
         assert!(parsed_val["environment"]["gpu_adapter"].is_null());
         assert!(parsed_val["cpu_and_latency"]["gpu_frame_p50_ms"].is_null());
         assert!(parsed_val["cpu_and_latency"]["gpu_frame_stats"].is_null());
         assert!(parsed_val["ram"]["gpu_has_liquid_glass"].is_null());
+        assert!(parsed_val["ram"]["gpu_shared_extra_window_delta_mb"].is_null());
+        assert!(parsed_val["ram"]["gpu_after_trim_private_mb"].is_null());
         assert!(parsed_val["storage"]["release_binaries_bytes"]["kanso-missing.exe"].is_null());
+        assert_eq!(
+            parsed_val["process_standard_table"][0]["status"],
+            serde_json::json!("PASS")
+        );
 
         let round_tripped: BenchReport = serde_json::from_str(&json).expect("deserialize report");
         assert_eq!(round_tripped, report);

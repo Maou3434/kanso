@@ -18,9 +18,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kanso_indexer::{
-    DirectorySyncController, FileIndex, FsMetadataProvider, IndexerMode, ParsedQuery, SearchMode,
-    SearchSession, SortOrder, default_snapshot_path, index_all_ntfs_volumes,
-    index_directories_cancellable, load_persisted_index, persist_index,
+    DirectorySyncController, FileIndex, FsMetadataProvider, IndexMemoryBreakdown, IndexerMode,
+    ParsedQuery, SearchMode, SearchSession, SortOrder, default_snapshot_path,
+    index_all_ntfs_volumes, index_directories_cancellable, load_persisted_index, persist_index,
 };
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
@@ -332,7 +332,6 @@ impl IndexState {
 
 /// Lazy background `kanso-indexer` lifecycle and cooperative query engine.
 pub(crate) struct SearchIndexService {
-    #[cfg(test)]
     index: Arc<RwLock<IndexState>>,
     query_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
@@ -756,7 +755,6 @@ impl SearchIndexService {
             .ok();
 
         Self {
-            #[cfg(test)]
             index,
             query_gen,
             running,
@@ -809,6 +807,15 @@ impl SearchIndexService {
             });
         }
         self.wake.wake();
+    }
+
+    /// Returns exact SoA RAM breakdown of the currently loaded index (`None` if unloaded/hibernated).
+    #[must_use]
+    pub(crate) fn memory_breakdown(&self) -> Option<IndexMemoryBreakdown> {
+        self.index
+            .read()
+            .ok()
+            .and_then(|g| g.as_index().map(FileIndex::memory_breakdown))
     }
 
     /// Requests a background refresh / re-crawl of the active index scope.

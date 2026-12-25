@@ -57,7 +57,7 @@ use search_host::{SearchHost, SearchIndexService};
 #[cfg(test)]
 use studio_host::should_dirty_notch_on_bar_config_change;
 use studio_host::{StudioEffectCtx, StudioHost, apply_studio_side_effects};
-use studio_view::StudioTab;
+use studio_view::{MemoryDiagnostics, StudioTab};
 use workers::{
     BackdropFrame, ShellSyncWorker, ShutdownSignal, WorkerMsg, capture_strip_into,
     compute_animation_dt, compute_auto_hide_slide_dist, compute_overlay_bounds_px,
@@ -1290,7 +1290,34 @@ fn main() {
                 settings_dirty = false;
             }
             if !close_studio_now && !quit_from_studio {
-                st.render_if_dirty(&cfg, &notch_cfg, &monitor_info);
+                let mem_diag = if st.dirty && st.state.active_tab == StudioTab::Diagnostics {
+                    let res = kanso_win32::sample_process_resources();
+                    let active_windows =
+                        1 + usize::from(notch.is_some()) + usize::from(search_host.is_some()) + 1;
+                    let idx_bd = shutdown_guard
+                        .search_service
+                        .as_ref()
+                        .and_then(SearchIndexService::memory_breakdown);
+                    let (index_entries, index_ram_mb, index_bpe) = match idx_bd {
+                        Some(bd) => (
+                            bd.entry_count,
+                            bd.total_bytes as f64 / (1024.0 * 1024.0),
+                            bd.bytes_per_entry,
+                        ),
+                        None => (0, 0.0, 0.0),
+                    };
+                    Some(MemoryDiagnostics {
+                        working_set_mb: res.working_set_bytes as f64 / (1024.0 * 1024.0),
+                        private_mb: res.private_bytes as f64 / (1024.0 * 1024.0),
+                        active_windows,
+                        index_entries,
+                        index_ram_mb,
+                        index_bpe,
+                    })
+                } else {
+                    None
+                };
+                st.render_if_dirty(&cfg, &notch_cfg, &monitor_info, mem_diag.as_ref());
             }
         }
         if settings_dirty && (close_studio_now || quit_from_studio) {

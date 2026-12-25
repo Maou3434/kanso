@@ -21,7 +21,7 @@ use crate::interaction::StudioInteractionState;
 use crate::notch_host::NotchHost;
 use crate::reposition_overlay_and_recapture;
 use crate::search_host::{SearchHost, SearchIndexService};
-use crate::studio_view::{self, build_studio_tree_scrolled};
+use crate::studio_view::{self, MemoryDiagnostics, build_studio_tree_with_diagnostics};
 use crate::workers::{BackdropFrame, ShellSyncWorker, sequence_screenshot_exclusion_toggle};
 
 /// On-demand **Kanso Studio** window state; dropped completely (`0 MB` idle RAM) when closed.
@@ -79,11 +79,12 @@ impl StudioHost {
         cfg: &ReplacementTaskbarConfig,
         notch: &NotchConfig,
         monitor_info: &str,
+        mem_diag: Option<&MemoryDiagnostics>,
     ) {
         if !self.dirty {
             return;
         }
-        let tree = build_studio_tree_scrolled(
+        let tree = build_studio_tree_with_diagnostics(
             self.state.active_tab,
             cfg,
             notch,
@@ -93,6 +94,7 @@ impl StudioHost {
             self.width_pt,
             self.height_pt,
             self.state.scroll_y,
+            mem_diag,
         );
         self.last_layout =
             compute_layout_with_measure(&tree, self.width_pt, self.height_pt, |s, st| {

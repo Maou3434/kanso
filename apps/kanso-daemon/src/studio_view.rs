@@ -795,6 +795,17 @@ fn build_live_preview_stage(cfg: &ReplacementTaskbarConfig, p: StudioPalette) ->
         .child(preview_pill)
 }
 
+/// Pure-Rust snapshot of daemon RAM and active surface counts rendered in `StudioTab::Diagnostics`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryDiagnostics {
+    pub working_set_mb: f64,
+    pub private_mb: f64,
+    pub active_windows: usize,
+    pub index_entries: usize,
+    pub index_ram_mb: f64,
+    pub index_bpe: f64,
+}
+
 fn build_tab_body(
     tab: StudioTab,
     cfg: &ReplacementTaskbarConfig,
@@ -802,6 +813,7 @@ fn build_tab_body(
     p: StudioPalette,
     hovered_id: Option<&str>,
     monitor_info: &str,
+    mem_diag: Option<&MemoryDiagnostics>,
 ) -> Vec<UiNode> {
     match tab {
         StudioTab::Appearance => vec![
@@ -1406,74 +1418,149 @@ fn build_tab_body(
                 ),
             ],
         )],
-        StudioTab::Diagnostics => vec![
-            section_card(
-                p,
-                "RUNTIME & SAFETY AUDIT",
-                vec![
-                    setting_row(
-                        p,
-                        "Windows Registry Guard",
-                        "Zero registry writes — all shell mutations are strictly in-memory",
-                        UiNode::row()
-                            .h(22.0)
-                            .pad(Insets::xy(8.0, 0.0))
-                            .radius(6.0)
-                            .fill(p.ok_bg)
-                            .align_items(Align::Center)
-                            .child(UiNode::label(
-                                "Zero Registry",
-                                TextStyle::new(10.0, 650, p.ok_text),
-                            )),
+        StudioTab::Diagnostics => {
+            let (ram_summary, surfaces_summary, index_summary) = match mem_diag {
+                Some(d) => (
+                    format!(
+                        "{:.1} MB priv · {:.1} MB WS",
+                        d.private_mb, d.working_set_mb
                     ),
-                    setting_row(
-                        p,
-                        "Primary Display & DPI",
-                        monitor_info,
-                        UiNode::row()
-                            .h(22.0)
-                            .pad(Insets::xy(8.0, 0.0))
-                            .radius(6.0)
-                            .fill(p.chip_bg)
-                            .align_items(Align::Center)
-                            .child(UiNode::label(
-                                "Per-Monitor V2",
-                                TextStyle::new(10.0, 600, p.text_muted),
-                            )),
-                    ),
-                ],
-            ),
-            section_card(
-                p,
-                "RECOVERY & RESET",
-                vec![
-                    setting_row(
-                        p,
-                        "Reset Configuration",
-                        "Restore default layout, glass, theme, dimensions, and privacy toggles",
-                        action_button(
+                    format!("{} active", d.active_windows),
+                    if d.index_entries > 0 {
+                        format!(
+                            "{} files · {:.1} MB ({:.0} B/e)",
+                            d.index_entries, d.index_ram_mb, d.index_bpe
+                        )
+                    } else {
+                        "Idle (0 MB)".to_owned()
+                    },
+                ),
+                None => (
+                    "Sampling...".to_owned(),
+                    "Sampling...".to_owned(),
+                    "Idle (0 MB)".to_owned(),
+                ),
+            };
+            vec![
+                section_card(
+                    p,
+                    "RUNTIME & SAFETY AUDIT",
+                    vec![
+                        setting_row(
                             p,
-                            "btn-reset-defaults",
-                            "Reset to Defaults",
-                            hovered_id,
-                            false,
+                            "Windows Registry Guard",
+                            "Zero registry writes — all shell mutations are strictly in-memory",
+                            UiNode::row()
+                                .h(22.0)
+                                .pad(Insets::xy(8.0, 0.0))
+                                .radius(6.0)
+                                .fill(p.ok_bg)
+                                .align_items(Align::Center)
+                                .child(UiNode::label(
+                                    "Zero Registry",
+                                    TextStyle::new(10.0, 650, p.ok_text),
+                                )),
                         ),
-                    ),
-                    setting_row(
-                        p,
-                        "Emergency Taskbar Restore",
-                        "Unhook shortcuts, restore Shell_TrayWnd & screen work area, and exit Kanso",
-                        action_button(
+                        setting_row(
                             p,
-                            "btn-diag-restore-quit",
-                            "Restore Taskbar & Quit",
-                            hovered_id,
-                            true,
+                            "Primary Display & DPI",
+                            monitor_info,
+                            UiNode::row()
+                                .h(22.0)
+                                .pad(Insets::xy(8.0, 0.0))
+                                .radius(6.0)
+                                .fill(p.chip_bg)
+                                .align_items(Align::Center)
+                                .child(UiNode::label(
+                                    "Per-Monitor V2",
+                                    TextStyle::new(10.0, 600, p.text_muted),
+                                )),
                         ),
-                    ),
-                ],
-            ),
-        ],
+                    ],
+                ),
+                section_card(
+                    p,
+                    "MEMORY & PROCESS DIAGNOSTICS",
+                    vec![
+                        setting_row(
+                            p,
+                            "Process RAM",
+                            "Live private commit and resident working set of kanso-daemon",
+                            UiNode::row()
+                                .h(22.0)
+                                .pad(Insets::xy(8.0, 0.0))
+                                .radius(6.0)
+                                .fill(p.chip_bg)
+                                .align_items(Align::Center)
+                                .child(UiNode::label(
+                                    ram_summary,
+                                    TextStyle::new(10.0, 600, p.text).tabular(),
+                                )),
+                        ),
+                        setting_row(
+                            p,
+                            "Active GPU Surfaces",
+                            "Windows sharing one D3D11/Direct2D/DirectComposition device",
+                            UiNode::row()
+                                .h(22.0)
+                                .pad(Insets::xy(8.0, 0.0))
+                                .radius(6.0)
+                                .fill(p.chip_bg)
+                                .align_items(Align::Center)
+                                .child(UiNode::label(
+                                    surfaces_summary,
+                                    TextStyle::new(10.0, 600, p.text).tabular(),
+                                )),
+                        ),
+                        setting_row(
+                            p,
+                            "Quick Search Index",
+                            "In-memory compact SoA slabs (KIDX v3 streaming snapshots)",
+                            UiNode::row()
+                                .h(22.0)
+                                .pad(Insets::xy(8.0, 0.0))
+                                .radius(6.0)
+                                .fill(p.chip_bg)
+                                .align_items(Align::Center)
+                                .child(UiNode::label(
+                                    index_summary,
+                                    TextStyle::new(10.0, 600, p.text).tabular(),
+                                )),
+                        ),
+                    ],
+                ),
+                section_card(
+                    p,
+                    "RECOVERY & RESET",
+                    vec![
+                        setting_row(
+                            p,
+                            "Reset Configuration",
+                            "Restore default layout, glass, theme, dimensions, and privacy toggles",
+                            action_button(
+                                p,
+                                "btn-reset-defaults",
+                                "Reset to Defaults",
+                                hovered_id,
+                                false,
+                            ),
+                        ),
+                        setting_row(
+                            p,
+                            "Emergency Taskbar Restore",
+                            "Unhook shortcuts, restore Shell_TrayWnd & screen work area, and exit Kanso",
+                            action_button(
+                                p,
+                                "btn-diag-restore-quit",
+                                "Restore Taskbar & Quit",
+                                hovered_id,
+                                true,
+                            ),
+                        ),
+                    ],
+                ),
+            ]
+        }
     }
 }
 
@@ -1505,6 +1592,7 @@ pub fn build_studio_tree(
 }
 
 /// Builds the **Kanso Studio** tree with a vertically scrollable detail body pane.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_studio_tree_scrolled(
@@ -1517,6 +1605,35 @@ pub fn build_studio_tree_scrolled(
     width_pt: f32,
     height_pt: f32,
     scroll_y: f32,
+) -> UiNode {
+    build_studio_tree_with_diagnostics(
+        tab,
+        cfg,
+        notch,
+        hovered_id,
+        status_line,
+        monitor_info,
+        width_pt,
+        height_pt,
+        scroll_y,
+        None,
+    )
+}
+
+/// Builds the **Kanso Studio** tree with optional live [`MemoryDiagnostics`] for the Diagnostics tab.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_studio_tree_with_diagnostics(
+    tab: StudioTab,
+    cfg: &ReplacementTaskbarConfig,
+    notch: &NotchConfig,
+    hovered_id: Option<&str>,
+    status_line: &str,
+    monitor_info: &str,
+    width_pt: f32,
+    height_pt: f32,
+    scroll_y: f32,
+    mem_diag: Option<&MemoryDiagnostics>,
 ) -> UiNode {
     let p = studio_palette(cfg.theme);
 
@@ -1695,7 +1812,7 @@ pub fn build_studio_tree_scrolled(
                 )),
         );
 
-    let body_cards = build_tab_body(tab, cfg, notch, p, hovered_id, monitor_info);
+    let body_cards = build_tab_body(tab, cfg, notch, p, hovered_id, monitor_info, mem_diag);
     let body_h = (height_pt - 94.0).max(160.0);
     let body_content = UiNode::col()
         .pad(Insets::xy(22.0, 14.0))
@@ -2019,5 +2136,71 @@ mod tests {
             apply_studio_interaction("toggle-notch-sys", None, &mut cfg_mut, &mut notch, &mut tab);
         assert!(act.notch_changed);
         assert!(!notch.show_system_strip);
+    }
+
+    #[test]
+    fn issue130_diagnostics_tab_renders_memory_card_with_unobstructed_buttons() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let notch = NotchConfig::default();
+        let diag = MemoryDiagnostics {
+            working_set_mb: 34.2,
+            private_mb: 28.6,
+            active_windows: 3,
+            index_entries: 120_000,
+            index_ram_mb: 9.8,
+            index_bpe: 85.4,
+        };
+
+        for sample in [Some(&diag), None] {
+            let top_tree = build_studio_tree_with_diagnostics(
+                StudioTab::Diagnostics,
+                &cfg,
+                &notch,
+                None,
+                "Ready",
+                "1920x1080 @ 100%",
+                940.0,
+                640.0,
+                0.0,
+                sample,
+            );
+            let top_layout = compute_layout(&top_tree, 940.0, 640.0);
+            let mut seen = std::collections::HashSet::new();
+            for hr in &top_layout.hit_regions {
+                assert!(
+                    seen.insert(hr.id.as_str()),
+                    "duplicate hit_id '{}' on Diagnostics tab",
+                    hr.id
+                );
+            }
+
+            let scrolled_tree = build_studio_tree_with_diagnostics(
+                StudioTab::Diagnostics,
+                &cfg,
+                &notch,
+                None,
+                "Ready",
+                "1920x1080 @ 100%",
+                940.0,
+                640.0,
+                top_layout.scroll_max_y,
+                sample,
+            );
+            let scrolled_layout = compute_layout(&scrolled_tree, 940.0, 640.0);
+            for id in ["btn-reset-defaults", "btn-diag-restore-quit"] {
+                let hr = scrolled_layout
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.id == id)
+                    .unwrap_or_else(|| panic!("{id} missing on Diagnostics tab"));
+                assert_eq!(
+                    scrolled_layout
+                        .hit_test(hr.rect.x + hr.rect.w * 0.5, hr.rect.y + hr.rect.h * 0.5)
+                        .map(|r| r.id.as_str()),
+                    Some(id),
+                    "{id} obstructed on Diagnostics tab"
+                );
+            }
+        }
     }
 }
