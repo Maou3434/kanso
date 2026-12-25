@@ -37,7 +37,11 @@ impl SystemMetricsSnapshot {
         } else {
             0.0
         };
-        format!("CPU {:>2.0}% · RAM {:>2}%", cpu, self.memory_load_pct.min(100))
+        format!(
+            "CPU {:>2.0}% · RAM {:>2}%",
+            cpu,
+            self.memory_load_pct.min(100)
+        )
     }
 
     /// Formats a concise battery label (e.g. `"⚡86%"`, `"86%"`, or `"AC"`).
@@ -106,8 +110,7 @@ impl SystemTelemetrySampler {
                 0.0
             };
 
-            let (memory_load_pct, memory_used_gb, memory_total_gb) =
-                win_imp::read_memory_status();
+            let (memory_load_pct, memory_used_gb, memory_total_gb) = win_imp::read_memory_status();
             let (clock_hm, date_short) = win_imp::read_local_clock_and_date();
             let (battery_pct, battery_charging) = win_imp::read_power_status();
 

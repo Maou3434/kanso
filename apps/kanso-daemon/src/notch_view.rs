@@ -3,7 +3,9 @@
 //! Pure Rust (zero `unsafe`, zero Win32/GPU FFI) — enforced by `scripts/check-architecture-guard.ps1`.
 
 use kanso_core::RgbaColor;
-use kanso_notch::{MediaTrackInfo, NotchConfig, NotchHudEvent, NotchSlide, NotchStyle, NotchSurface};
+use kanso_notch::{
+    MediaTrackInfo, NotchConfig, NotchHudEvent, NotchSlide, NotchStyle, NotchSurface,
+};
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::{Align, GlassAppearance, Insets, TextStyle, UiNode, VectorShape};
 use kanso_win32::{MasterAudioState, SystemMetricsSnapshot};
@@ -195,7 +197,16 @@ pub fn build_notch_tree(
                 eq_phase,
             )
         } else if let Some(hud) = active_hud {
-            build_hud_pill_content(hud, clamped_w, text_primary, text_muted, chip_bg, accent, emerald, eq_phase)
+            build_hud_pill_content(
+                hud,
+                clamped_w,
+                text_primary,
+                text_muted,
+                chip_bg,
+                accent,
+                emerald,
+                eq_phase,
+            )
         } else if media_active {
             build_media_compact(media, clamped_w, text_primary, accent, emerald, eq_phase)
         } else {
@@ -311,7 +322,12 @@ fn build_eq_bars(accent: RgbaColor, is_playing: bool, phase: f32) -> UiNode {
         .gap(2.5)
         .h(18.0)
         .align_items(Align::Center)
-        .child(UiNode::row().size(2.5, heights[0]).radius(1.25).fill(accent))
+        .child(
+            UiNode::row()
+                .size(2.5, heights[0])
+                .radius(1.25)
+                .fill(accent),
+        )
         .child(
             UiNode::row()
                 .size(2.5, heights[1])
@@ -364,7 +380,10 @@ fn build_media_compact(
                 .max_w(title_budget + 28.0)
                 .align_items(Align::Center)
                 .child(art_badge)
-                .child(UiNode::label(title, TextStyle::new(11.5, 600, text_primary))),
+                .child(UiNode::label(
+                    title,
+                    TextStyle::new(11.5, 600, text_primary),
+                )),
         )
         .child(build_eq_bars(badge_col, is_playing, eq_phase))
 }
@@ -778,7 +797,10 @@ fn build_media_slide_body(
                     .hit_id("notch-play-pause")
                     .size(36.0, 36.0)
                     .radius(12.0)
-                    .fill(btn_fill("notch-play-pause", art_accent.with_alpha(play_alpha)))
+                    .fill(btn_fill(
+                        "notch-play-pause",
+                        art_accent.with_alpha(play_alpha),
+                    ))
                     .border(0.75, art_accent.with_alpha(0.8))
                     .justify(Align::Center)
                     .align_items(Align::Center)
@@ -879,7 +901,11 @@ fn build_media_slide_body(
             ));
 
         if let Some(pct) = telemetry.battery_pct {
-            let prefix = if telemetry.battery_charging { "+" } else { "BAT " };
+            let prefix = if telemetry.battery_charging {
+                "+"
+            } else {
+                "BAT "
+            };
             sys_chips = sys_chips.child(metric_pill(
                 format!("{prefix}{pct}%"),
                 chip_bg,
@@ -900,7 +926,10 @@ fn build_media_slide_body(
                     .fill(btn_fill("notch-mute", chip_bg))
                     .border(0.5, border_col)
                     .align_items(Align::Center)
-                    .child(UiNode::label("Mute", TextStyle::new(10.5, 600, text_primary))),
+                    .child(UiNode::label(
+                        "Mute",
+                        TextStyle::new(10.5, 600, text_primary),
+                    )),
             )
             .child(
                 UiNode::row()
@@ -914,7 +943,10 @@ fn build_media_slide_body(
                     ))
                     .border(0.5, accent.with_alpha(0.65))
                     .align_items(Align::Center)
-                    .child(UiNode::label("Studio", TextStyle::new(10.5, 600, text_primary))),
+                    .child(UiNode::label(
+                        "Studio",
+                        TextStyle::new(10.5, 600, text_primary),
+                    )),
             );
 
         let bottom_strip = UiNode::row()
@@ -978,11 +1010,7 @@ fn build_quick_controls_slide(
 
     let tile = |id: &'static str, icon: UiNode, label: String, tint: RgbaColor| {
         let hovered = hovered_id == Some(id);
-        let fill = if hovered {
-            chip_hover
-        } else {
-            chip_bg
-        };
+        let fill = if hovered { chip_hover } else { chip_bg };
         let bdr = if hovered {
             tint.with_alpha(0.75)
         } else {
@@ -1114,7 +1142,11 @@ fn build_quick_controls_slide(
             },
         ));
 
-    let vol_pct = if audio.available { audio.volume_pct } else { 50 };
+    let vol_pct = if audio.available {
+        audio.volume_pct
+    } else {
+        50
+    };
     let vol_frac = if audio.muted {
         0.0
     } else {
@@ -1193,7 +1225,10 @@ fn metric_ring_pill(
             11.0,
             ring_col,
         ))
-        .child(UiNode::label(label, TextStyle::new(10.5, 600, fg).tabular()))
+        .child(UiNode::label(
+            label,
+            TextStyle::new(10.5, 600, fg).tabular(),
+        ))
 }
 
 fn metric_pill(label: String, bg: RgbaColor, border: RgbaColor, fg: RgbaColor) -> UiNode {
@@ -1204,7 +1239,10 @@ fn metric_pill(label: String, bg: RgbaColor, border: RgbaColor, fg: RgbaColor) -
         .fill(bg)
         .border(0.5, border)
         .align_items(Align::Center)
-        .child(UiNode::label(label, TextStyle::new(10.5, 600, fg).tabular()))
+        .child(UiNode::label(
+            label,
+            TextStyle::new(10.5, 600, fg).tabular(),
+        ))
 }
 
 #[cfg(test)]
@@ -1304,7 +1342,10 @@ mod tests {
             .find(|h| h.id == "notch-surface")
             .expect("compact notch-surface hit region");
         let hit = compact_layout
-            .hit_test(surf.rect.x + surf.rect.w * 0.5, surf.rect.y + surf.rect.h * 0.5)
+            .hit_test(
+                surf.rect.x + surf.rect.w * 0.5,
+                surf.rect.y + surf.rect.h * 0.5,
+            )
             .expect("compact surface center hit");
         assert_eq!(hit.id, "notch-surface");
 
@@ -1344,7 +1385,11 @@ mod tests {
             let actual = exp_layout
                 .hit_test(cx, cy)
                 .unwrap_or_else(|| panic!("hit_test missed center of '{id}'"));
-        assert_eq!(actual.id, id, "control '{id}' obstructed by '{}'", actual.id);
+            assert_eq!(
+                actual.id, id,
+                "control '{id}' obstructed by '{}'",
+                actual.id
+            );
         }
     }
 
@@ -1395,8 +1440,10 @@ mod tests {
             let rgn = kanso_ui::Rect::new(
                 (pill_rect.x - 10.0).max(0.0),
                 (pill_rect.y - 10.0).max(0.0),
-                ((pill_rect.x + pill_rect.w + 10.0).min(cw) - (pill_rect.x - 10.0).max(0.0)).max(0.0),
-                ((pill_rect.y + pill_rect.h + 10.0).min(ch) - (pill_rect.y - 10.0).max(0.0)).max(0.0),
+                ((pill_rect.x + pill_rect.w + 10.0).min(cw) - (pill_rect.x - 10.0).max(0.0))
+                    .max(0.0),
+                ((pill_rect.y + pill_rect.h + 10.0).min(ch) - (pill_rect.y - 10.0).max(0.0))
+                    .max(0.0),
             );
 
             for id in [
@@ -1469,7 +1516,12 @@ mod tests {
             ch,
         );
         let layout = compute_layout(&tree, cw, ch);
-        assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-play-pause"));
+        assert!(
+            !layout
+                .hit_regions
+                .iter()
+                .any(|h| h.id == "notch-play-pause")
+        );
         assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-prev"));
         assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-next"));
         assert!(layout.hit_regions.iter().any(|h| h.id == "notch-mute"));
@@ -1679,7 +1731,8 @@ mod tests {
     }
 
     #[test]
-    fn quick_controls_slide_renders_all_tiles_and_header_controls_inside_pill_across_width_scales() {
+    fn quick_controls_slide_renders_all_tiles_and_header_controls_inside_pill_across_width_scales()
+    {
         let bar_cfg = ReplacementTaskbarConfig::default();
         let telemetry = sample_telemetry();
         let media = MediaTrackInfo::default();
@@ -1690,7 +1743,8 @@ mod tests {
                 ..NotchConfig::default()
             };
             let (cw, ch) = notch_cfg.canvas_size_pt();
-            let exp = notch_cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
+            let exp =
+                notch_cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
             let tree = build_notch_tree(
                 &notch_cfg,
                 &bar_cfg,
@@ -1788,7 +1842,10 @@ mod tests {
 
         let d_media = notch_cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::MediaHub);
         let d_ctrl = notch_cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
-        assert_eq!(d_media, d_ctrl, "both slides must share identical expanded pill dimensions");
+        assert_eq!(
+            d_media, d_ctrl,
+            "both slides must share identical expanded pill dimensions"
+        );
 
         let layout_media = compute_layout(
             &build_notch_tree(

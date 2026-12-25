@@ -271,7 +271,10 @@ impl UiNode {
         Self {
             width: Some(box_sz),
             height: Some(box_sz),
-            text: Some((glyph.into(), TextStyle::new(size_pt, 400, color).icon_font())),
+            text: Some((
+                glyph.into(),
+                TextStyle::new(size_pt, 400, color).icon_font(),
+            )),
             ..Self::default()
         }
     }
@@ -683,7 +686,8 @@ where
             if let Some((shape, color)) = node.vector_shape
                 && color.a > 0
             {
-                out.commands.push(DrawCmd::VectorShape { rect, shape, color });
+                out.commands
+                    .push(DrawCmd::VectorShape { rect, shape, color });
             }
         }
 

@@ -359,8 +359,10 @@ mod tests {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let path = std::env::temp_dir()
-                .join(format!("kanso_settings_{tag}_{}_{nonce}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "kanso_settings_{tag}_{}_{nonce}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&path).expect("create test temp dir");
             Self(path)
         }
@@ -446,7 +448,10 @@ mod tests {
             loaded_notch.enable_win_a_shortcut,
             notch.enable_win_a_shortcut
         );
-        assert_eq!(loaded_notch.auto_hide_fullscreen, notch.auto_hide_fullscreen);
+        assert_eq!(
+            loaded_notch.auto_hide_fullscreen,
+            notch.auto_hide_fullscreen
+        );
         assert!((loaded_notch.width_scale - notch.width_scale).abs() < 0.001);
     }
 
@@ -465,7 +470,10 @@ mod tests {
         let (bar, notch) = parse_settings(raw);
         assert_eq!(bar.bar_height, 60.0);
         assert_eq!(bar.margin, 0.0);
-        assert_eq!(bar.glass_frost, ReplacementTaskbarConfig::default().glass_frost);
+        assert_eq!(
+            bar.glass_frost,
+            ReplacementTaskbarConfig::default().glass_frost
+        );
         assert_eq!(notch.width_scale, 0.85);
         assert!(!bar.auto_hide);
     }

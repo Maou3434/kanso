@@ -30,13 +30,7 @@ pub struct PinnedShortcut {
 /// Premultiplied-alpha-aware area/box downsample from `src_w × src_h` straight RGBA to `dst_w × dst_h`.
 /// Prevents dark fringes around anti-aliased transparent icon edges.
 #[must_use]
-pub fn downsample_rgba_box(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
+pub fn downsample_rgba_box(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let Some(dst_needed) = (dst_w as usize)
         .checked_mul(dst_h as usize)
         .and_then(|px| px.checked_mul(4))
@@ -348,11 +342,11 @@ mod win_imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON,
-        GCLP_HICONSM, GW_OWNER, GetClassLongPtrW, GetForegroundWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        GWL_EXSTYLE, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow,
-        IsWindowVisible, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
+        ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
+        PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::GUID;
 
@@ -621,7 +615,12 @@ mod win_imp {
         // and area-downsamples to `ICON_EXPORT_SIZE × ICON_EXPORT_SIZE` straight RGBA.
         unsafe {
             let mut bm: BITMAP = MaybeUninit::zeroed().assume_init();
-            if GetObjectW(hbm, size_of::<BITMAP>() as i32, (&raw mut bm).cast::<c_void>()) == 0 {
+            if GetObjectW(
+                hbm,
+                size_of::<BITMAP>() as i32,
+                (&raw mut bm).cast::<c_void>(),
+            ) == 0
+            {
                 return None;
             }
             let w = bm.bmWidth.max(0) as u32;
@@ -997,9 +996,7 @@ mod win_imp {
         // For normal desktop apps (Chrome, Zen, Explorer, VS Code, Terminal, Antigravity),
         // prefer the crisp 128×128 file icon over tiny 16×16/32×32 `WM_GETICON` handles.
         let tried_file_icon = !exe_path.trim().is_empty() && !is_generic_host_exe(exe_path);
-        if tried_file_icon
-            && let Some(rgba) = extract_file_icon_rgba(exe_path)
-        {
+        if tried_file_icon && let Some(rgba) = extract_file_icon_rgba(exe_path) {
             return Some(rgba);
         }
 
@@ -1271,7 +1268,10 @@ mod tests {
             }
 
             let rgba = rgba.expect("expected WM_GETICON RGBA for kanso-daemon");
-            assert_eq!(rgba.len(), (ICON_EXPORT_SIZE * ICON_EXPORT_SIZE * 4) as usize);
+            assert_eq!(
+                rgba.len(),
+                (ICON_EXPORT_SIZE * ICON_EXPORT_SIZE * 4) as usize
+            );
             assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
         }
 

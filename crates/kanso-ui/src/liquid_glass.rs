@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
     D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD,
     D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
@@ -419,14 +419,7 @@ impl LiquidGlassPass {
                 if tex_w != width || tex_h != height {
                     return false;
                 }
-                ctx.UpdateSubresource(
-                    tex,
-                    0,
-                    None,
-                    bgra.as_ptr().cast::<c_void>(),
-                    row_pitch,
-                    0,
-                );
+                ctx.UpdateSubresource(tex, 0, None, bgra.as_ptr().cast::<c_void>(), row_pitch, 0);
                 return true;
             }
         }
@@ -521,12 +514,7 @@ impl LiquidGlassPass {
                     tint_rgba: tint,
                     rim_rgba: rim,
                     border_rgba: [border[0], border[1], border[2], app.border_width],
-                    border_alpha_pad: [
-                        border[3],
-                        if app.is_dark { 1.0 } else { 0.0 },
-                        0.0,
-                        0.0,
-                    ],
+                    border_alpha_pad: [border[3], if app.is_dark { 1.0 } else { 0.0 }, 0.0, 0.0],
                 };
 
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -618,7 +606,10 @@ mod tests {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             CPUAccessFlags: 0,
@@ -628,7 +619,8 @@ mod tests {
         let mut rtv = None;
         // SAFETY: Valid D3D11 texture and RTV creation on our test device.
         unsafe {
-            dev.CreateTexture2D(&desc, None, Some(&mut tex)).expect("rtv tex");
+            dev.CreateTexture2D(&desc, None, Some(&mut tex))
+                .expect("rtv tex");
             dev.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))
                 .expect("rtv");
         }

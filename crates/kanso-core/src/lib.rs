@@ -44,10 +44,7 @@ impl RgbaColor {
     /// Packs into `0xAABBGGRR` (`DWORD`).
     #[must_use]
     pub const fn to_abgr_u32(self) -> u32 {
-        ((self.a as u32) << 24)
-            | ((self.b as u32) << 16)
-            | ((self.g as u32) << 8)
-            | (self.r as u32)
+        ((self.a as u32) << 24) | ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
     }
 
     /// Packs into `0x00BBGGRR` (`COLORREF`).

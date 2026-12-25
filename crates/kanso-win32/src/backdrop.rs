@@ -251,7 +251,8 @@ mod win_imp {
             if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
                 return false;
             }
-            let (Ok(dst_w_i32), Ok(dst_h_i32)) = (i32::try_from(dst_w), i32::try_from(dst_h)) else {
+            let (Ok(dst_w_i32), Ok(dst_h_i32)) = (i32::try_from(dst_w), i32::try_from(dst_h))
+            else {
                 return false;
             };
             let Some(byte_len) = (dst_w as usize)

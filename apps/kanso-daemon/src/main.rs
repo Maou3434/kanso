@@ -114,12 +114,10 @@ impl StudioHost {
             self.width_pt,
             self.height_pt,
         );
-        self.last_layout = compute_layout_with_measure(
-            &tree,
-            self.width_pt,
-            self.height_pt,
-            |s, st| self.renderer.measure_text(s, st),
-        );
+        self.last_layout =
+            compute_layout_with_measure(&tree, self.width_pt, self.height_pt, |s, st| {
+                self.renderer.measure_text(s, st)
+            });
         let _ = self
             .renderer
             .render(&self.last_layout.commands, self.width_pt, self.height_pt);
@@ -284,7 +282,9 @@ impl NotchHost {
         self.canvas_h_pt = ch;
         self.window.set_bounds(x, y, w, h, monitor.scale);
         let resize_ok = if size_or_scale_changed {
-            self.renderer.resize(w as u32, h as u32, monitor.scale).is_ok()
+            self.renderer
+                .resize(w as u32, h as u32, monitor.scale)
+                .is_ok()
         } else {
             true
         };
@@ -362,7 +362,11 @@ impl NotchHost {
         self.spring_h.set_target(target.height_pt);
         self.spring_r.set_target(target.radius_pt);
         self.spring_expand
-            .set_target(if mode == NotchMode::Expanded { 1.0 } else { 0.0 });
+            .set_target(if mode == NotchMode::Expanded {
+                1.0
+            } else {
+                0.0
+            });
 
         let anim_w = self.spring_w.step(dt_sec);
         let anim_h = self.spring_h.step(dt_sec);
@@ -423,12 +427,10 @@ impl NotchHost {
                 self.canvas_w_pt,
                 self.canvas_h_pt,
             );
-            self.last_layout = compute_layout_with_measure(
-                &tree,
-                self.canvas_w_pt,
-                self.canvas_h_pt,
-                |s, st| self.renderer.measure_text(s, st),
-            );
+            self.last_layout =
+                compute_layout_with_measure(&tree, self.canvas_w_pt, self.canvas_h_pt, |s, st| {
+                    self.renderer.measure_text(s, st)
+                });
 
             // In MinimalIndicator mode (or while collapsing), stay 100% click-through via
             // WS_EX_TRANSPARENT so Chrome tabs and window titlebars are never blocked.
@@ -456,9 +458,11 @@ impl NotchHost {
                 self.window.set_interactive_regions(Vec::new(), &[], false);
             }
 
-            let _ = self
-                .renderer
-                .render(&self.last_layout.commands, self.canvas_w_pt, self.canvas_h_pt);
+            let _ = self.renderer.render(
+                &self.last_layout.commands,
+                self.canvas_w_pt,
+                self.canvas_h_pt,
+            );
             self.dirty = false;
             self.repaint_dirty = false;
         } else if self.repaint_dirty {
@@ -705,7 +709,10 @@ struct ShellSyncWorker {
 
 impl ShellSyncWorker {
     fn spawn(running: Arc<AtomicBool>) -> Self {
-        let pending = Arc::new((Mutex::new(None::<(ReplacementTaskbarConfig, bool)>), Condvar::new()));
+        let pending = Arc::new((
+            Mutex::new(None::<(ReplacementTaskbarConfig, bool)>),
+            Condvar::new(),
+        ));
         let shared = pending.clone();
         let handle = std::thread::Builder::new()
             .name("kanso-shell-sync".to_owned())
@@ -1159,7 +1166,8 @@ fn spawn_backdrop_capturer(
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        let (nx, ny, nw, nh, _, _) = NotchHost::compute_bounds_px(&notch_cfg, monitor);
+                        let (nx, ny, nw, nh, _, _) =
+                            NotchHost::compute_bounds_px(&notch_cfg, monitor);
                         let dst_w = (nw as u32 / 2).clamp(160, 512);
                         let dst_h = (nh as u32 / 2).clamp(64, 192);
                         if notch_capturer.capture_bgra_into(
@@ -1191,7 +1199,9 @@ fn spawn_backdrop_capturer(
                     OverlayWindow::post_wake(hwnd_raw);
                 }
 
-                let sleep_ms = pacer.next_sleep_ms(started.elapsed().as_millis() as u64).max(8);
+                let sleep_ms = pacer
+                    .next_sleep_ms(started.elapsed().as_millis() as u64)
+                    .max(8);
                 let mut slept = 0u64;
                 while slept < sleep_ms && running.load(Ordering::Acquire) {
                     let step = (sleep_ms - slept).min(24);
@@ -1596,9 +1606,7 @@ fn spawn_recovery_watchdog() {
 }
 
 #[cfg(test)]
-fn parse_config_from_args<'a>(
-    args: impl IntoIterator<Item = &'a str>,
-) -> ReplacementTaskbarConfig {
+fn parse_config_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ReplacementTaskbarConfig {
     parse_cli_args(args).config
 }
 
@@ -1631,7 +1639,8 @@ fn main() {
         return;
     }
 
-    let Some(_single_instance) = shell::ShellControllerLock::try_acquire(DAEMON_INSTANCE_MUTEX) else {
+    let Some(_single_instance) = shell::ShellControllerLock::try_acquire(DAEMON_INSTANCE_MUTEX)
+    else {
         return;
     };
 
@@ -1727,19 +1736,15 @@ fn main() {
         }
     };
 
-    let mut renderer = match D2dOverlayRenderer::new(
-        window.hwnd(),
-        w_px as u32,
-        h_px as u32,
-        monitor.scale,
-    ) {
-        Ok(r) => r,
-        Err(_) => {
-            shell::restore_native_taskbar_if_modified();
-            shell::mark_process_clean_exit();
-            return;
-        }
-    };
+    let mut renderer =
+        match D2dOverlayRenderer::new(window.hwnd(), w_px as u32, h_px as u32, monitor.scale) {
+            Ok(r) => r,
+            Err(_) => {
+                shell::restore_native_taskbar_if_modified();
+                shell::mark_process_clean_exit();
+                return;
+            }
+        };
 
     let entries_for_hook = shared_entries.clone();
     hotkeys::start_win_number_hook(hotkeys_enabled.clone(), move |hk| {
@@ -1896,7 +1901,16 @@ fn main() {
         monitor.scale * 100.0
     );
     let mut last_layout = compute_layout_with_measure(
-        &bar_view::build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, canvas_w_pt, canvas_h_pt),
+        &bar_view::build_taskbar_tree(
+            &cfg,
+            &entries,
+            &telemetry,
+            None,
+            None,
+            true,
+            canvas_w_pt,
+            canvas_h_pt,
+        ),
         canvas_w_pt,
         canvas_h_pt,
         |s, st| renderer.measure_text(s, st),
@@ -1912,12 +1926,18 @@ fn main() {
         let notch_needs_pump = notch
             .as_ref()
             .is_some_and(|n| n.dirty || n.repaint_dirty || n.window.has_events());
-        let notch_needs_timer = notch.as_ref().is_some_and(|n| {
-            notch_needs_idle_timer(&notch_cfg, &n.controller, &media_info)
-        });
+        let notch_needs_timer = notch
+            .as_ref()
+            .is_some_and(|n| notch_needs_idle_timer(&notch_cfg, &n.controller, &media_info));
         // While animating, pump messages non-blockingly so DXGI VSync `Present(1)` paces both
         // Reveal and Hide identically without double-waiting on Windows' ~15.6 ms timer quantum.
-        let events = if dirty || repaint_dirty || animating || notch_animating || studio_needs_pump || notch_needs_pump {
+        let events = if dirty
+            || repaint_dirty
+            || animating
+            || notch_animating
+            || studio_needs_pump
+            || notch_needs_pump
+        {
             window.poll_events()
         } else {
             let timeout = if notch_needs_timer { Some(33) } else { None };
@@ -2091,7 +2111,8 @@ fn main() {
                         &capture_gate,
                     );
                     let m = shell::primary_monitor_geometry();
-                    monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
+                    monitor_info =
+                        format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
                     if let Some(ref mut n) = notch {
                         n.backdrop_capturer.invalidate();
                         let _ = n.renderer.handle_display_change();
@@ -2273,10 +2294,7 @@ fn main() {
 
         // Flush any `EntriesUpdated` snapshot buffered while an icon press/drag was active.
         if !bar_input.is_dragging() && pending_entries.is_some() {
-            let order_snap = shared_order
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let order_snap = shared_order.lock().map(|g| g.clone()).unwrap_or_default();
             if reconcile_pending_entries(
                 bar_input.is_dragging(),
                 &mut entries,
@@ -2405,7 +2423,10 @@ fn main() {
                     AppWindowEvent::CloseRequested => {
                         close_studio_now = true;
                     }
-                    AppWindowEvent::Resized { width_px, height_px } => {
+                    AppWindowEvent::Resized {
+                        width_px,
+                        height_px,
+                    } => {
                         st.width_pt = (width_px as f32 / st.scale).max(1.0);
                         st.height_pt = (height_px as f32 / st.scale).max(1.0);
                         let _ = st.renderer.resize(width_px, height_px, st.scale);
@@ -2584,12 +2605,10 @@ fn main() {
                     canvas_w_pt,
                     canvas_h_pt,
                 );
-                last_layout = compute_layout_with_measure(
-                    &tree,
-                    canvas_w_pt,
-                    canvas_h_pt,
-                    |s, st| renderer.measure_text(s, st),
-                );
+                last_layout =
+                    compute_layout_with_measure(&tree, canvas_w_pt, canvas_h_pt, |s, st| {
+                        renderer.measure_text(s, st)
+                    });
             }
 
             let slide_dist = compute_auto_hide_slide_dist(&cfg);
@@ -2727,8 +2746,14 @@ fn reposition_overlay_and_recapture(
         std::thread::sleep(Duration::from_millis(25));
         let mut cap = DesktopStripCapturer::new();
         let mut scratch = Vec::new();
-        if capture_strip_into(&mut cap, cfg, monitor, shared_backdrop, &mut scratch, backdrop_gen)
-            && let Ok(bd) = shared_backdrop.lock()
+        if capture_strip_into(
+            &mut cap,
+            cfg,
+            monitor,
+            shared_backdrop,
+            &mut scratch,
+            backdrop_gen,
+        ) && let Ok(bd) = shared_backdrop.lock()
             && bd.width > 0
             && bd.height > 0
         {
@@ -2994,8 +3019,12 @@ mod tests {
     #[test]
     fn context_menu_builders_and_entry_signature_cover_all_states() {
         let tray = build_tray_context_menu();
-        assert!(tray.iter().any(|item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_OPEN_STUDIO)));
-        assert!(tray.iter().any(|item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_RESTORE_QUIT)));
+        assert!(tray.iter().any(
+            |item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_OPEN_STUDIO)
+        ));
+        assert!(tray.iter().any(
+            |item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_RESTORE_QUIT)
+        ));
 
         let mut entries = sample_taskbar_entries();
         assert!(entries.len() >= 3);
@@ -3017,17 +3046,37 @@ mod tests {
 
         // First entry has no Move Left; last entry has no Move Right
         let first = build_entry_context_menu(&entries[0], 0, entries.len());
-        assert!(!first.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_LEFT)));
+        assert!(
+            !first
+                .iter()
+                .any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_LEFT))
+        );
 
-        let last = build_entry_context_menu(&entries[entries.len() - 1], entries.len() - 1, entries.len());
-        assert!(!last.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_RIGHT)));
+        let last = build_entry_context_menu(
+            &entries[entries.len() - 1],
+            entries.len() - 1,
+            entries.len(),
+        );
+        assert!(
+            !last
+                .iter()
+                .any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_RIGHT))
+        );
 
         // Pinned-only entry has Launch instead of Focus/Minimize/Close
         entries[0].windows.clear();
         entries[0].launch_path = Some("C:\\Apps\\Pinned.lnk".to_owned());
         let pinned_menu = build_entry_context_menu(&entries[0], 0, entries.len());
-        assert!(pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
-        assert!(!pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_CLOSE)));
+        assert!(
+            pinned_menu
+                .iter()
+                .any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH))
+        );
+        assert!(
+            !pinned_menu
+                .iter()
+                .any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_CLOSE))
+        );
 
         // entry_signature and zero-alloc entry_signature_hash change when focus/tooltip changes
         let sig_before = entry_signature(&entries);
@@ -3093,7 +3142,10 @@ mod tests {
         });
         let elapsed = started.elapsed();
 
-        assert!(restored.load(Ordering::Acquire), "restore callback must execute");
+        assert!(
+            restored.load(Ordering::Acquire),
+            "restore callback must execute"
+        );
         assert!(
             !mutated_after_restore.load(Ordering::Acquire),
             "no worker thread may run after taskbar restoration"
@@ -3111,15 +3163,39 @@ mod tests {
         let mon = MonitorGeometry::default();
         let mut ctrl = AutoHideController::new(false);
         assert_eq!(
-            ctrl.step(false, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 0),
+            ctrl.step(
+                false,
+                BarPosition::Bottom,
+                Some((500, 400)),
+                mon,
+                56.0,
+                false,
+                0
+            ),
             AutoHideTransition::Reveal
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 100),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 400)),
+                mon,
+                56.0,
+                false,
+                100
+            ),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 400),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 400)),
+                mon,
+                56.0,
+                false,
+                400
+            ),
             AutoHideTransition::Hide
         );
 
@@ -3139,9 +3215,19 @@ mod tests {
         });
         let mut pending = Some(updated);
         let custom_order = vec!["exe:newapp".to_owned()];
-        assert!(!reconcile_pending_entries(true, &mut entries, &mut pending, &custom_order));
+        assert!(!reconcile_pending_entries(
+            true,
+            &mut entries,
+            &mut pending,
+            &custom_order
+        ));
         assert!(pending.is_some());
-        assert!(reconcile_pending_entries(false, &mut entries, &mut pending, &custom_order));
+        assert!(reconcile_pending_entries(
+            false,
+            &mut entries,
+            &mut pending,
+            &custom_order
+        ));
         assert!(pending.is_none());
         assert_eq!(entries[0].id, "exe:newapp");
 
@@ -3163,9 +3249,11 @@ mod tests {
             &capture_allowed,
             &capture_gate,
             |ex| {
-                trace
-                    .borrow_mut()
-                    .push(("set_exclude", ex, capture_allowed.load(Ordering::Acquire)))
+                trace.borrow_mut().push((
+                    "set_exclude",
+                    ex,
+                    capture_allowed.load(Ordering::Acquire),
+                ))
             },
             || {
                 trace
@@ -3185,9 +3273,11 @@ mod tests {
             &capture_allowed,
             &capture_gate,
             |ex| {
-                trace
-                    .borrow_mut()
-                    .push(("set_exclude", ex, capture_allowed.load(Ordering::Acquire)))
+                trace.borrow_mut().push((
+                    "set_exclude",
+                    ex,
+                    capture_allowed.load(Ordering::Acquire),
+                ))
             },
             || {
                 trace
@@ -3270,7 +3360,10 @@ mod tests {
         assert_eq!(active_window_for_entry(&entry).map(|w| w.hwnd), Some(2002));
         assert_eq!(launch_target_for_entry(&entry), Some("C:\\Code.exe"));
         let menu = build_entry_context_menu(&entry, 0, 1);
-        assert!(menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
+        assert!(
+            menu.iter()
+                .any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH))
+        );
     }
 
     #[test]
@@ -3291,11 +3384,23 @@ mod tests {
             vec!["--watchdog"],
             vec!["--watchdog", &non_self_str],
             vec!["--watchdog", "0", "Local\\KansoDaemonCleanExit_0_1"],
-            vec!["--watchdog", &self_pid_str, "Local\\KansoDaemonCleanExit_self_1"],
+            vec![
+                "--watchdog",
+                &self_pid_str,
+                "Local\\KansoDaemonCleanExit_self_1",
+            ],
             vec!["--watchdog", &non_self_str, "Local\\KansoClean_4242"],
-            vec!["--watchdog", &non_self_str, "Global\\KansoDaemonCleanExit_4242_1"],
+            vec![
+                "--watchdog",
+                &non_self_str,
+                "Global\\KansoDaemonCleanExit_4242_1",
+            ],
             vec!["--watchdog", &non_self_str, "Local\\KansoDaemonCleanExit_"],
-            vec!["--watchdog", &non_self_str, "Local\\KansoDaemonCleanExit_4242\0bad"],
+            vec![
+                "--watchdog",
+                &non_self_str,
+                "Local\\KansoDaemonCleanExit_4242\0bad",
+            ],
         ];
         for args in invalid_cases {
             let parsed = parse_cli_args(args.iter().copied());
@@ -3488,9 +3593,8 @@ mod tests {
             ncw_f,
             nch_f,
         );
-        let min_layout = compute_layout_with_measure(&min_tree, ncw_f, nch_f, |s, st| {
-            n_ren.measure_text(s, st)
-        });
+        let min_layout =
+            compute_layout_with_measure(&min_tree, ncw_f, nch_f, |s, st| n_ren.measure_text(s, st));
         let (_, _, min_pixels) = n_ren
             .render_and_capture_bgra(&min_layout.commands, ncw_f, nch_f)
             .expect("capture minimal indicator");
@@ -3547,14 +3651,7 @@ mod tests {
         let b_bd = crop_bgra(0, by, bw, bh);
         b_ren.upload_backdrop_bgra(bw as u32, bh as u32, &b_bd);
         let b_tree = bar_view::build_taskbar_tree(
-            &bar_cfg,
-            &entries,
-            &telemetry,
-            None,
-            None,
-            true,
-            bw as f32,
-            bh_f,
+            &bar_cfg, &entries, &telemetry, None, None, true, bw as f32, bh_f,
         );
         let b_layout = compute_layout_with_measure(&b_tree, bw as f32, bh_f, |s, st| {
             b_ren.measure_text(s, st)
@@ -3576,7 +3673,8 @@ mod tests {
                     let inv = 255 - sa;
                     let di = ((oy + y) * screen_w + (ox + x)) * 4;
                     for c in 0..3 {
-                        let out_c = u16::from(src[si + c]) + (u16::from(composite[di + c]) * inv + 127) / 255;
+                        let out_c = u16::from(src[si + c])
+                            + (u16::from(composite[di + c]) * inv + 127) / 255;
                         composite[di + c] = out_c.min(255) as u8;
                     }
                     composite[di + 3] = 255;
@@ -3698,15 +3796,16 @@ mod tests {
 
     #[test]
     fn issue65_entry_signature_hash_detects_per_window_hwnd_focus_minimize_and_icon_changes() {
-        let mk_win = |hwnd: isize, is_focused: bool, is_minimized: bool| kanso_win32::DesktopWindow {
-            hwnd,
-            pid: 100,
-            title: "PowerShell".to_owned(),
-            exe_path: "C:\\pwsh.exe".to_owned(),
-            exe_stem: "pwsh".to_owned(),
-            is_focused,
-            is_minimized,
-        };
+        let mk_win =
+            |hwnd: isize, is_focused: bool, is_minimized: bool| kanso_win32::DesktopWindow {
+                hwnd,
+                pid: 100,
+                title: "PowerShell".to_owned(),
+                exe_path: "C:\\pwsh.exe".to_owned(),
+                exe_stem: "pwsh".to_owned(),
+                is_focused,
+                is_minimized,
+            };
         let base_multi = vec![TaskbarEntry {
             id: "exe:pwsh".to_owned(),
             label: "Pwsh".to_owned(),

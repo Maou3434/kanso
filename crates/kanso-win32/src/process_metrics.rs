@@ -66,7 +66,9 @@ impl ResourceTimer {
         let d_kernel_us = end
             .kernel_time_us
             .saturating_sub(self.start_proc.kernel_time_us);
-        let d_user_us = end.user_time_us.saturating_sub(self.start_proc.user_time_us);
+        let d_user_us = end
+            .user_time_us
+            .saturating_sub(self.start_proc.user_time_us);
         let d_cpu_us = d_kernel_us.saturating_add(d_user_us) as f64;
         let cpus = logical_cpu_count().max(1) as f64;
 
@@ -86,7 +88,8 @@ impl ResourceTimer {
             cpu_pct_machine,
             rss_before_bytes: self.start_proc.working_set_bytes,
             rss_after_bytes: end.working_set_bytes,
-            rss_delta_bytes: end.working_set_bytes as i64 - self.start_proc.working_set_bytes as i64,
+            rss_delta_bytes: end.working_set_bytes as i64
+                - self.start_proc.working_set_bytes as i64,
             peak_rss_bytes: end.peak_working_set_bytes,
             private_before_bytes: self.start_proc.private_bytes,
             private_after_bytes: end.private_bytes,

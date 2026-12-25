@@ -534,7 +534,8 @@ pub fn parse_mft_record_checked(
     apply_usa_fixup(record, sector_size)?;
 
     let first_attr = u16::from_le_bytes([record[20], record[21]]) as usize;
-    let bytes_in_use = u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize;
+    let bytes_in_use =
+        u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize;
     if bytes_in_use > record.len() || first_attr < 48 || first_attr >= bytes_in_use {
         return Err(MftError::MalformedRecord {
             details: format!(
@@ -553,8 +554,12 @@ pub fn parse_mft_record_checked(
     let mut off = first_attr;
     let mut saw_end_marker = false;
     while off + 4 <= limit {
-        let attr_type =
-            u32::from_le_bytes([record[off], record[off + 1], record[off + 2], record[off + 3]]);
+        let attr_type = u32::from_le_bytes([
+            record[off],
+            record[off + 1],
+            record[off + 2],
+            record[off + 3],
+        ]);
         if attr_type == 0xFFFF_FFFF {
             saw_end_marker = true;
             break;
@@ -703,7 +708,8 @@ pub fn parse_mft_record_checked(
                     };
                     if name_end > val_end {
                         return Err(MftError::MalformedRecord {
-                            details: "$FILE_NAME UTF-16 string exceeds resident value bounds".to_owned(),
+                            details: "$FILE_NAME UTF-16 string exceeds resident value bounds"
+                                .to_owned(),
                         });
                     }
                     if name_chars > 0 {
@@ -730,7 +736,10 @@ pub fn parse_mft_record_checked(
                         record[off + 19],
                     ]) as usize;
                     let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
-                    if val_off < 24 || val_off.checked_add(val_len).is_none_or(|end| end > attr_len)
+                    if val_off < 24
+                        || val_off
+                            .checked_add(val_len)
+                            .is_none_or(|end| end > attr_len)
                     {
                         return Err(MftError::MalformedRecord {
                             details: "resident $DATA value exceeds attribute bounds".to_owned(),
@@ -935,7 +944,9 @@ pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalCheckpoint, Usn
     #[cfg(not(target_os = "windows"))]
     {
         let _ = drive_letter;
-        Err(UsnPollError::Io("NTFS USN journal requires Windows".to_owned()))
+        Err(UsnPollError::Io(
+            "NTFS USN journal requires Windows".to_owned(),
+        ))
     }
 }
 
@@ -1023,7 +1034,9 @@ pub fn poll_usn_journal_bounded(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (drive_letter, checkpoint, max_events);
-        Err(UsnPollError::Io("NTFS/ReFS USN journal requires Windows".to_owned()))
+        Err(UsnPollError::Io(
+            "NTFS/ReFS USN journal requires Windows".to_owned(),
+        ))
     }
 }
 
@@ -1229,10 +1242,9 @@ mod win_imp {
                 fallback.diagnostics.backend = MftScanBackend::RawMftFallbackToUsnEnum;
                 fallback.diagnostics.completeness = ScanCompleteness::Partial;
                 fallback.diagnostics.fallback_reason = Some(raw_err.to_string());
-                fallback
-                    .diagnostics
-                    .warnings
-                    .push(format!("raw $MFT scan fell back to FSCTL_ENUM_USN_DATA: {raw_err}"));
+                fallback.diagnostics.warnings.push(format!(
+                    "raw $MFT scan fell back to FSCTL_ENUM_USN_DATA: {raw_err}"
+                ));
                 Ok(fallback)
             }
             Err(raw_err) => Err(raw_err),
@@ -1341,7 +1353,8 @@ mod win_imp {
 
     pub fn scan_volume_usn_enum(drive_letter: char) -> Result<MftScanResult, MftError> {
         let drive = drive_letter.to_ascii_uppercase();
-        let vol = UsnVolume::from_drive_letter(drive).map_err(|e| map_usn_rs_err_to_mft(drive, e))?;
+        let vol =
+            UsnVolume::from_drive_letter(drive).map_err(|e| map_usn_rs_err_to_mft(drive, e))?;
         let start_checkpoint = vol.journal().query().ok().map(|d| UsnJournalCheckpoint {
             journal_id: d.journal_id,
             first_usn: d.first_usn.get(),
@@ -1512,7 +1525,9 @@ mod win_imp {
         }
 
         let next_usn = if caught_up {
-            last_usn.map_or(live_cp.next_usn, |u| u.saturating_add(1).max(live_cp.next_usn))
+            last_usn.map_or(live_cp.next_usn, |u| {
+                u.saturating_add(1).max(live_cp.next_usn)
+            })
         } else {
             last_usn.map_or(checkpoint.next_usn, |u| u.saturating_add(1))
         };
@@ -1600,8 +1615,7 @@ mod tests {
     fn parses_synthetic_mft_record_with_usa_fixup() {
         let mut rec = make_synthetic_mft_record("Cargo.toml", 42, 123_456, false);
         let mut out = Vec::new();
-        let outcome =
-            parse_mft_record_checked(&mut rec, 100, 512, &mut out).expect("valid record");
+        let outcome = parse_mft_record_checked(&mut rec, 100, 512, &mut out).expect("valid record");
         assert_eq!(outcome, MftRecordParseOutcome::Parsed { emitted: 1 });
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].file_id, 100);
@@ -1719,7 +1733,8 @@ mod tests {
         let mut off = first_attr;
         let mut fn_off = None;
         while off + 16 <= valid.len() {
-            let atype = u32::from_le_bytes([valid[off], valid[off + 1], valid[off + 2], valid[off + 3]]);
+            let atype =
+                u32::from_le_bytes([valid[off], valid[off + 1], valid[off + 2], valid[off + 3]]);
             if atype == 0xFFFF_FFFF {
                 break;
             }
@@ -1727,7 +1742,12 @@ mod tests {
                 fn_off = Some(off);
                 break;
             }
-            let alen = u32::from_le_bytes([valid[off + 4], valid[off + 5], valid[off + 6], valid[off + 7]]) as usize;
+            let alen = u32::from_le_bytes([
+                valid[off + 4],
+                valid[off + 5],
+                valid[off + 6],
+                valid[off + 7],
+            ]) as usize;
             off += alen;
         }
         let fn_off = fn_off.expect("synthetic record must have $FILE_NAME");
@@ -1753,7 +1773,8 @@ mod tests {
     }
 
     #[test]
-    fn issue81_multi_extent_nonresident_data_preserves_lowest_vcn_zero_size_and_validates_resident() {
+    fn issue81_multi_extent_nonresident_data_preserves_lowest_vcn_zero_size_and_validates_resident()
+    {
         let mut rec = vec![0u8; 1024];
         rec[0..4].copy_from_slice(b"FILE");
         rec[4..6].copy_from_slice(&48u16.to_le_bytes());
@@ -1780,8 +1801,7 @@ mod tests {
         rec[off + 24 + 64] = utf16.len() as u8;
         rec[off + 24 + 65] = 1;
         for (i, u) in utf16.iter().enumerate() {
-            rec[off + 24 + 66 + i * 2..off + 24 + 66 + i * 2 + 2]
-                .copy_from_slice(&u.to_le_bytes());
+            rec[off + 24 + 66 + i * 2..off + 24 + 66 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
         off += attr_len;
 
@@ -1823,9 +1843,8 @@ mod tests {
                 data_off = Some(scan_off);
                 break;
             }
-            scan_off +=
-                u32::from_le_bytes(bad_res[scan_off + 4..scan_off + 8].try_into().unwrap())
-                    as usize;
+            scan_off += u32::from_le_bytes(bad_res[scan_off + 4..scan_off + 8].try_into().unwrap())
+                as usize;
         }
         let d_off = data_off.expect("synthetic record has $DATA");
         bad_res[d_off + 8] = 0; // resident

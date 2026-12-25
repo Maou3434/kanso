@@ -107,7 +107,12 @@ fn mb_i64(bytes: i64) -> f64 {
 
 fn print_cpu_mem(label: &str, m: CpuMemMeasurement, entries: Option<usize>) {
     let throughput = entries
-        .map(|n| format!(" | {:>10.0} files/s", n as f64 / (m.elapsed_ms / 1000.0).max(1e-6)))
+        .map(|n| {
+            format!(
+                " | {:>10.0} files/s",
+                n as f64 / (m.elapsed_ms / 1000.0).max(1e-6)
+            )
+        })
         .unwrap_or_default();
     println!(
         "  {label:<28} wall={:>8.2} ms{throughput} | cpu={:>7.2} ms (1-core {:>5.1}%, host {:>4.1}%) | RSS={:>6.2} MB (delta {:>+6.2} MB, peak {:>6.2} MB, priv {:>6.2} MB)",
@@ -245,7 +250,14 @@ fn run_query_suite(index: &FileIndex, custom_queries: &[String], is_synthetic: b
         ["c", "ca", "car", "carg", "cargo", "cargo."]
     };
     for prefix in curve {
-        let rep = session.search(index, prefix, SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let rep = session.search(
+            index,
+            prefix,
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         println!(
             "  keystroke={:<10} cached={:<5} scanned={:>7} hits={:>7} elapsed={:>7.3} ms ({:>5} us)",
             format!("\"{prefix}\""),
@@ -263,7 +275,11 @@ fn run_persistence_bench(index: &FileIndex, path: &Path) {
     let save_t = ResourceTimer::start();
     let bytes = save_snapshot(index, path).expect("save_snapshot failed");
     let save_m = save_t.finish();
-    println!("  Snapshot file: {} ({:.2} MB)", path.display(), mb(bytes as usize));
+    println!(
+        "  Snapshot file: {} ({:.2} MB)",
+        path.display(),
+        mb(bytes as usize)
+    );
     print_cpu_mem("save_snapshot", save_m, Some(index.len()));
 
     let view_t = ResourceTimer::start();
@@ -372,7 +388,11 @@ fn main() {
 
     if args.watch_secs > 0 {
         if let Some(ref root) = args.crawl {
-            println!("\n[Live IOCP Watcher Idle CPU/RAM ({} s): {}]", args.watch_secs, root.display());
+            println!(
+                "\n[Live IOCP Watcher Idle CPU/RAM ({} s): {}]",
+                args.watch_secs,
+                root.display()
+            );
             let (tx, rx) = mpsc::channel();
             let mut watcher = DirectoryWatcher::start(root.clone(), tx).expect("watcher failed");
             let idle_t = ResourceTimer::start();

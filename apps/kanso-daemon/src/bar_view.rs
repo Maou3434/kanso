@@ -15,7 +15,8 @@ pub fn glass_for_config(cfg: &ReplacementTaskbarConfig, pal: BarThemePalette) ->
     let gp = cfg.resolved_glass_params();
 
     let blur_sigma_pt = (0.8 + gp.frost.powf(1.5) * 14.5).clamp(0.8, 16.0);
-    let refraction = ((gp.depth_pt / 18.0) * 0.72 + (gp.magnification - 1.0) * 4.5).clamp(0.08, 0.85);
+    let refraction =
+        ((gp.depth_pt / 18.0) * 0.72 + (gp.magnification - 1.0) * 4.5).clamp(0.08, 0.85);
     let dispersion = (gp.dispersion * 1.65).clamp(0.0, 0.75);
     let vibrancy = (1.62 - gp.frost * 0.36).clamp(1.12, 1.65);
     let tint_alpha = if pal.dark {
@@ -165,7 +166,9 @@ fn build_center_dock(
     bar_h: f32,
     outer_radius: f32,
 ) -> UiNode {
-    let mut dock = UiNode::row().gap(DOCK_TILE_GAP_PT).align_items(Align::Center);
+    let mut dock = UiNode::row()
+        .gap(DOCK_TILE_GAP_PT)
+        .align_items(Align::Center);
     if entries.is_empty() {
         return dock.child(UiNode::label(
             "No open windows",
@@ -475,10 +478,7 @@ fn build_tooltip_band(
         }
 
         let tip_text = truncate_chars(&entry.tooltip, 52);
-        pill = pill.child(UiNode::label(
-            tip_text,
-            TextStyle::new(10.5, 550, pal.text),
-        ));
+        pill = pill.child(UiNode::label(tip_text, TextStyle::new(10.5, 550, pal.text)));
 
         band = band.child(pill);
     }
@@ -684,10 +684,7 @@ pub fn collapse_contained_rects(mut rects: Vec<kanso_ui::Rect>) -> Vec<kanso_ui:
         let covered = kept.iter().any(|b| {
             let b_r = b.x + b.w;
             let b_b = b.y + b.h;
-            a.x >= b.x - 0.01
-                && a.y >= b.y - 0.01
-                && a_r <= b_r + 0.01
-                && a_b <= b_b + 0.01
+            a.x >= b.x - 0.01 && a.y >= b.y - 0.01 && a_r <= b_r + 0.01 && a_b <= b_b + 0.01
         });
         if !covered {
             kept.push(a);
@@ -724,10 +721,15 @@ mod tests {
         let mut cfg = ReplacementTaskbarConfig::default();
         for position in [BarPosition::Bottom, BarPosition::Top] {
             cfg.position = position;
-            for layout in [BarLayout::SplitIslands, BarLayout::FloatingDock, BarLayout::FullBar] {
+            for layout in [
+                BarLayout::SplitIslands,
+                BarLayout::FloatingDock,
+                BarLayout::FullBar,
+            ] {
                 cfg.layout = layout;
                 let h = cfg.canvas_height_pt();
-                let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
+                let tree =
+                    build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
                 let res = compute_layout(&tree, 1707.0, h);
                 assert!(res.hit_regions.iter().any(|r| r.id == "btn-win-start"));
                 assert!(res.hit_regions.iter().any(|r| r.id == "btn-clock-notify"));
@@ -772,7 +774,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.contains(&"Win+2"), "expected Win+2 badge, got {texts:?}");
+        assert!(
+            texts.contains(&"Win+2"),
+            "expected Win+2 badge, got {texts:?}"
+        );
         assert!(
             texts.iter().any(|t| t.contains("Zen Browser")),
             "expected tooltip text, got {texts:?}"
@@ -883,10 +888,10 @@ mod tests {
             .expect("hover tooltip GlassPill");
 
         // Tooltip itself stays click-through (excluded from interactive_rects).
-        assert!(!hovered_res.is_interactive_point(
-            tip_rect.x + tip_rect.w * 0.5,
-            tip_rect.y + tip_rect.h * 0.5
-        ));
+        assert!(
+            !hovered_res
+                .is_interactive_point(tip_rect.x + tip_rect.w * 0.5, tip_rect.y + tip_rect.h * 0.5)
+        );
 
         // Yet SetWindowRgn encloses the full tooltip pill so Windows does not clip it.
         let regions = compute_window_region_rects(&hovered_res, 0.0, 1707.0, h);
@@ -898,8 +903,7 @@ mod tests {
         }));
 
         // When not hovered, the tooltip headroom stays outside the window region.
-        let idle_tree =
-            build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
+        let idle_tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
         let idle_res = compute_layout(&idle_tree, 1707.0, h);
         let idle_regions = compute_window_region_rects(&idle_res, 0.0, 1707.0, h);
         assert!(!idle_regions.iter().any(|r| r.contains(1707.0 * 0.5, 6.0)));
@@ -934,14 +938,7 @@ mod tests {
 
                         let h = cfg.canvas_height_pt();
                         let tree = build_taskbar_tree(
-                            &cfg,
-                            &entries,
-                            &telemetry,
-                            None,
-                            None,
-                            true,
-                            1707.0,
-                            h,
+                            &cfg, &entries, &telemetry, None, None, true, 1707.0, h,
                         );
                         let res = compute_layout(&tree, 1707.0, h);
                         let glass_pills = res
@@ -953,12 +950,12 @@ mod tests {
 
                         let regions = compute_window_region_rects(&res, 0.0, 1707.0, h);
                         assert!(!regions.is_empty());
-        // Contained child buttons must collapse into minimal outer island + tooltip hulls (<= 5).
-        assert!(
-            regions.len() <= 5,
-            "expected <= 5 collapsed region rects (3 islands + tooltip), got {}",
-            regions.len()
-        );
+                        // Contained child buttons must collapse into minimal outer island + tooltip hulls (<= 5).
+                        assert!(
+                            regions.len() <= 5,
+                            "expected <= 5 collapsed region rects (3 islands + tooltip), got {}",
+                            regions.len()
+                        );
 
                         for id in core_ids {
                             let hr = res
@@ -1002,7 +999,11 @@ mod tests {
         let b = Rect::new(10.008, 10.0, 99.984, 50.0);
         for input in [vec![a, b], vec![b, a]] {
             let kept = collapse_contained_rects(input.clone());
-            assert_eq!(kept.len(), 1, "expected larger outer hull to survive: {kept:?}");
+            assert_eq!(
+                kept.len(),
+                1,
+                "expected larger outer hull to survive: {kept:?}"
+            );
             assert_eq!(kept[0], a);
             for r in input {
                 assert!(is_covered(r, &kept), "rect {r:?} not covered by {kept:?}");
@@ -1107,7 +1108,9 @@ mod tests {
                             .hit_regions
                             .iter()
                             .find(|r| r.id == id)
-                            .unwrap_or_else(|| panic!("missing {id} for {layout:?} w={canvas_w_pt}"));
+                            .unwrap_or_else(|| {
+                                panic!("missing {id} for {layout:?} w={canvas_w_pt}")
+                            });
                         assert!(
                             hr.rect.x >= 0.0 && hr.rect.x + hr.rect.w <= canvas_w_pt + 0.01,
                             "{id} clipped ({:?}) for {layout:?} w={canvas_w_pt} h={bar_height}",

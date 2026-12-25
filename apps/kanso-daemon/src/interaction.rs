@@ -515,7 +515,9 @@ mod tests {
     use crate::notch_view::build_notch_tree;
     use crate::studio_view::build_studio_tree;
     use kanso_notch::{MediaTrackInfo, NotchMode};
-    use kanso_taskbar::{BarLayout, BarPosition, BarTheme, GlassStyle, merge_taskbar_entries, sample_taskbar_entries};
+    use kanso_taskbar::{
+        BarLayout, BarPosition, BarTheme, GlassStyle, merge_taskbar_entries, sample_taskbar_entries,
+    };
     use kanso_ui::layout::compute_layout;
     use kanso_win32::{DesktopWindow, MasterAudioState, SystemMetricsSnapshot};
 
@@ -603,10 +605,7 @@ mod tests {
                 let (up_act, _) = st.handle_left_up(cx, cy, &mut cfg, &mut notch, &layout);
 
                 let resolved = down_act.or(up_act).unwrap_or_else(|| {
-                    panic!(
-                        "clicking {} on {tab:?} produced no StudioAction",
-                        region.id
-                    )
+                    panic!("clicking {} on {tab:?} produced no StudioAction", region.id)
                 });
                 assert_ne!(
                     resolved,
@@ -851,7 +850,10 @@ mod tests {
 
         // Normal press + release on mute fires ToggleMute.
         st.handle_left_down(mx, my, &layout);
-        assert_eq!(st.handle_left_up(mx, my, &layout), Some(NotchCommand::ToggleMute));
+        assert_eq!(
+            st.handle_left_up(mx, my, &layout),
+            Some(NotchCommand::ToggleMute)
+        );
 
         // Reset pointer state (called when hiding or going click-through) clears all hover/press state.
         assert!(st.handle_mouse_move(mx, my, &layout).0);
@@ -895,25 +897,58 @@ mod tests {
         let mut st = NotchInteractionState::default();
 
         let expected = [
-            ("notch-slide-media", NotchCommand::SelectSlide(NotchSlide::MediaHub)),
-            ("notch-slide-controls", NotchCommand::SelectSlide(NotchSlide::QuickControls)),
+            (
+                "notch-slide-media",
+                NotchCommand::SelectSlide(NotchSlide::MediaHub),
+            ),
+            (
+                "notch-slide-controls",
+                NotchCommand::SelectSlide(NotchSlide::QuickControls),
+            ),
             ("notch-vol-down", NotchCommand::VolumeDown),
             ("notch-mute", NotchCommand::ToggleMute),
             ("notch-vol-up", NotchCommand::VolumeUp),
             ("notch-studio", NotchCommand::OpenStudioNotchTab),
-            ("notch-qs-wifi", NotchCommand::OpenQuickSetting(QuickSettingKind::Wifi)),
-            ("notch-qs-bluetooth", NotchCommand::OpenQuickSetting(QuickSettingKind::Bluetooth)),
-            ("notch-qs-airplane", NotchCommand::OpenQuickSetting(QuickSettingKind::Airplane)),
-            ("notch-qs-nightlight", NotchCommand::OpenQuickSetting(QuickSettingKind::NightLight)),
-            ("notch-qs-focus", NotchCommand::OpenQuickSetting(QuickSettingKind::Focus)),
-            ("notch-qs-battery", NotchCommand::OpenQuickSetting(QuickSettingKind::Battery)),
-            ("notch-qs-display", NotchCommand::OpenQuickSetting(QuickSettingKind::Display)),
-            ("notch-qs-project", NotchCommand::OpenQuickSetting(QuickSettingKind::Project)),
+            (
+                "notch-qs-wifi",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Wifi),
+            ),
+            (
+                "notch-qs-bluetooth",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Bluetooth),
+            ),
+            (
+                "notch-qs-airplane",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Airplane),
+            ),
+            (
+                "notch-qs-nightlight",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::NightLight),
+            ),
+            (
+                "notch-qs-focus",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Focus),
+            ),
+            (
+                "notch-qs-battery",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Battery),
+            ),
+            (
+                "notch-qs-display",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Display),
+            ),
+            (
+                "notch-qs-project",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Project),
+            ),
             (
                 "notch-qs-accessibility",
                 NotchCommand::OpenQuickSetting(QuickSettingKind::Accessibility),
             ),
-            ("notch-qs-sound", NotchCommand::OpenQuickSetting(QuickSettingKind::Sound)),
+            (
+                "notch-qs-sound",
+                NotchCommand::OpenQuickSetting(QuickSettingKind::Sound),
+            ),
         ];
 
         for (id, cmd) in expected {
@@ -944,7 +979,10 @@ mod tests {
             st.handle_mouse_move(slider.x + slider.w * 0.75, sy, &layout),
             (true, Some(NotchCommand::SetVolumePct(75)))
         );
-        assert_eq!(st.handle_left_up(slider.x + slider.w * 0.75, sy, &layout), None);
+        assert_eq!(
+            st.handle_left_up(slider.x + slider.w * 0.75, sy, &layout),
+            None
+        );
     }
 
     #[test]
@@ -985,14 +1023,7 @@ mod tests {
                 };
                 let canvas_h = cfg.canvas_height_pt();
                 let tree = build_taskbar_tree(
-                    &cfg,
-                    &entries,
-                    &telemetry,
-                    None,
-                    None,
-                    true,
-                    1707.0,
-                    canvas_h,
+                    &cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h,
                 );
                 let layout = compute_layout(&tree, 1707.0, canvas_h);
                 let regions = compute_window_region_rects(&layout, 0.0, 1707.0, canvas_h);
@@ -1019,7 +1050,10 @@ mod tests {
                         regions.iter().any(|r| r.contains(cx, cy)),
                         "{hit_id} must be enclosed by SetWindowRgn"
                     );
-                    assert_eq!(layout.hit_test(cx, cy).map(|h| h.id.as_str()), Some(hit_id.as_str()));
+                    assert_eq!(
+                        layout.hit_test(cx, cy).map(|h| h.id.as_str()),
+                        Some(hit_id.as_str())
+                    );
 
                     let mut st = TaskbarInteractionState::default();
                     let mut entries_copy = entries.clone();
@@ -1085,7 +1119,9 @@ mod tests {
         let mut entries = sample_taskbar_entries();
         let mut order = Vec::new();
         let canvas_h = cfg.canvas_height_pt();
-        let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h);
+        let tree = build_taskbar_tree(
+            &cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h,
+        );
         let layout = compute_layout(&tree, 1707.0, canvas_h);
 
         let first = layout
@@ -1104,8 +1140,15 @@ mod tests {
             vec![TaskbarCommand::HoldOpenInc, TaskbarCommand::MarkDirty]
         );
 
-        let move_cmds =
-            st.handle_mouse_move(cx + 52.0, cy, &cfg, 1707.0, &layout, &mut entries, &mut order);
+        let move_cmds = st.handle_mouse_move(
+            cx + 52.0,
+            cy,
+            &cfg,
+            1707.0,
+            &layout,
+            &mut entries,
+            &mut order,
+        );
         assert!(move_cmds.contains(&TaskbarCommand::SyncSharedEntries));
         assert_eq!(entries[1].id, "sample-explorer");
         assert_eq!(st.active_drag_entry_id(), Some("sample-explorer"));
@@ -1128,7 +1171,9 @@ mod tests {
         let telemetry = sample_telemetry();
         let entries = sample_taskbar_entries();
         let canvas_h = cfg.canvas_height_pt();
-        let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h);
+        let tree = build_taskbar_tree(
+            &cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h,
+        );
         let layout = compute_layout(&tree, 1707.0, canvas_h);
 
         let icon = layout
@@ -1171,7 +1216,9 @@ mod tests {
         let entries = sample_taskbar_entries();
         let telemetry = SystemMetricsSnapshot::deterministic_default();
         let canvas_h = cfg.canvas_height_pt();
-        let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h);
+        let tree = build_taskbar_tree(
+            &cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h,
+        );
         let layout = compute_layout(&tree, 1707.0, canvas_h);
         let first_hit = layout
             .hit_regions

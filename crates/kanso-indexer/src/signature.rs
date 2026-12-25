@@ -70,12 +70,7 @@ pub fn query_substring_mask(lower_query: &[u8]) -> u64 {
 /// `base_idx + offset` for every match into `out`.
 ///
 /// Uses runtime-dispatched AVX2 (`vpand` + `vpcmpeqq` + `vmovmskpd`, 4 entries per cycle) on x86_64.
-pub fn filter_signatures_indices(
-    sigs: &[u64],
-    base_idx: u32,
-    query_mask: u64,
-    out: &mut Vec<u32>,
-) {
+pub fn filter_signatures_indices(sigs: &[u64], base_idx: u32, query_mask: u64, out: &mut Vec<u32>) {
     if query_mask == 0 {
         out.extend(base_idx..base_idx + sigs.len() as u32);
         return;
@@ -152,7 +147,10 @@ mod tests {
     #[test]
     fn substring_mask_matches_all_valid_candidates() {
         let names = ["cargo.toml", "lappy_taskbar.rs", "readme.md", "config.json"];
-        let sigs: Vec<u64> = names.iter().map(|n| compute_signature(n.as_bytes())).collect();
+        let sigs: Vec<u64> = names
+            .iter()
+            .map(|n| compute_signature(n.as_bytes()))
+            .collect();
         let q = query_substring_mask(b"config");
         let mut hits = Vec::new();
         filter_signatures_indices(&sigs, 10, q, &mut hits);

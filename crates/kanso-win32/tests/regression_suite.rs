@@ -23,7 +23,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-use kanso_win32::mft::{apply_usa_fixup, ntfs_filetime_to_unix_secs, parse_data_runlist, parse_mft_record};
+use kanso_win32::mft::{
+    apply_usa_fixup, ntfs_filetime_to_unix_secs, parse_data_runlist, parse_mft_record,
+};
 use kanso_win32::windows::extract_exe_stem_from_lnk_bytes;
 use kanso_win32::{
     DirectoryWatcher, ResourceTimer, SystemMetricsSnapshot, SystemTelemetrySampler, WatchEventKind,
@@ -77,24 +79,23 @@ fn directory_watcher_live_iocp_create_modify_rename_delete() {
     let f1 = root.join("alpha.txt");
     let f2 = root.join("beta.txt");
     let mut events = Vec::new();
-    let wait_for = |events: &mut Vec<kanso_win32::DirectoryWatchEvent>,
-                    kind: WatchEventKind,
-                    needle: &str| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
+    let wait_for =
+        |events: &mut Vec<kanso_win32::DirectoryWatchEvent>, kind: WatchEventKind, needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    events.push(ev);
+                }
+                if events
+                    .iter()
+                    .any(|e| e.kind == kind && e.rel_path.contains(needle))
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            if events
-                .iter()
-                .any(|e| e.kind == kind && e.rel_path.contains(needle))
-            {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        false
-    };
+            false
+        };
 
     std::fs::write(&f1, b"hello").expect("create file");
     assert!(
@@ -307,7 +308,10 @@ fn telemetry_hotkeys_icons_backdrop_and_metrics() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    assert_eq!(extract_exe_stem_from_lnk_bytes(&utf16), Some("wt".to_owned()));
+    assert_eq!(
+        extract_exe_stem_from_lnk_bytes(&utf16),
+        Some("wt".to_owned())
+    );
 
     // Backdrop non-black check
     assert!(!bgra_has_non_black(&[]));

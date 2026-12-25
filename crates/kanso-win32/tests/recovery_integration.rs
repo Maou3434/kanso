@@ -144,8 +144,7 @@ fn child_recovery_scenario_worker() {
     let event_name = std::env::var("KANSO_TEST_EVENT").expect("KANSO_TEST_EVENT");
     let mutex_name = std::env::var("KANSO_TEST_MUTEX").expect("KANSO_TEST_MUTEX");
     let ready_path = PathBuf::from(std::env::var("KANSO_TEST_READY").expect("KANSO_TEST_READY"));
-    let marker_path =
-        PathBuf::from(std::env::var("KANSO_TEST_MARKER").expect("KANSO_TEST_MARKER"));
+    let marker_path = PathBuf::from(std::env::var("KANSO_TEST_MARKER").expect("KANSO_TEST_MARKER"));
 
     if mode == "ctrl_break_console_driver" {
         // SAFETY: Allocates a private console for this isolated helper process so
@@ -560,11 +559,10 @@ fn shell_controller_lock_reacquires_abandoned_mutex_after_forced_termination() {
         "second in-process acquisition must fail while held"
     );
     let mx_clone = mutex_name.clone();
-    let other_thread_acquired = std::thread::spawn(move || {
-        ShellControllerLock::try_acquire(&mx_clone).is_some()
-    })
-    .join()
-    .expect("join contending thread");
+    let other_thread_acquired =
+        std::thread::spawn(move || ShellControllerLock::try_acquire(&mx_clone).is_some())
+            .join()
+            .expect("join contending thread");
     assert!(
         !other_thread_acquired,
         "contending thread must not acquire held mutex"

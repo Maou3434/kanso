@@ -12,6 +12,29 @@ if [ -d "/c/msys64/ucrt64/bin" ]; then
 fi
 export PATH
 
+# Reject staged merge-conflict markers in added lines.
+if git diff --cached --diff-filter=ACMR -U0 | grep -qE '^\+(<{7} |>{7} |={7}$)'; then
+  echo "PRE-COMMIT FAILED: Merge conflict marker detected in staged changes." >&2
+  exit 1
+fi
+
+# Reject accidental large staged blobs (> 5 MiB).
+MAX_BYTES=5242880
+OVER_LIMIT="$(
+  git diff --cached --name-only --diff-filter=ACM | while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    size="$(git cat-file -s ":$file" 2>/dev/null || echo 0)"
+    if [ "$size" -gt "$MAX_BYTES" ]; then
+      printf '%s (%s bytes)\n' "$file" "$size"
+    fi
+  done
+)"
+if [ -n "$OVER_LIMIT" ]; then
+  echo "PRE-COMMIT FAILED: Staged file(s) exceed 5 MiB limit:" >&2
+  printf '%s\n' "$OVER_LIMIT" >&2
+  exit 1
+fi
+
 PS_EXE="powershell.exe"
 if ! command -v "$PS_EXE" >/dev/null 2>&1; then
   PS_EXE="pwsh"
@@ -19,5 +42,9 @@ fi
 
 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-registry-guard.ps1"
 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-architecture-guard.ps1"
+
+if cargo fmt --version >/dev/null 2>&1; then
+  cargo fmt --all -- --check
+fi
 
 cargo check --workspace --all-targets

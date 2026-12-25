@@ -352,7 +352,8 @@ impl ReplacementTaskbarConfig {
             dispersion: (base.dispersion * ref_scale).clamp(0.0, 0.30),
             magnification: 1.0 + (base.magnification - 1.0) * ref_scale,
             frost,
-            rim: (base.rim * (0.45 + self.glass_refraction.clamp(0.0, 1.0) * 0.65)).clamp(0.25, 1.40),
+            rim: (base.rim * (0.45 + self.glass_refraction.clamp(0.0, 1.0) * 0.65))
+                .clamp(0.25, 1.40),
             tint_amount: if self.theme == BarTheme::DaylightGlass {
                 (base.tint_amount + 0.18).clamp(0.32, 0.60)
             } else {
@@ -476,7 +477,10 @@ impl AutoHideController {
                 // Allow slight negative overshoot (-reveal_px) so pushing the pointer hard under
                 // the bottom/top monitor edge reliably wakes and keeps the taskbar open.
                 let valid = in_x && edge_dist_px >= -reveal_px;
-                (valid && edge_dist_px <= reveal_px, valid && edge_dist_px <= keep_px)
+                (
+                    valid && edge_dist_px <= reveal_px,
+                    valid && edge_dist_px <= keep_px,
+                )
             }
             None => (false, false),
         };
@@ -829,9 +833,7 @@ pub fn custom_order_file_path() -> std::path::PathBuf {
                 .join("taskbar_order.txt");
         }
     }
-    std::env::temp_dir()
-        .join("Kanso")
-        .join("taskbar_order.txt")
+    std::env::temp_dir().join("Kanso").join("taskbar_order.txt")
 }
 
 /// Legacy user data path (`%LOCALAPPDATA%\LappyTools\taskbar_order.txt`) checked for transparent migration.
@@ -1056,15 +1058,16 @@ pub const fn shortcut_label_for_index(idx: usize) -> Option<&'static str> {
 /// Deterministic preview entries shown in Settings preview and `--snap` headless renders.
 #[must_use]
 pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
-    let mk_win = |hwnd: isize, title: &str, stem: &str, focused: bool, minimized: bool| DesktopWindow {
-        hwnd,
-        pid: 1000 + hwnd as u32,
-        title: title.to_owned(),
-        exe_path: String::new(),
-        exe_stem: stem.to_owned(),
-        is_focused: focused,
-        is_minimized: minimized,
-    };
+    let mk_win =
+        |hwnd: isize, title: &str, stem: &str, focused: bool, minimized: bool| DesktopWindow {
+            hwnd,
+            pid: 1000 + hwnd as u32,
+            title: title.to_owned(),
+            exe_path: String::new(),
+            exe_stem: stem.to_owned(),
+            is_focused: focused,
+            is_minimized: minimized,
+        };
 
     vec![
         TaskbarEntry {
@@ -1109,7 +1112,13 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
             tooltip: "Windows Terminal (PowerShell)".into(),
             icon_key: "sample-terminal".into(),
             launch_path: None,
-            windows: vec![mk_win(4, "Windows Terminal", "windowsterminal", false, true)],
+            windows: vec![mk_win(
+                4,
+                "Windows Terminal",
+                "windowsterminal",
+                false,
+                true,
+            )],
             is_focused: false,
             is_minimized: true,
             accent_hue: 165.0,
@@ -1207,10 +1216,7 @@ mod tests {
     #[test]
     fn custom_order_reorders_and_preserves_new_apps() {
         let mut entries = sample_taskbar_entries();
-        let mut order = vec![
-            "sample-code".to_owned(),
-            "sample-explorer".to_owned(),
-        ];
+        let mut order = vec!["sample-code".to_owned(), "sample-explorer".to_owned()];
         apply_custom_order(&mut entries, &order);
         assert_eq!(entries[0].id, "sample-code");
         assert_eq!(entries[1].id, "sample-explorer");
@@ -1271,75 +1277,187 @@ mod tests {
 
         // Far from bottom edge stays hidden.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 600)), mon, 58.0, false, 100),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 600)),
+                mon,
+                58.0,
+                false,
+                100
+            ),
             AutoHideTransition::Unchanged
         );
 
         // Pushing to the bottom edge (1077 or slightly under at 1080) reveals immediately.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 1080)), mon, 58.0, false, 150),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 1080)),
+                mon,
+                58.0,
+                false,
+                150
+            ),
             AutoHideTransition::Reveal
         );
         assert!(ctrl.is_revealed());
 
         // Moving up within bar + hysteresis padding (1079 - 1015 = 64 <= 68) stays revealed.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 1015)), mon, 58.0, false, 200),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 1015)),
+                mon,
+                58.0,
+                false,
+                200
+            ),
             AutoHideTransition::Unchanged
         );
 
         // Leaving keep-open zone starts the hide timer without hiding immediately (< 220 ms).
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 300),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                300
+            ),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 450),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                450
+            ),
             AutoHideTransition::Unchanged
         );
 
         // Re-entering keep-open zone cancels the pending timer.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 1030)), mon, 58.0, false, 500),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 1030)),
+                mon,
+                58.0,
+                false,
+                500
+            ),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 600),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                600
+            ),
             AutoHideTransition::Unchanged
         );
 
         // Reaching delay threshold while hold_open=true keeps it open.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, true, 900),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                true,
+                900
+            ),
             AutoHideTransition::Unchanged
         );
 
         // Releasing hold_open starts fresh delay, then hides cleanly once 220 ms elapsed.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 950),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                950
+            ),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1170),
+            ctrl.step(
+                true,
+                BarPosition::Bottom,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                1170
+            ),
             AutoHideTransition::Hide
         );
         assert!(!ctrl.is_revealed());
 
         // Top edge reveal also works and disabling auto-hide forces reveal.
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 2)), mon, 58.0, false, 1200),
+            ctrl.step(
+                true,
+                BarPosition::Top,
+                Some((500, 2)),
+                mon,
+                58.0,
+                false,
+                1200
+            ),
             AutoHideTransition::Reveal
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1250),
+            ctrl.step(
+                true,
+                BarPosition::Top,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                1250
+            ),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1470),
+            ctrl.step(
+                true,
+                BarPosition::Top,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                1470
+            ),
             AutoHideTransition::Hide
         );
         assert_eq!(
-            ctrl.step(false, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1500),
+            ctrl.step(
+                false,
+                BarPosition::Top,
+                Some((500, 700)),
+                mon,
+                58.0,
+                false,
+                1500
+            ),
             AutoHideTransition::Reveal
         );
     }
@@ -1421,10 +1539,8 @@ mod tests {
 
     #[test]
     fn load_custom_order_migrates_legacy_lappytools_file() {
-        let base = std::env::temp_dir().join(format!(
-            "kanso-order-migration-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("kanso-order-migration-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let primary = base.join("Kanso").join("taskbar_order.txt");
         let legacy = base.join("LappyTools").join("taskbar_order.txt");
@@ -1478,7 +1594,10 @@ mod tests {
             cfg.bar_height = bad_h;
             cfg.corner_radius = 18.0;
             let r = cfg.effective_radius();
-            assert!((6.0..=32.0).contains(&r), "unexpected radius {r} for bar_height={bad_h}");
+            assert!(
+                (6.0..=32.0).contains(&r),
+                "unexpected radius {r} for bar_height={bad_h}"
+            );
         }
 
         // 2. `shortcut_matches_window`: reject false substring merges (`obs` -> "Obsidian",
@@ -1543,7 +1662,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "atomic write must leave zero .tmp files");
+        assert!(
+            leftovers.is_empty(),
+            "atomic write must leave zero .tmp files"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1555,7 +1677,8 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let dir_path = std::env::temp_dir().join(format!("kanso-order-bounds-{}", std::process::id()));
+        let dir_path =
+            std::env::temp_dir().join(format!("kanso-order-bounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir_path);
         std::fs::create_dir_all(&dir_path).expect("mkdir");
         let dir = TempDirGuard(dir_path);
@@ -1563,7 +1686,11 @@ mod tests {
         let none_path = dir.0.join("missing.txt");
 
         // 1. Deduplicates preserving first-seen order and caps at MAX_ORDER_ENTRIES (512).
-        let mut lines = vec!["pin:first".to_owned(), "exe:dup".to_owned(), "pin:first".to_owned()];
+        let mut lines = vec![
+            "pin:first".to_owned(),
+            "exe:dup".to_owned(),
+            "pin:first".to_owned(),
+        ];
         for i in 0..600 {
             lines.push(format!("exe:app-{i}"));
         }

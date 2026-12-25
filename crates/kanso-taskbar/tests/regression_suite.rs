@@ -100,21 +100,45 @@ fn auto_hide_top_edge_overshoot_hold_open_and_disable_recovery() {
 
     // Cursor outside monitor horizontal span must not reveal
     assert_eq!(
-        ctrl.step(true, BarPosition::Top, Some((-10, 1)), mon, 62.0, false, 100),
+        ctrl.step(
+            true,
+            BarPosition::Top,
+            Some((-10, 1)),
+            mon,
+            62.0,
+            false,
+            100
+        ),
         AutoHideTransition::Unchanged
     );
     assert!(!ctrl.is_revealed());
 
     // Slight negative overshoot (-2px) on top edge still reveals reliably
     assert_eq!(
-        ctrl.step(true, BarPosition::Top, Some((500, -2)), mon, 62.0, false, 120),
+        ctrl.step(
+            true,
+            BarPosition::Top,
+            Some((500, -2)),
+            mon,
+            62.0,
+            false,
+            120
+        ),
         AutoHideTransition::Reveal
     );
     assert!(ctrl.is_revealed());
 
     // Moving far away with hold_open = true must never hide even past delay
     assert_eq!(
-        ctrl.step(true, BarPosition::Top, Some((500, 600)), mon, 62.0, true, 140),
+        ctrl.step(
+            true,
+            BarPosition::Top,
+            Some((500, 600)),
+            mon,
+            62.0,
+            true,
+            140
+        ),
         AutoHideTransition::Unchanged
     );
     assert_eq!(
@@ -133,7 +157,15 @@ fn auto_hide_top_edge_overshoot_hold_open_and_disable_recovery() {
 
     // Releasing hold_open starts grace delay, then hides after AUTO_HIDE_DELAY_MS
     assert_eq!(
-        ctrl.step(true, BarPosition::Top, Some((500, 600)), mon, 62.0, false, 1000),
+        ctrl.step(
+            true,
+            BarPosition::Top,
+            Some((500, 600)),
+            mon,
+            62.0,
+            false,
+            1000
+        ),
         AutoHideTransition::Unchanged
     );
     assert_eq!(
@@ -303,7 +335,10 @@ fn custom_order_reordering_persistence_and_migration() {
     std::fs::write(&legacy, "  pin:zen  \n\nexe:code\n").expect("write legacy");
     let migrated = load_custom_order_from_paths(&primary, &legacy);
     assert_eq!(migrated, vec!["pin:zen", "exe:code"]);
-    assert!(primary.exists(), "migrated order should be written to primary");
+    assert!(
+        primary.exists(),
+        "migrated order should be written to primary"
+    );
 
     // Primary takes precedence once present
     std::fs::write(&primary, "exe:terminal\npin:zen\n").expect("write primary");
@@ -335,7 +370,10 @@ fn entry_activation_and_shortcut_labels_exhaustive() {
         tooltip: "Code".to_owned(),
         icon_key: "code".to_owned(),
         launch_path: None,
-        windows: vec![mk_win(10, "W1", "code", false, true), mk_win(20, "W2", "code", true, false)],
+        windows: vec![
+            mk_win(10, "W1", "code", false, true),
+            mk_win(20, "W2", "code", true, false),
+        ],
         is_focused: true,
         is_minimized: false,
         accent_hue: 0.0,
@@ -353,7 +391,10 @@ fn entry_activation_and_shortcut_labels_exhaustive() {
 
     // All minimized multi-window entry focuses first window
     let all_min = TaskbarEntry {
-        windows: vec![mk_win(10, "W1", "code", false, true), mk_win(20, "W2", "code", false, true)],
+        windows: vec![
+            mk_win(10, "W1", "code", false, true),
+            mk_win(20, "W2", "code", false, true),
+        ],
         is_focused: false,
         is_minimized: true,
         ..running_no_pin.clone()
@@ -419,7 +460,8 @@ fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows(
         assert_eq!(pinned_hwnds, vec![100, 200, 300]);
 
         let unpinned_merged = merge_taskbar_entries(&[], &wins, false);
-        let unpinned_hwnds: Vec<isize> = unpinned_merged[0].windows.iter().map(|w| w.hwnd).collect();
+        let unpinned_hwnds: Vec<isize> =
+            unpinned_merged[0].windows.iter().map(|w| w.hwnd).collect();
         assert_eq!(unpinned_hwnds, vec![100, 200, 300]);
     }
 
@@ -433,7 +475,10 @@ fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows(
         ],
         true,
     );
-    assert_eq!(resolve_entry_activation(&poll1[0], false), EntryAction::Focus(200));
+    assert_eq!(
+        resolve_entry_activation(&poll1[0], false),
+        EntryAction::Focus(200)
+    );
 
     let poll2 = merge_taskbar_entries(
         &pinned,
@@ -444,7 +489,10 @@ fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows(
         ],
         true,
     );
-    assert_eq!(resolve_entry_activation(&poll2[0], false), EntryAction::Focus(300));
+    assert_eq!(
+        resolve_entry_activation(&poll2[0], false),
+        EntryAction::Focus(300)
+    );
 
     let poll3 = merge_taskbar_entries(
         &pinned,
@@ -455,7 +503,10 @@ fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows(
         ],
         true,
     );
-    assert_eq!(resolve_entry_activation(&poll3[0], false), EntryAction::Focus(100));
+    assert_eq!(
+        resolve_entry_activation(&poll3[0], false),
+        EntryAction::Focus(100)
+    );
 
     // 3. Unpinned app groups stay in deterministic order regardless of which window is on top.
     let order_a = merge_taskbar_entries(

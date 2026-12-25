@@ -50,7 +50,10 @@ pub struct DirectorySyncController {
 
 impl DirectorySyncController {
     /// Performs an initial crawl of `root` and returns a ready [`DirectorySyncController`].
-    pub fn build(root: PathBuf, threads: Option<usize>) -> Result<(Self, IndexBuildInfo), IndexerError> {
+    pub fn build(
+        root: PathBuf,
+        threads: Option<usize>,
+    ) -> Result<(Self, IndexBuildInfo), IndexerError> {
         let (index, info) = index_directory(&root, threads)?;
         let state = if info.is_complete {
             DirectorySyncState::InSync
@@ -189,7 +192,10 @@ impl DirectorySyncController {
     /// Synchronously reconciles the index against `self.root`, resetting state to
     /// [`DirectorySyncState::NeedsRescan`] if the crawl fails so the controller never sticks in
     /// [`DirectorySyncState::Reconciling`].
-    pub fn reconcile_now(&mut self, threads: Option<usize>) -> Result<IndexBuildInfo, IndexerError> {
+    pub fn reconcile_now(
+        &mut self,
+        threads: Option<usize>,
+    ) -> Result<IndexBuildInfo, IndexerError> {
         const MAX_PASSES: usize = 4;
         let mut last_info = None;
         for _ in 0..MAX_PASSES {
@@ -240,7 +246,11 @@ mod tests {
 
         // Mutate filesystem while simulating a watcher ring-buffer overflow
         fs::remove_file(dir.join("sub").join("delete_me.txt")).unwrap();
-        fs::write(dir.join("sub").join("created_during_overflow.rs"), "fn ok() {}").unwrap();
+        fs::write(
+            dir.join("sub").join("created_during_overflow.rs"),
+            "fn ok() {}",
+        )
+        .unwrap();
 
         let action = ctrl.on_watch_event(DirectoryWatchEvent {
             kind: WatchEventKind::Overflow,
@@ -305,10 +315,7 @@ mod tests {
 
     #[test]
     fn reconcile_now_resets_state_to_needs_rescan_when_directory_fails() {
-        let dir = std::env::temp_dir().join(format!(
-            "kanso_reconcile_err_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("kanso_reconcile_err_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("seed.txt"), "ok").unwrap();

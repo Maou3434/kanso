@@ -103,11 +103,31 @@ fn layout_z_order_hit_testing_alignment_and_commands() {
         );
 
     let res = compute_layout(&root, 600.0, 120.0);
-    assert!(res.commands.iter().any(|c| matches!(c, DrawCmd::GlassPill { .. })));
-    assert!(res.commands.iter().any(|c| matches!(c, DrawCmd::Icon { .. })));
-    assert!(res.commands.iter().any(|c| matches!(c, DrawCmd::Text { .. })));
-    assert!(res.commands.iter().any(|c| matches!(c, DrawCmd::FillRoundedRect { .. })));
-    assert!(res.commands.iter().any(|c| matches!(c, DrawCmd::StrokeRoundedRect { .. })));
+    assert!(
+        res.commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::GlassPill { .. }))
+    );
+    assert!(
+        res.commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Icon { .. }))
+    );
+    assert!(
+        res.commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Text { .. }))
+    );
+    assert!(
+        res.commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillRoundedRect { .. }))
+    );
+    assert!(
+        res.commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::StrokeRoundedRect { .. }))
+    );
 
     let icon_region = res
         .hit_regions
@@ -128,7 +148,10 @@ fn layout_z_order_hit_testing_alignment_and_commands() {
 
 #[test]
 fn single_instance_guard_exclusivity_and_release() {
-    let name = format!("Local\\KansoRegressionSingleInstance_{}", std::process::id());
+    let name = format!(
+        "Local\\KansoRegressionSingleInstance_{}",
+        std::process::id()
+    );
     let g1 = SingleInstanceGuard::acquire(&name).expect("first lock acquire");
     assert!(
         SingleInstanceGuard::acquire(&name).is_none(),
@@ -197,7 +220,9 @@ fn d3d11_d2d_directcomposition_and_hlsl_liquid_glass_end_to_end() {
         .render_with_transform(&layout.commands, 640.0, 80.0, 4.0, 0.75)
         .expect("render transformed frame");
 
-    renderer.resize(800, 96, 1.25).expect("resize swapchain + DPI");
+    renderer
+        .resize(800, 96, 1.25)
+        .expect("resize swapchain + DPI");
     renderer
         .render(&layout.commands, 640.0, 76.8)
         .expect("render after resize");
@@ -243,8 +268,16 @@ fn issue_22_device_loss_classification_covers_d2d_and_dxgi_codes() {
 #[test]
 fn issue_22_device_removed_reset_resize_failure_and_adapter_change_recovery() {
     let _guard = GPU_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let win = OverlayWindow::new("Kanso GPU Recovery Test", -32000, -32000, 640, 80, 1.0, true)
-        .expect("create offscreen OverlayWindow");
+    let win = OverlayWindow::new(
+        "Kanso GPU Recovery Test",
+        -32000,
+        -32000,
+        640,
+        80,
+        1.0,
+        true,
+    )
+    .expect("create offscreen OverlayWindow");
     win.set_visible(false);
 
     let mut renderer =
@@ -349,7 +382,10 @@ fn issue_22_device_removed_reset_resize_failure_and_adapter_change_recovery() {
     );
     assert_eq!(renderer.dimensions_px(), before_dims);
     assert!((renderer.scale() - before_scale).abs() < 1e-4);
-    assert!(renderer.is_device_ready(), "failed resize must rebind previous target");
+    assert!(
+        renderer.is_device_ready(),
+        "failed resize must rebind previous target"
+    );
     renderer
         .render(&layout.commands, 640.0, 80.0)
         .expect("render must still succeed after failed oversized resize");
@@ -406,15 +442,26 @@ fn issue_22_device_removed_reset_resize_failure_and_adapter_change_recovery() {
 #[test]
 fn issue_20_explorer_restart_taskbar_created_message_emits_overlay_event() {
     let _guard = GPU_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let win = OverlayWindow::new("Kanso Explorer Restart Test", -32000, -32000, 320, 48, 1.0, false)
-        .expect("create offscreen OverlayWindow");
+    let win = OverlayWindow::new(
+        "Kanso Explorer Restart Test",
+        -32000,
+        -32000,
+        320,
+        48,
+        1.0,
+        false,
+    )
+    .expect("create offscreen OverlayWindow");
     win.set_visible(false);
 
     let msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
     // SAFETY: Querying Windows' registered `TaskbarCreated` broadcast message ID and sending it
     // directly to our own hidden test HWND (never broadcasting to the live desktop).
     let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(msg_name.as_ptr())) };
-    assert_ne!(tb_msg, 0, "RegisterWindowMessageW(TaskbarCreated) must succeed");
+    assert_ne!(
+        tb_msg, 0,
+        "RegisterWindowMessageW(TaskbarCreated) must succeed"
+    );
 
     // SAFETY: Delivering the registered `TaskbarCreated` message to our own offscreen HWND.
     unsafe {

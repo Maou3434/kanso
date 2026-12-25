@@ -186,7 +186,9 @@ pub fn load_persisted_index(path: &Path) -> std::io::Result<FileIndex> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanso_win32::{MftError, MftScanBackend, MftScanResult, RawFileRecord, UsnJournalCheckpoint};
+    use kanso_win32::{
+        MftError, MftScanBackend, MftScanResult, RawFileRecord, UsnJournalCheckpoint,
+    };
 
     #[test]
     fn issue88_index_volume_fallback_and_post_hydration_completeness() {

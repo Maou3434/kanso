@@ -67,13 +67,27 @@ impl StudioTab {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "Taskbar layout, Liquid Glass material, color theme, and screen edge",
-            Self::Dimensions => "Fine-tune height, corner radius, floating margin, frost, and refraction",
-            Self::ShellPrivacy => "Native Windows taskbar replacement, work area, auto-hide, and capture privacy",
-            Self::Shortcuts => "Global Win + 1..0 and Win + A keyboard hooks and ergonomics reference",
-            Self::Notch => "Top-center MacBook & NotchPixel island with live Now Playing media and system HUD",
-            Self::Modules => "Pluggable Kanso desktop customizer modules (Taskbar, Notch, DWM, Theme Sync)",
-            Self::Diagnostics => "Zero-registry safety audit, display geometry, and instant taskbar recovery",
+            Self::Appearance => {
+                "Taskbar layout, Liquid Glass material, color theme, and screen edge"
+            }
+            Self::Dimensions => {
+                "Fine-tune height, corner radius, floating margin, frost, and refraction"
+            }
+            Self::ShellPrivacy => {
+                "Native Windows taskbar replacement, work area, auto-hide, and capture privacy"
+            }
+            Self::Shortcuts => {
+                "Global Win + 1..0 and Win + A keyboard hooks and ergonomics reference"
+            }
+            Self::Notch => {
+                "Top-center MacBook & NotchPixel island with live Now Playing media and system HUD"
+            }
+            Self::Modules => {
+                "Pluggable Kanso desktop customizer modules (Taskbar, Notch, DWM, Theme Sync)"
+            }
+            Self::Diagnostics => {
+                "Zero-registry safety audit, display geometry, and instant taskbar recovery"
+            }
         }
     }
 }
@@ -608,7 +622,14 @@ fn action_button(
         .justify(Align::Center)
         .align_items(Align::Center)
         .fill(bg)
-        .border(0.7, if danger { p.danger_text.with_alpha(0.4) } else { p.border })
+        .border(
+            0.7,
+            if danger {
+                p.danger_text.with_alpha(0.4)
+            } else {
+                p.border
+            },
+        )
         .child(UiNode::label(label, TextStyle::new(11.0, 600, fg)))
 }
 
@@ -628,14 +649,11 @@ fn nav_item(
     } else {
         RgbaColor::new(0, 0, 0, 0)
     };
-    let indicator = UiNode::row()
-        .size(3.0, 14.0)
-        .radius(1.5)
-        .fill(if selected {
-            p.accent
-        } else {
-            RgbaColor::new(0, 0, 0, 0)
-        });
+    let indicator = UiNode::row().size(3.0, 14.0).radius(1.5).fill(if selected {
+        p.accent
+    } else {
+        RgbaColor::new(0, 0, 0, 0)
+    });
 
     UiNode::row()
         .hit_id(id)
@@ -653,7 +671,11 @@ fn nav_item(
         ))
         .child(UiNode::label(
             label,
-            TextStyle::new(11.5, if selected { 650 } else { 500 }, if selected { p.text } else { p.text_muted }),
+            TextStyle::new(
+                11.5,
+                if selected { 650 } else { 500 },
+                if selected { p.text } else { p.text_muted },
+            ),
         ))
 }
 
@@ -671,10 +693,30 @@ fn build_live_preview_stage(cfg: &ReplacementTaskbarConfig, p: StudioPalette) ->
     let sample_icons = UiNode::row()
         .gap(8.0)
         .align_items(Align::Center)
-        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(59, 130, 246)))
-        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(16, 185, 129)))
-        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(139, 92, 246)))
-        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(245, 158, 11)));
+        .child(
+            UiNode::row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .fill(RgbaColor::rgb(59, 130, 246)),
+        )
+        .child(
+            UiNode::row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .fill(RgbaColor::rgb(16, 185, 129)),
+        )
+        .child(
+            UiNode::row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .fill(RgbaColor::rgb(139, 92, 246)),
+        )
+        .child(
+            UiNode::row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .fill(RgbaColor::rgb(245, 158, 11)),
+        );
 
     let preview_pill = UiNode::row()
         .h(bar_h)
@@ -724,8 +766,16 @@ fn build_tab_body(
                             p,
                             hovered_id,
                             &[
-                                ("layout-split", "Split Islands", cfg.layout == BarLayout::SplitIslands),
-                                ("layout-dock", "Floating Dock", cfg.layout == BarLayout::FloatingDock),
+                                (
+                                    "layout-split",
+                                    "Split Islands",
+                                    cfg.layout == BarLayout::SplitIslands,
+                                ),
+                                (
+                                    "layout-dock",
+                                    "Floating Dock",
+                                    cfg.layout == BarLayout::FloatingDock,
+                                ),
                                 ("layout-full", "Full Bar", cfg.layout == BarLayout::FullBar),
                             ],
                         ),
@@ -738,10 +788,26 @@ fn build_tab_body(
                             p,
                             hovered_id,
                             &[
-                                ("glass-liquid", "Liquid", cfg.glass_style == GlassStyle::LiquidGlass),
-                                ("glass-frozen", "Frozen", cfg.glass_style == GlassStyle::FrozenGlass),
-                                ("glass-prism", "Prism", cfg.glass_style == GlassStyle::CrystalPrism),
-                                ("glass-smoked", "Smoked", cfg.glass_style == GlassStyle::SmokedGlass),
+                                (
+                                    "glass-liquid",
+                                    "Liquid",
+                                    cfg.glass_style == GlassStyle::LiquidGlass,
+                                ),
+                                (
+                                    "glass-frozen",
+                                    "Frozen",
+                                    cfg.glass_style == GlassStyle::FrozenGlass,
+                                ),
+                                (
+                                    "glass-prism",
+                                    "Prism",
+                                    cfg.glass_style == GlassStyle::CrystalPrism,
+                                ),
+                                (
+                                    "glass-smoked",
+                                    "Smoked",
+                                    cfg.glass_style == GlassStyle::SmokedGlass,
+                                ),
                             ],
                         ),
                     ),
@@ -753,10 +819,26 @@ fn build_tab_body(
                             p,
                             hovered_id,
                             &[
-                                ("theme-obsidian", "Obsidian", cfg.theme == BarTheme::ObsidianGlass),
-                                ("theme-midnight", "Midnight", cfg.theme == BarTheme::MidnightFrost),
-                                ("theme-emerald", "Emerald", cfg.theme == BarTheme::EmeraldCarbon),
-                                ("theme-daylight", "Daylight", cfg.theme == BarTheme::DaylightGlass),
+                                (
+                                    "theme-obsidian",
+                                    "Obsidian",
+                                    cfg.theme == BarTheme::ObsidianGlass,
+                                ),
+                                (
+                                    "theme-midnight",
+                                    "Midnight",
+                                    cfg.theme == BarTheme::MidnightFrost,
+                                ),
+                                (
+                                    "theme-emerald",
+                                    "Emerald",
+                                    cfg.theme == BarTheme::EmeraldCarbon,
+                                ),
+                                (
+                                    "theme-daylight",
+                                    "Daylight",
+                                    cfg.theme == BarTheme::DaylightGlass,
+                                ),
                             ],
                         ),
                     ),
@@ -1112,7 +1194,10 @@ fn build_tab_body(
                         .radius(6.0)
                         .fill(p.ok_bg)
                         .align_items(Align::Center)
-                        .child(UiNode::label("Active", TextStyle::new(10.0, 650, p.ok_text))),
+                        .child(UiNode::label(
+                            "Active",
+                            TextStyle::new(10.0, 650, p.ok_text),
+                        )),
                 ),
                 setting_row(
                     p,
@@ -1129,7 +1214,11 @@ fn build_tab_body(
                             TextStyle::new(
                                 10.0,
                                 if notch.enabled { 650 } else { 600 },
-                                if notch.enabled { p.ok_text } else { p.text_muted },
+                                if notch.enabled {
+                                    p.ok_text
+                                } else {
+                                    p.text_muted
+                                },
                             ),
                         )),
                 ),
@@ -1143,7 +1232,10 @@ fn build_tab_body(
                         .radius(6.0)
                         .fill(p.chip_bg)
                         .align_items(Align::Center)
-                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                        .child(UiNode::label(
+                            "Planned",
+                            TextStyle::new(10.0, 600, p.text_muted),
+                        )),
                 ),
                 setting_row(
                     p,
@@ -1155,7 +1247,10 @@ fn build_tab_body(
                         .radius(6.0)
                         .fill(p.chip_bg)
                         .align_items(Align::Center)
-                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                        .child(UiNode::label(
+                            "Planned",
+                            TextStyle::new(10.0, 600, p.text_muted),
+                        )),
                 ),
             ],
         )],
@@ -1204,7 +1299,13 @@ fn build_tab_body(
                         p,
                         "Reset Configuration",
                         "Restore default layout, glass, theme, dimensions, and privacy toggles",
-                        action_button(p, "btn-reset-defaults", "Reset to Defaults", hovered_id, false),
+                        action_button(
+                            p,
+                            "btn-reset-defaults",
+                            "Reset to Defaults",
+                            hovered_id,
+                            false,
+                        ),
                     ),
                     setting_row(
                         p,
@@ -1284,28 +1385,62 @@ pub fn build_studio_tree(
             UiNode::col()
                 .gap(3.0)
                 .align_items(Align::Stretch)
-                .child(
-                    UiNode::row()
-                        .pad(Insets::xy(8.0, 2.0))
-                        .child(UiNode::label("TASKBAR", TextStyle::new(9.5, 700, p.text_muted))),
-                )
-                .child(nav_item(p, StudioTab::Appearance, "Appearance", tab, hovered_id))
-                .child(nav_item(p, StudioTab::Dimensions, "Dimensions", tab, hovered_id))
-                .child(nav_item(p, StudioTab::ShellPrivacy, "Shell & Privacy", tab, hovered_id))
-                .child(nav_item(p, StudioTab::Shortcuts, "Shortcuts", tab, hovered_id)),
+                .child(UiNode::row().pad(Insets::xy(8.0, 2.0)).child(UiNode::label(
+                    "TASKBAR",
+                    TextStyle::new(9.5, 700, p.text_muted),
+                )))
+                .child(nav_item(
+                    p,
+                    StudioTab::Appearance,
+                    "Appearance",
+                    tab,
+                    hovered_id,
+                ))
+                .child(nav_item(
+                    p,
+                    StudioTab::Dimensions,
+                    "Dimensions",
+                    tab,
+                    hovered_id,
+                ))
+                .child(nav_item(
+                    p,
+                    StudioTab::ShellPrivacy,
+                    "Shell & Privacy",
+                    tab,
+                    hovered_id,
+                ))
+                .child(nav_item(
+                    p,
+                    StudioTab::Shortcuts,
+                    "Shortcuts",
+                    tab,
+                    hovered_id,
+                )),
         )
         .child(
             UiNode::col()
                 .gap(3.0)
                 .align_items(Align::Stretch)
-                .child(
-                    UiNode::row()
-                        .pad(Insets::xy(8.0, 2.0))
-                        .child(UiNode::label("WORKSPACE", TextStyle::new(9.5, 700, p.text_muted))),
-                )
-                .child(nav_item(p, StudioTab::Notch, "Dynamic Notch", tab, hovered_id))
+                .child(UiNode::row().pad(Insets::xy(8.0, 2.0)).child(UiNode::label(
+                    "WORKSPACE",
+                    TextStyle::new(9.5, 700, p.text_muted),
+                )))
+                .child(nav_item(
+                    p,
+                    StudioTab::Notch,
+                    "Dynamic Notch",
+                    tab,
+                    hovered_id,
+                ))
                 .child(nav_item(p, StudioTab::Modules, "Modules", tab, hovered_id))
-                .child(nav_item(p, StudioTab::Diagnostics, "Diagnostics", tab, hovered_id)),
+                .child(nav_item(
+                    p,
+                    StudioTab::Diagnostics,
+                    "Diagnostics",
+                    tab,
+                    hovered_id,
+                )),
         )
         .child(UiNode::spacer())
         .child(
@@ -1345,7 +1480,10 @@ pub fn build_studio_tree(
             UiNode::col()
                 .gap(2.0)
                 .align_items(Align::Start)
-                .child(UiNode::label(tab.title(), TextStyle::new(17.0, 700, p.text)))
+                .child(UiNode::label(
+                    tab.title(),
+                    TextStyle::new(17.0, 700, p.text),
+                ))
                 .child(UiNode::label(
                     tab.subtitle(),
                     TextStyle::new(10.5, 400, p.text_muted),
@@ -1489,11 +1627,13 @@ mod tests {
         assert_eq!(cfg.glass_style, GlassStyle::CrystalPrism);
         assert!(act.config_changed);
 
-        let _ = apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut notch, &mut tab);
+        let _ =
+            apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.bar_height - 64.0).abs() < 0.01);
 
         // Issue #49: Floating Margin slider max (t = 1.0) must match `effective_margin()` ceiling (16 pt).
-        let _ = apply_studio_interaction("slider-margin", Some(1.0), &mut cfg, &mut notch, &mut tab);
+        let _ =
+            apply_studio_interaction("slider-margin", Some(1.0), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.margin - 16.0).abs() < 0.01);
         assert!((cfg.effective_margin() - 16.0).abs() < 0.01);
 
@@ -1507,20 +1647,25 @@ mod tests {
         );
         assert!(diag_quit.restore_and_quit);
 
-        let _ = apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut notch, &mut tab);
+        let _ =
+            apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.glass_frost - 0.25).abs() < 0.01);
 
-        let act = apply_studio_interaction("toggle-auto-hide", None, &mut cfg, &mut notch, &mut tab);
+        let act =
+            apply_studio_interaction("toggle-auto-hide", None, &mut cfg, &mut notch, &mut tab);
         assert!(cfg.auto_hide && act.sync_shell);
 
-        let act = apply_studio_interaction("notch-style-island", None, &mut cfg, &mut notch, &mut tab);
+        let act =
+            apply_studio_interaction("notch-style-island", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(notch.style, NotchStyle::FloatingIsland);
         assert!(act.notch_changed);
 
-        let act = apply_studio_interaction("toggle-notch-win-a", None, &mut cfg, &mut notch, &mut tab);
+        let act =
+            apply_studio_interaction("toggle-notch-win-a", None, &mut cfg, &mut notch, &mut tab);
         assert!(!notch.enable_win_a_shortcut && act.notch_changed);
 
-        let act = apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut notch, &mut tab);
+        let act =
+            apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut notch, &mut tab);
         assert_eq!(cfg, ReplacementTaskbarConfig::default());
         assert_eq!(notch, NotchConfig::default());
         assert!(act.reposition && act.sync_shell && act.theme_changed && act.notch_changed);
@@ -1539,7 +1684,8 @@ mod tests {
             StudioTab::Modules,
             StudioTab::Diagnostics,
         ] {
-            let tree = build_studio_tree(tab, &cfg, &notch, None, "Ready", "1920x1080", 940.0, 640.0);
+            let tree =
+                build_studio_tree(tab, &cfg, &notch, None, "Ready", "1920x1080", 940.0, 640.0);
             let layout = compute_layout(&tree, 940.0, 640.0);
             let mut seen = std::collections::HashSet::new();
             for hr in &layout.hit_regions {
@@ -1573,7 +1719,10 @@ mod tests {
                 "slider-notch-width" => n.width_scale,
                 _ => unreachable!(),
             };
-            assert!((v0 - min_ok).abs() < 0.01, "{id} min mismatch: {v0} != {min_ok}");
+            assert!(
+                (v0 - min_ok).abs() < 0.01,
+                "{id} min mismatch: {v0} != {min_ok}"
+            );
 
             let _ = apply_studio_interaction(id, Some(1.0), &mut c, &mut n, &mut t);
             let v1 = match id {
@@ -1585,7 +1734,10 @@ mod tests {
                 "slider-notch-width" => n.width_scale,
                 _ => unreachable!(),
             };
-            assert!((v1 - max_ok).abs() < 0.01, "{id} max mismatch: {v1} != {max_ok}");
+            assert!(
+                (v1 - max_ok).abs() < 0.01,
+                "{id} max mismatch: {v1} != {max_ok}"
+            );
         }
     }
 }

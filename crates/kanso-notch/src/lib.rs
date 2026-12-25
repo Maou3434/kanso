@@ -399,9 +399,7 @@ impl NotchController {
     /// delay countdown that requires periodic stepping to complete.
     #[must_use]
     pub const fn has_pending_timer(&self) -> bool {
-        self.hover_since_ms.is_some()
-            || self.leave_since_ms.is_some()
-            || self.active_hud.is_some()
+        self.hover_since_ms.is_some() || self.leave_since_ms.is_some() || self.active_hud.is_some()
     }
 
     /// Toggles expansion (click on notch surface or `Win + A` summon/dismiss).
@@ -577,19 +575,82 @@ mod tests {
     #[test]
     fn trigger_zone_scales_with_dpi_and_ignores_chrome_tab_strip_and_side_edges() {
         // 100% DPI: trigger height = 3 px
-        assert!(cursor_in_notch_trigger_zone(Some((960, 3)), 0, 0, 1920, 1.0, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((960, 4)), 0, 0, 1920, 1.0, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((960, 14)), 0, 0, 1920, 1.0, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((250, 0)), 0, 0, 1920, 1.0, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((1900, 0)), 0, 0, 1920, 1.0, 1.0));
+        assert!(cursor_in_notch_trigger_zone(
+            Some((960, 3)),
+            0,
+            0,
+            1920,
+            1.0,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((960, 4)),
+            0,
+            0,
+            1920,
+            1.0,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((960, 14)),
+            0,
+            0,
+            1920,
+            1.0,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((250, 0)),
+            0,
+            0,
+            1920,
+            1.0,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((1900, 0)),
+            0,
+            0,
+            1920,
+            1.0,
+            1.0
+        ));
 
         // 200% HiDPI: 3 pt * 2.0 = 6 px trigger height (still well above Chrome's ~64 px tab strip)
-        assert!(cursor_in_notch_trigger_zone(Some((1920, 6)), 0, 0, 3840, 2.0, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((1920, 7)), 0, 0, 3840, 2.0, 1.0));
+        assert!(cursor_in_notch_trigger_zone(
+            Some((1920, 6)),
+            0,
+            0,
+            3840,
+            2.0,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((1920, 7)),
+            0,
+            0,
+            3840,
+            2.0,
+            1.0
+        ));
 
         // 250% HiDPI: 3 pt * 2.5 = 8 px trigger height
-        assert!(cursor_in_notch_trigger_zone(Some((1920, 8)), 0, 0, 3840, 2.5, 1.0));
-        assert!(!cursor_in_notch_trigger_zone(Some((1920, 9)), 0, 0, 3840, 2.5, 1.0));
+        assert!(cursor_in_notch_trigger_zone(
+            Some((1920, 8)),
+            0,
+            0,
+            3840,
+            2.5,
+            1.0
+        ));
+        assert!(!cursor_in_notch_trigger_zone(
+            Some((1920, 9)),
+            0,
+            0,
+            3840,
+            2.5,
+            1.0
+        ));
     }
 
     #[test]
@@ -679,7 +740,8 @@ mod tests {
                 let exp = cfg.dimensions_for(NotchMode::Expanded);
                 assert!(cw > exp.width_pt + 20.0);
                 assert!(ch > exp.height_pt + cfg.top_offset_pt() + 16.0);
-                let exp_qc = cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
+                let exp_qc =
+                    cfg.dimensions_for_slide(NotchMode::Expanded, NotchSlide::QuickControls);
                 assert!(cw > exp_qc.width_pt + 20.0);
                 assert!(ch > exp_qc.height_pt + cfg.top_offset_pt() + 16.0);
             }
@@ -718,7 +780,13 @@ mod tests {
         let cfg = NotchConfig::default();
         let mut ctrl = NotchController::new();
 
-        ctrl.trigger_hud(NotchHudEvent::Volume { pct: 64, muted: false }, 1000);
+        ctrl.trigger_hud(
+            NotchHudEvent::Volume {
+                pct: 64,
+                muted: false,
+            },
+            1000,
+        );
         assert!(ctrl.has_pending_timer());
         assert!(ctrl.step(&cfg, false, false, false, false, 1010));
         assert_eq!(ctrl.mode(), NotchMode::HudPill);

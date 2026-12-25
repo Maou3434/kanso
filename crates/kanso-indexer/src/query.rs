@@ -108,19 +108,17 @@ impl ParsedQuery {
                         }
                         continue;
                     }
-                    "type" => {
-                        match vl.as_str() {
-                            "dir" | "folder" | "d" => {
-                                parsed.only_dirs = Some(true);
-                                continue;
-                            }
-                            "file" | "f" => {
-                                parsed.only_dirs = Some(false);
-                                continue;
-                            }
-                            _ => {}
+                    "type" => match vl.as_str() {
+                        "dir" | "folder" | "d" => {
+                            parsed.only_dirs = Some(true);
+                            continue;
                         }
-                    }
+                        "file" | "f" => {
+                            parsed.only_dirs = Some(false);
+                            continue;
+                        }
+                        _ => {}
+                    },
                     "path" | "in" => {
                         let normalized = vl.replace('/', "\\");
                         let trimmed = normalized.trim_end_matches('\\');
@@ -341,7 +339,8 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
                 prev_match_idx = Some(ni);
                 qi += 1;
                 if qi == lower_query.len() {
-                    let tail_penalty = lower_name.len().saturating_sub(lower_query.len()).min(32) as i32;
+                    let tail_penalty =
+                        lower_name.len().saturating_sub(lower_query.len()).min(32) as i32;
                     return Some(score.saturating_sub(tail_penalty));
                 }
             }
@@ -622,16 +621,7 @@ impl SearchSession {
             }
 
             return finalize_report(
-                index,
-                scored,
-                scanned,
-                scanned,
-                true,
-                cancelled,
-                0,
-                sort,
-                limit,
-                start,
+                index, scored, scanned, scanned, true, cancelled, 0, sort, limit, start,
             );
         }
 
@@ -654,172 +644,178 @@ impl SearchSession {
             stale_skipped: usize,
         }
 
-        let chunks = match self
-            .pool
-            .try_execute_chunks(index.len(), 32_768, |start_idx, end_idx| {
-            let chunk_len = end_idx - start_idx;
-            let mut candidates = Vec::with_capacity((chunk_len / 16).max(64));
+        let chunks =
+            match self
+                .pool
+                .try_execute_chunks(index.len(), 32_768, |start_idx, end_idx| {
+                    let chunk_len = end_idx - start_idx;
+                    let mut candidates = Vec::with_capacity((chunk_len / 16).max(64));
 
-            if sig_mask != 0 {
-                filter_signatures_indices(
-                    &index.sig_masks[start_idx..end_idx],
-                    start_idx as u32,
-                    sig_mask,
-                    &mut candidates,
-                );
-            } else {
-                candidates.extend(start_idx as u32..end_idx as u32);
-            }
+                    if sig_mask != 0 {
+                        filter_signatures_indices(
+                            &index.sig_masks[start_idx..end_idx],
+                            start_idx as u32,
+                            sig_mask,
+                            &mut candidates,
+                        );
+                    } else {
+                        candidates.extend(start_idx as u32..end_idx as u32);
+                    }
 
-            let sig_passed = candidates.len();
-            let primary_finder =
-                (effective_mode != SearchMode::Fuzzy && !primary_bytes.is_empty())
+                    let sig_passed = candidates.len();
+                    let primary_finder = (effective_mode != SearchMode::Fuzzy
+                        && !primary_bytes.is_empty())
                     .then(|| memmem::Finder::new(primary_bytes));
-            let extra_finders: Vec<memmem::Finder<'_>> = parsed
-                .terms_lower
-                .iter()
-                .skip(1)
-                .map(|t| memmem::Finder::new(t.as_bytes()))
-                .collect();
-            let exclude_finders: Vec<memmem::Finder<'_>> = parsed
-                .exclude_terms_lower
-                .iter()
-                .map(|t| memmem::Finder::new(t.as_bytes()))
-                .collect();
+                    let extra_finders: Vec<memmem::Finder<'_>> = parsed
+                        .terms_lower
+                        .iter()
+                        .skip(1)
+                        .map(|t| memmem::Finder::new(t.as_bytes()))
+                        .collect();
+                    let exclude_finders: Vec<memmem::Finder<'_>> = parsed
+                        .exclude_terms_lower
+                        .iter()
+                        .map(|t| memmem::Finder::new(t.as_bytes()))
+                        .collect();
 
-            let mut hits = Vec::with_capacity(sig_passed.min(2048));
-            let mut cancelled = false;
-            let mut stale_skipped = 0usize;
+                    let mut hits = Vec::with_capacity(sig_passed.min(2048));
+                    let mut cancelled = false;
+                    let mut stale_skipped = 0usize;
 
-            for (iter_idx, &slot) in candidates.iter().enumerate() {
-                if (iter_idx & 4095) == 0 {
-                    if let Some((gen_atom, expected)) = generation {
-                        if gen_atom.load(Ordering::Relaxed) != expected {
-                            cancelled = true;
-                            break;
+                    for (iter_idx, &slot) in candidates.iter().enumerate() {
+                        if (iter_idx & 4095) == 0 {
+                            if let Some((gen_atom, expected)) = generation {
+                                if gen_atom.load(Ordering::Relaxed) != expected {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                }
 
-                let idx = slot as usize;
-                let flags = index.flags[idx];
-                if (flags & FLAG_TOMBSTONE) != 0 {
-                    continue;
-                }
-                if let Some(want_dir) = parsed.only_dirs {
-                    let is_dir = (flags & FLAG_IS_DIR) != 0;
-                    if is_dir != want_dir {
-                        continue;
-                    }
-                }
-                if let Some(ref ids) = ext_ids {
-                    let ext_id = index.name_spans[idx].ext_id;
-                    if !ids.contains(&ext_id) {
-                        continue;
-                    }
-                }
-                let is_stale = (flags & FLAG_METADATA_STALE) != 0;
-                if let Some(sf) = parsed.size_filter {
-                    if is_stale {
-                        stale_skipped += 1;
-                        continue;
-                    }
-                    if !eval_cmp_u64(index.sizes[idx], sf.cmp, sf.bytes) {
-                        continue;
-                    }
-                }
-                if let Some(mf) = parsed.mtime_filter {
-                    if is_stale {
-                        stale_skipped += 1;
-                        continue;
-                    }
-                    if !eval_cmp_u64(u64::from(index.mtimes[idx]), mf.cmp, u64::from(mf.unix_secs))
-                    {
-                        continue;
-                    }
-                }
-                if let Some(ref bits) = ancestor_bits {
-                    let p = index.parents[idx];
-                    if p == ROOT_PARENT || (p as usize) >= index.len() || !bitset_get(bits, p as usize)
-                    {
-                        continue;
-                    }
-                }
-
-                let name = index.lower_name_bytes(slot);
-                let mut score: i32 = 0;
-
-                if effective_mode == SearchMode::Fuzzy {
-                    if !primary_bytes.is_empty() {
-                        let Some(fs) = fuzzy_score(name, primary_bytes) else {
+                        let idx = slot as usize;
+                        let flags = index.flags[idx];
+                        if (flags & FLAG_TOMBSTONE) != 0 {
                             continue;
-                        };
-                        score = fs;
-                    }
-                    let mut all_ok = true;
-                    for extra in parsed.terms_lower.iter().skip(1) {
-                        let Some(fs) = fuzzy_score(name, extra.as_bytes()) else {
-                            all_ok = false;
-                            break;
-                        };
-                        score = score.saturating_add(fs);
-                    }
-                    if !all_ok {
-                        continue;
-                    }
-                } else {
-                    if let Some(ref f) = primary_finder {
-                        let Some(pos) = f.find(name) else {
-                            continue;
-                        };
-                        score = score_substring(name, primary_bytes, pos);
-                    }
-                    let mut all_ok = true;
-                    for f in &extra_finders {
-                        if f.find(name).is_none() {
-                            all_ok = false;
-                            break;
                         }
-                    }
-                    if !all_ok {
-                        continue;
-                    }
-                }
+                        if let Some(want_dir) = parsed.only_dirs {
+                            let is_dir = (flags & FLAG_IS_DIR) != 0;
+                            if is_dir != want_dir {
+                                continue;
+                            }
+                        }
+                        if let Some(ref ids) = ext_ids {
+                            let ext_id = index.name_spans[idx].ext_id;
+                            if !ids.contains(&ext_id) {
+                                continue;
+                            }
+                        }
+                        let is_stale = (flags & FLAG_METADATA_STALE) != 0;
+                        if let Some(sf) = parsed.size_filter {
+                            if is_stale {
+                                stale_skipped += 1;
+                                continue;
+                            }
+                            if !eval_cmp_u64(index.sizes[idx], sf.cmp, sf.bytes) {
+                                continue;
+                            }
+                        }
+                        if let Some(mf) = parsed.mtime_filter {
+                            if is_stale {
+                                stale_skipped += 1;
+                                continue;
+                            }
+                            if !eval_cmp_u64(
+                                u64::from(index.mtimes[idx]),
+                                mf.cmp,
+                                u64::from(mf.unix_secs),
+                            ) {
+                                continue;
+                            }
+                        }
+                        if let Some(ref bits) = ancestor_bits {
+                            let p = index.parents[idx];
+                            if p == ROOT_PARENT
+                                || (p as usize) >= index.len()
+                                || !bitset_get(bits, p as usize)
+                            {
+                                continue;
+                            }
+                        }
 
-                let mut excluded = false;
-                for ef in &exclude_finders {
-                    if ef.find(name).is_some() {
-                        excluded = true;
-                        break;
+                        let name = index.lower_name_bytes(slot);
+                        let mut score: i32 = 0;
+
+                        if effective_mode == SearchMode::Fuzzy {
+                            if !primary_bytes.is_empty() {
+                                let Some(fs) = fuzzy_score(name, primary_bytes) else {
+                                    continue;
+                                };
+                                score = fs;
+                            }
+                            let mut all_ok = true;
+                            for extra in parsed.terms_lower.iter().skip(1) {
+                                let Some(fs) = fuzzy_score(name, extra.as_bytes()) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                score = score.saturating_add(fs);
+                            }
+                            if !all_ok {
+                                continue;
+                            }
+                        } else {
+                            if let Some(ref f) = primary_finder {
+                                let Some(pos) = f.find(name) else {
+                                    continue;
+                                };
+                                score = score_substring(name, primary_bytes, pos);
+                            }
+                            let mut all_ok = true;
+                            for f in &extra_finders {
+                                if f.find(name).is_none() {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if !all_ok {
+                                continue;
+                            }
+                        }
+
+                        let mut excluded = false;
+                        for ef in &exclude_finders {
+                            if ef.find(name).is_some() {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        if excluded {
+                            continue;
+                        }
+
+                        if (flags & FLAG_IS_DIR) != 0 {
+                            score = score.saturating_add(8);
+                        }
+                        hits.push((slot, score));
                     }
-                }
-                if excluded {
-                    continue;
-                }
 
-                if (flags & FLAG_IS_DIR) != 0 {
-                    score = score.saturating_add(8);
+                    ChunkOut {
+                        hits,
+                        sig_passed,
+                        cancelled,
+                        stale_skipped,
+                    }
+                }) {
+                Ok(chunks) => chunks,
+                Err(_) => {
+                    self.invalidate_cache();
+                    return SearchReport {
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                        pool_failed: true,
+                        ..SearchReport::default()
+                    };
                 }
-                hits.push((slot, score));
-            }
-
-            ChunkOut {
-                hits,
-                sig_passed,
-                cancelled,
-                stale_skipped,
-            }
-        }) {
-            Ok(chunks) => chunks,
-            Err(_) => {
-                self.invalidate_cache();
-                return SearchReport {
-                    elapsed_us: start.elapsed().as_micros() as u64,
-                    pool_failed: true,
-                    ..SearchReport::default()
-                };
-            }
-        };
+            };
 
         let mut total_sig_passed = 0usize;
         let mut total_stale_skipped = 0usize;
@@ -989,10 +985,7 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
         let leaf = std::str::from_utf8(index.lower_name_bytes(slot as u32)).unwrap_or("");
         let matched = if single_leaf_only {
             leaf.contains(leaf_gates[0])
-        } else if leaf_gates
-            .iter()
-            .any(|g| g.is_empty() || leaf.contains(g))
-        {
+        } else if leaf_gates.iter().any(|g| g.is_empty() || leaf.contains(g)) {
             index.resolve_path(slot as u32, &mut path_buf);
             let lower_path = if path_buf.is_ascii() {
                 path_buf.make_ascii_lowercase();
@@ -1000,7 +993,9 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
             } else {
                 std::borrow::Cow::Owned(path_buf.to_lowercase())
             };
-            path_terms_lower.iter().all(|t| lower_path.contains(t.as_str()))
+            path_terms_lower
+                .iter()
+                .all(|t| lower_path.contains(t.as_str()))
         } else {
             false
         };
@@ -1063,23 +1058,70 @@ mod tests {
         let idx = FileIndex::generate_synthetic(10_000);
         let mut session = SearchSession::with_workers(2);
 
-        let r1 = session.search(&idx, "config ext:rs", SearchMode::Auto, SortOrder::Relevance, 25, None);
+        let r1 = session.search(
+            &idx,
+            "config ext:rs",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            25,
+            None,
+        );
         assert!(r1.total_matches > 0);
-        assert!(r1.results.iter().all(|r| r.name.to_ascii_lowercase().ends_with(".rs")));
+        assert!(
+            r1.results
+                .iter()
+                .all(|r| r.name.to_ascii_lowercase().ends_with(".rs"))
+        );
 
-        let r2 = session.search(&idx, "size:>10mb !log", SearchMode::Auto, SortOrder::SizeDesc, 20, None);
+        let r2 = session.search(
+            &idx,
+            "size:>10mb !log",
+            SearchMode::Auto,
+            SortOrder::SizeDesc,
+            20,
+            None,
+        );
         assert!(r2.total_matches > 0);
-        assert!(r2.results.iter().all(|r| r.size > 10 * 1024 * 1024 && !r.name.contains("log")));
+        assert!(
+            r2.results
+                .iter()
+                .all(|r| r.size > 10 * 1024 * 1024 && !r.name.contains("log"))
+        );
 
-        let r3 = session.search(&idx, "type:dir shaders", SearchMode::Auto, SortOrder::Relevance, 20, None);
+        let r3 = session.search(
+            &idx,
+            "type:dir shaders",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            20,
+            None,
+        );
         assert!(r3.total_matches > 0);
         assert!(r3.results.iter().all(|r| r.is_dir));
 
-        let r4 = session.search(&idx, "path:ML_Projects ext:toml", SearchMode::Auto, SortOrder::Relevance, 20, None);
+        let r4 = session.search(
+            &idx,
+            "path:ML_Projects ext:toml",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            20,
+            None,
+        );
         assert!(r4.total_matches > 0);
-        assert!(r4.results.iter().all(|r| r.full_path.contains("ML_Projects")));
+        assert!(
+            r4.results
+                .iter()
+                .all(|r| r.full_path.contains("ML_Projects"))
+        );
 
-        let r5 = session.search(&idx, "~lpptsk", SearchMode::Auto, SortOrder::Relevance, 20, None);
+        let r5 = session.search(
+            &idx,
+            "~lpptsk",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            20,
+            None,
+        );
         assert!(r5.total_matches > 0);
         assert!(r5.results[0].name.starts_with("LappyTaskbar"));
     }
@@ -1090,12 +1132,40 @@ mod tests {
         let mut cached_session = SearchSession::with_workers(2);
         let mut fresh_session = SearchSession::with_workers(2);
 
-        let _ = cached_session.search(&idx, "c", SearchMode::Substring, SortOrder::Relevance, 50, None);
-        let _ = cached_session.search(&idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
-        let r_cached = cached_session.search(&idx, "conf", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let _ = cached_session.search(
+            &idx,
+            "c",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
+        let _ = cached_session.search(
+            &idx,
+            "co",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
+        let r_cached = cached_session.search(
+            &idx,
+            "conf",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(r_cached.used_prefix_cache);
 
-        let r_fresh = fresh_session.search(&idx, "conf", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let r_fresh = fresh_session.search(
+            &idx,
+            "conf",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(!r_fresh.used_prefix_cache);
         assert_eq!(r_cached.total_matches, r_fresh.total_matches);
         assert_eq!(r_cached.results, r_fresh.results);
@@ -1136,24 +1206,52 @@ mod tests {
         assert_ne!(big_idx.id(), hydrated_small.id());
 
         let mut session = SearchSession::with_workers(2);
-        let r1 = session.search(&big_idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let r1 = session.search(
+            &big_idx,
+            "co",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(r1.total_matches > 0);
         assert!(!r1.used_prefix_cache);
 
         // Reusing session on a much smaller FileIndex with the SAME version=1 must NOT hit
         // the prefix cache (previously caused OOB panic indexing `index.flags[slot]`).
-        let r2 = session.search(&hydrated_small, "con", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let r2 = session.search(
+            &hydrated_small,
+            "con",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(!r2.used_prefix_cache);
 
         let mut fresh = SearchSession::with_workers(2);
-        let expected = fresh.search(&hydrated_small, "con", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let expected = fresh.search(
+            &hydrated_small,
+            "con",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert_eq!(r2.total_matches, expected.total_matches);
         assert_eq!(r2.results, expected.results);
 
         // Cloned indexes also receive distinct IDs so diverging mutations never collide.
         let cloned = big_idx.clone();
         assert_ne!(big_idx.id(), cloned.id());
-        let r3 = session.search(&small_idx, "conf", SearchMode::Substring, SortOrder::Relevance, 20, None);
+        let r3 = session.search(
+            &small_idx,
+            "conf",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            20,
+            None,
+        );
         assert_eq!(r3.total_matches, 1);
         assert_eq!(r3.results[0].name, "config_fresh.toml");
     }
@@ -1163,7 +1261,14 @@ mod tests {
         let idx = FileIndex::generate_synthetic(10_000);
         let mut session = SearchSession::with_workers(2);
 
-        let r1 = session.search(&idx, "c", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let r1 = session.search(
+            &idx,
+            "c",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(r1.total_matches > 0);
 
         let generation = AtomicU64::new(9);
@@ -1180,9 +1285,23 @@ mod tests {
 
         // Subsequent uncancelled search for "co" must still return the complete match set
         // (cancelled run must not have overwritten `last_query`/`last_matches`).
-        let complete = session.search(&idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let complete = session.search(
+            &idx,
+            "co",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         let mut fresh = SearchSession::with_workers(2);
-        let expected = fresh.search(&idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let expected = fresh.search(
+            &idx,
+            "co",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         assert!(!complete.cancelled);
         assert_eq!(complete.total_matches, expected.total_matches);
         assert_eq!(complete.results, expected.results);
@@ -1191,26 +1310,60 @@ mod tests {
     #[test]
     fn path_forward_slashes_trailing_backslashes_dates_and_unicode_work() {
         let mut idx = FileIndex::new();
-        let root = idx.try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR).unwrap();
+        let root = idx
+            .try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR)
+            .unwrap();
         let src = idx.try_push_entry(root, "src", 0, 0, FLAG_IS_DIR).unwrap();
         let sub = idx.try_push_entry(src, "Sub", 0, 0, FLAG_IS_DIR).unwrap();
-        let _ = idx.try_push_entry(sub, "Über.txt", 128, 1_740_000_000, 0).unwrap();
-        let _ = idx.try_push_entry(sub, "à©.txt", 64, 1_740_000_000, 0).unwrap();
+        let _ = idx
+            .try_push_entry(sub, "Über.txt", 128, 1_740_000_000, 0)
+            .unwrap();
+        let _ = idx
+            .try_push_entry(sub, "à©.txt", 64, 1_740_000_000, 0)
+            .unwrap();
 
         let mut session = SearchSession::with_workers(1);
 
         // 1. `path:` / `in:` with forward slashes and trailing backslashes.
-        let r_fwd = session.search(&idx, "path:src/sub", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        let r_fwd = session.search(
+            &idx,
+            "path:src/sub",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
         assert_eq!(r_fwd.total_matches, 2);
 
-        let r_trail = session.search(&idx, "path:C:\\", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        let r_trail = session.search(
+            &idx,
+            "path:C:\\",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
         assert!(r_trail.total_matches >= 2);
 
-        let r_in = session.search(&idx, "in:\\src\\sub\\", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        let r_in = session.search(
+            &idx,
+            "in:\\src\\sub\\",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
         assert_eq!(r_in.total_matches, 2);
 
         // 2. Unicode case-folding: "über" matches "Über.txt" and display_name preserves "Über.txt".
-        let r_uni = session.search(&idx, "über", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        let r_uni = session.search(
+            &idx,
+            "über",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
         assert_eq!(r_uni.total_matches, 1);
         assert_eq!(r_uni.results[0].name, "Über.txt");
 

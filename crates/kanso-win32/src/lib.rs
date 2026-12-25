@@ -26,9 +26,9 @@ pub use backdrop::{DesktopStripCapturer, bgra_has_non_black};
 #[cfg(feature = "mft")]
 pub use fs_crawl::{
     CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,
-    CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent,
-    DirectoryWatcher, MAX_WATCHER_BUFFER_BYTES, MIN_WATCHER_BUFFER_BYTES, WatchEventKind,
-    WatcherError, crawl_directory_parallel,
+    CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent, DirectoryWatcher,
+    MAX_WATCHER_BUFFER_BYTES, MIN_WATCHER_BUFFER_BYTES, WatchEventKind, WatcherError,
+    crawl_directory_parallel,
 };
 pub use hotkeys::{
     HotkeyError, VK_NOTCH_TOGGLE, WinNumberHotkey, is_hook_active, map_vk_to_taskbar_slot,
@@ -43,8 +43,8 @@ pub use mft::{
     RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent,
     UsnChangeKind, UsnJournalCheckpoint, UsnPollBatch, UsnPollError, VolumeInfo, apply_usa_fixup,
     enumerate_local_volumes, parse_data_runlist, parse_data_runlist_checked, parse_mft_record,
-    parse_mft_record_checked, poll_usn_journal, poll_usn_journal_bounded, poll_usn_journal_lossless,
-    query_usn_journal, scan_mft_extent_buffers, scan_volume_raw_mft,
+    parse_mft_record_checked, poll_usn_journal, poll_usn_journal_bounded,
+    poll_usn_journal_lossless, query_usn_journal, scan_mft_extent_buffers, scan_volume_raw_mft,
     scan_volume_raw_mft_with_diagnostics, scan_volume_usn_enum,
     validate_usn_checkpoint_against_live,
 };

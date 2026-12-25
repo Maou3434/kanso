@@ -187,7 +187,10 @@ pub struct DirectoryWatchEvent {
 /// Crawls `root` in parallel without Admin privileges using `FindFirstFileExW`
 /// (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), intentionally skipping reparse-point
 /// descent to prevent loops while explicitly reporting all permission/vanished/I/O skips.
-pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<CrawledTree, CrawlError> {
+pub fn crawl_directory_parallel(
+    root: &Path,
+    num_threads: usize,
+) -> Result<CrawledTree, CrawlError> {
     if !root.exists() {
         return Err(CrawlError::RootNotFound);
     }
@@ -241,106 +244,110 @@ pub fn crawl_directory_parallel(root: &Path, num_threads: usize) -> Result<Crawl
         let spawn_res = thread::Builder::new()
             .name("kanso-fs-crawl".to_owned())
             .spawn(move || {
-            let mut local_entries: Vec<CrawledEntry> = Vec::with_capacity(256);
-            let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
-            let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
-            let mut holding_active = false;
+                let mut local_entries: Vec<CrawledEntry> = Vec::with_capacity(256);
+                let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
+                let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
+                let mut holding_active = false;
 
-            let outcome = catch_unwind(AssertUnwindSafe(|| loop {
-                let task = {
-                    let (lock, cvar) = &*state;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
                     loop {
-                        if guard.capacity_exceeded {
-                            guard.done = true;
-                            cvar.notify_all();
-                            break None;
-                        }
-                        if let Some(dir) = guard.queue.pop() {
-                            active.fetch_add(1, Ordering::AcqRel);
-                            holding_active = true;
-                            break Some(dir);
-                        }
-                        if guard.done || active.load(Ordering::Acquire) == 0 {
-                            guard.done = true;
-                            cvar.notify_all();
-                            break None;
-                        }
-                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
+                        let task = {
+                            let (lock, cvar) = &*state;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if guard.capacity_exceeded {
+                                    guard.done = true;
+                                    cvar.notify_all();
+                                    break None;
+                                }
+                                if let Some(dir) = guard.queue.pop() {
+                                    active.fetch_add(1, Ordering::AcqRel);
+                                    holding_active = true;
+                                    break Some(dir);
+                                }
+                                if guard.done || active.load(Ordering::Acquire) == 0 {
+                                    guard.done = true;
+                                    cvar.notify_all();
+                                    break None;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
 
-                let Some(dir) = task else {
-                    break;
-                };
+                        let Some(dir) = task else {
+                            break;
+                        };
 
-                local_entries.clear();
-                local_subdirs.clear();
-                local_reparse_skips.clear();
-                let read_res = read_dir_fast(
-                    &dir.path,
-                    dir.parent_slot,
-                    &mut local_entries,
-                    &mut local_subdirs,
-                    &mut local_reparse_skips,
-                );
+                        local_entries.clear();
+                        local_subdirs.clear();
+                        local_reparse_skips.clear();
+                        let read_res = read_dir_fast(
+                            &dir.path,
+                            dir.parent_slot,
+                            &mut local_entries,
+                            &mut local_subdirs,
+                            &mut local_reparse_skips,
+                        );
 
-                {
-                    let (lock, cvar) = &*state;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    for rp in local_reparse_skips.drain(..) {
-                        guard
-                            .diagnostics
-                            .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
-                    }
-                    let mut pushed_subdirs = 0usize;
-                    match read_res {
-                        Ok(()) => {
-                            let base_slot = guard.entries.len();
-                            let new_total = base_slot.saturating_add(local_entries.len());
-                            if u32::try_from(new_total).is_err() || new_total >= u32::MAX as usize {
-                                guard.capacity_exceeded = true;
-                                guard.done = true;
-                            } else {
-                                guard.entries.append(&mut local_entries);
-                                pushed_subdirs = local_subdirs.len();
-                                for (rel_idx, subpath) in local_subdirs.drain(..) {
-                                    let slot_u32 = (base_slot + rel_idx) as u32;
-                                    guard.queue.push(PendingDir {
-                                        parent_slot: slot_u32,
-                                        path: subpath,
-                                    });
+                        {
+                            let (lock, cvar) = &*state;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            for rp in local_reparse_skips.drain(..) {
+                                guard
+                                    .diagnostics
+                                    .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
+                            }
+                            let mut pushed_subdirs = 0usize;
+                            match read_res {
+                                Ok(()) => {
+                                    let base_slot = guard.entries.len();
+                                    let new_total = base_slot.saturating_add(local_entries.len());
+                                    if u32::try_from(new_total).is_err()
+                                        || new_total >= u32::MAX as usize
+                                    {
+                                        guard.capacity_exceeded = true;
+                                        guard.done = true;
+                                    } else {
+                                        guard.entries.append(&mut local_entries);
+                                        pushed_subdirs = local_subdirs.len();
+                                        for (rel_idx, subpath) in local_subdirs.drain(..) {
+                                            let slot_u32 = (base_slot + rel_idx) as u32;
+                                            guard.queue.push(PendingDir {
+                                                parent_slot: slot_u32,
+                                                path: subpath,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(reason) => {
+                                    guard.diagnostics.record_skip(reason, &dir.path);
                                 }
                             }
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            holding_active = false;
+                            if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
+                                guard.done = true;
+                            }
+                            if guard.done || guard.capacity_exceeded || pushed_subdirs > 1 {
+                                cvar.notify_all();
+                            } else if pushed_subdirs == 1 {
+                                cvar.notify_one();
+                            }
                         }
-                        Err(reason) => {
-                            guard.diagnostics.record_skip(reason, &dir.path);
-                        }
                     }
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    holding_active = false;
-                    if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
-                        guard.done = true;
-                    }
-                    if guard.done || guard.capacity_exceeded || pushed_subdirs > 1 {
-                        cvar.notify_all();
-                    } else if pushed_subdirs == 1 {
-                        cvar.notify_one();
-                    }
-                }
-            }));
+                }));
 
-            if outcome.is_err() {
-                panicked.fetch_add(1, Ordering::AcqRel);
-                if holding_active {
-                    active.fetch_sub(1, Ordering::AcqRel);
+                if outcome.is_err() {
+                    panicked.fetch_add(1, Ordering::AcqRel);
+                    if holding_active {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    let (lock, cvar) = &*state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.done = true;
+                    cvar.notify_all();
                 }
-                let (lock, cvar) = &*state;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.done = true;
-                cvar.notify_all();
-            }
-        });
+            });
         match spawn_res {
             Ok(h) => handles.push(h),
             Err(e) if handles.is_empty() => return Err(CrawlError::Io(e.to_string())),
@@ -556,24 +563,17 @@ mod win_imp {
         let mut raw_wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
         // Resolve relative paths and normalize `/` -> `\` in UTF-16 without `to_string_lossy`
         // (preserving any unpaired UTF-16 surrogates cleanly).
-        let already_prefixed = raw_wide.starts_with(&[
-            b'\\' as u16,
-            b'\\' as u16,
-            b'?' as u16,
-            b'\\' as u16,
-        ]) || raw_wide.starts_with(&[
-            b'\\' as u16,
-            b'\\' as u16,
-            b'.' as u16,
-            b'\\' as u16,
-        ]);
+        let already_prefixed =
+            raw_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+                || raw_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
 
         let resolved: Vec<u16> = if already_prefixed {
             raw_wide
         } else {
             raw_wide.push(0);
             // SAFETY: Querying required buffer length for `GetFullPathNameW` with NUL-terminated input.
-            let needed = unsafe { GetFullPathNameW(raw_wide.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
+            let needed =
+                unsafe { GetFullPathNameW(raw_wide.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
             if needed > 0 {
                 let mut buf = vec![0u16; needed as usize + 1];
                 // SAFETY: `buf` has capacity `needed + 1` UTF-16 units.
@@ -590,22 +590,32 @@ mod win_imp {
                     buf
                 } else {
                     raw_wide.pop();
-                    raw_wide.into_iter().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }).collect()
+                    raw_wide
+                        .into_iter()
+                        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+                        .collect()
                 }
             } else {
                 raw_wide.pop();
-                raw_wide.into_iter().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }).collect()
+                raw_wide
+                    .into_iter()
+                    .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+                    .collect()
             }
         };
 
         let mut trimmed = resolved.as_slice();
-        while trimmed.last().is_some_and(|&c| c == b'\\' as u16 || c == b'/' as u16) {
+        while trimmed
+            .last()
+            .is_some_and(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        {
             trimmed = &trimmed[..trimmed.len() - 1];
         }
 
         let mut out = Vec::with_capacity(trimmed.len() + 12);
-        let is_prefixed = trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
-            || trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
+        let is_prefixed =
+            trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+                || trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
         if is_prefixed {
             out.extend_from_slice(trimmed);
         } else if let Some(unc_tail) = trimmed.strip_prefix(&[b'\\' as u16, b'\\' as u16]) {
@@ -868,176 +878,177 @@ mod win_imp {
         let thread = match thread::Builder::new()
             .name("kanso-dir-watcher".to_owned())
             .spawn(move || {
-            let mut armed_tx = Some(armed_tx);
-            let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
-            let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
-            // `ReadDirectoryChangesW` requires a DWORD-aligned (4-byte-aligned) notification buffer.
-            let word_count = buffer_bytes.div_ceil(4);
-            let mut buf = vec![0u32; word_count];
-            let buf_byte_len = buf.len() * std::mem::size_of::<u32>();
-            // Heap-allocate `OVERLAPPED` outside the loop so its address stays stable and
-            // alive until any pending overlapped IRP has been cancelled and drained.
-            // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zeroes is valid.
-            let mut overlapped = Box::new(unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() });
-            let mut irp_pending = false;
-            let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
-                | FILE_NOTIFY_CHANGE_DIR_NAME
-                | FILE_NOTIFY_CHANGE_SIZE
-                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                let mut armed_tx = Some(armed_tx);
+                let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
+                let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
+                // `ReadDirectoryChangesW` requires a DWORD-aligned (4-byte-aligned) notification buffer.
+                let word_count = buffer_bytes.div_ceil(4);
+                let mut buf = vec![0u32; word_count];
+                let buf_byte_len = buf.len() * std::mem::size_of::<u32>();
+                // Heap-allocate `OVERLAPPED` outside the loop so its address stays stable and
+                // alive until any pending overlapped IRP has been cancelled and drained.
+                // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zeroes is valid.
+                let mut overlapped =
+                    Box::new(unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() });
+                let mut irp_pending = false;
+                let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-            'outer: while !stop_bg.load(Ordering::Acquire) {
-                // SAFETY: `irp_pending` is false here, so zeroing `overlapped` cannot race with kernel I/O.
-                *overlapped = unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
-                let mut bytes_dummy = 0u32;
-                let issued = {
-                    let guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    if stop_bg.load(Ordering::Acquire) || guard.is_none() {
+                'outer: while !stop_bg.load(Ordering::Acquire) {
+                    // SAFETY: `irp_pending` is false here, so zeroing `overlapped` cannot race with kernel I/O.
+                    *overlapped = unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
+                    let mut bytes_dummy = 0u32;
+                    let issued = {
+                        let guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if stop_bg.load(Ordering::Acquire) || guard.is_none() {
+                            break 'outer;
+                        }
+                        // SAFETY: `dir_h` is valid while `guard` holds `Some`, and both `buf`
+                        // (4-byte aligned `Vec<u32>`) and `overlapped` outlive the IRP until dequeued.
+                        unsafe {
+                            ReadDirectoryChangesW(
+                                dir_h,
+                                buf.as_mut_ptr().cast(),
+                                buf_byte_len as u32,
+                                1,
+                                notify_mask,
+                                &raw mut bytes_dummy,
+                                (&raw mut *overlapped).cast(),
+                                None,
+                            )
+                        }
+                    };
+                    if issued == 0 {
+                        if let Some(tx_ready) = armed_tx.take() {
+                            let _ = tx_ready.send(());
+                        }
+                        // SAFETY: Thread-local Win32 error code.
+                        let err = unsafe { GetLastError() };
+                        if !stop_bg.load(Ordering::Acquire) {
+                            let kind = if err == ERROR_NOTIFY_ENUM_DIR {
+                                WatchEventKind::Overflow
+                            } else {
+                                WatchEventKind::Error
+                            };
+                            let _ = tx.send(DirectoryWatchEvent {
+                                kind,
+                                rel_path: String::new(),
+                            });
+                        }
                         break 'outer;
                     }
-                    // SAFETY: `dir_h` is valid while `guard` holds `Some`, and both `buf`
-                    // (4-byte aligned `Vec<u32>`) and `overlapped` outlive the IRP until dequeued.
-                    unsafe {
-                        ReadDirectoryChangesW(
-                            dir_h,
-                            buf.as_mut_ptr().cast(),
-                            buf_byte_len as u32,
-                            1,
-                            notify_mask,
-                            &raw mut bytes_dummy,
-                            (&raw mut *overlapped).cast(),
-                            None,
-                        )
-                    }
-                };
-                if issued == 0 {
+                    irp_pending = true;
                     if let Some(tx_ready) = armed_tx.take() {
                         let _ = tx_ready.send(());
                     }
-                    // SAFETY: Thread-local Win32 error code.
-                    let err = unsafe { GetLastError() };
-                    if !stop_bg.load(Ordering::Acquire) {
-                        let kind = if err == ERROR_NOTIFY_ENUM_DIR {
-                            WatchEventKind::Overflow
-                        } else {
-                            WatchEventKind::Error
-                        };
-                        let _ = tx.send(DirectoryWatchEvent {
-                            kind,
-                            rel_path: String::new(),
-                        });
-                    }
-                    break 'outer;
-                }
-                irp_pending = true;
-                if let Some(tx_ready) = armed_tx.take() {
-                    let _ = tx_ready.send(());
-                }
 
-                loop {
-                    if stop_bg.load(Ordering::Acquire) {
-                        break 'outer;
-                    }
-                    let mut transferred = 0u32;
-                    let mut key = 0usize;
-                    let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
-                    // SAFETY: Waits on `iocp_h` with 250 ms timeout so stop requests wake promptly;
-                    // `buf` and `overlapped` stay alive across the wait.
-                    let ok = unsafe {
-                        GetQueuedCompletionStatus(
-                            iocp_h,
-                            &raw mut transferred,
-                            &raw mut key,
-                            &raw mut ov_ptr,
-                            250,
-                        )
-                    };
-                    if ok != 0 {
-                        irp_pending = false;
-                        if transferred == 0 {
-                            if tx
-                                .send(DirectoryWatchEvent {
-                                    kind: WatchEventKind::Overflow,
-                                    rel_path: String::new(),
-                                })
-                                .is_err()
-                            {
-                                break 'outer;
-                            }
-                        } else {
-                            let valid_len = (transferred as usize).min(buf_byte_len);
-                            // SAFETY: `buf` is an initialized `Vec<u32>` of `buf_byte_len` bytes
-                            // and no IRP is pending after GQCS returned completion.
-                            let raw = unsafe {
-                                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_len)
-                            };
-                            if !parse_notify_buffer(raw, &tx) {
-                                break 'outer;
-                            }
-                        }
-                        break;
-                    } else if ov_ptr.is_null() {
-                        // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
-                        let err = unsafe { GetLastError() };
-                        if err == WAIT_TIMEOUT {
-                            continue;
-                        }
-                        if !stop_bg.load(Ordering::Acquire) {
-                            let _ = tx.send(DirectoryWatchEvent {
-                                kind: WatchEventKind::Error,
-                                rel_path: String::new(),
-                            });
-                        }
-                        break 'outer;
-                    } else {
-                        // Overlapped operation completed with error (e.g. overflow, cancellation, or fatal I/O).
-                        irp_pending = false;
+                    loop {
                         if stop_bg.load(Ordering::Acquire) {
                             break 'outer;
                         }
-                        // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
-                        let err = unsafe { GetLastError() };
-                        if err == ERROR_NOTIFY_ENUM_DIR {
-                            if tx
-                                .send(DirectoryWatchEvent {
-                                    kind: WatchEventKind::Overflow,
-                                    rel_path: String::new(),
-                                })
-                                .is_err()
-                            {
-                                break 'outer;
+                        let mut transferred = 0u32;
+                        let mut key = 0usize;
+                        let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
+                        // SAFETY: Waits on `iocp_h` with 250 ms timeout so stop requests wake promptly;
+                        // `buf` and `overlapped` stay alive across the wait.
+                        let ok = unsafe {
+                            GetQueuedCompletionStatus(
+                                iocp_h,
+                                &raw mut transferred,
+                                &raw mut key,
+                                &raw mut ov_ptr,
+                                250,
+                            )
+                        };
+                        if ok != 0 {
+                            irp_pending = false;
+                            if transferred == 0 {
+                                if tx
+                                    .send(DirectoryWatchEvent {
+                                        kind: WatchEventKind::Overflow,
+                                        rel_path: String::new(),
+                                    })
+                                    .is_err()
+                                {
+                                    break 'outer;
+                                }
+                            } else {
+                                let valid_len = (transferred as usize).min(buf_byte_len);
+                                // SAFETY: `buf` is an initialized `Vec<u32>` of `buf_byte_len` bytes
+                                // and no IRP is pending after GQCS returned completion.
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_len)
+                                };
+                                if !parse_notify_buffer(raw, &tx) {
+                                    break 'outer;
+                                }
                             }
                             break;
-                        } else {
-                            let _ = tx.send(DirectoryWatchEvent {
-                                kind: WatchEventKind::Error,
-                                rel_path: String::new(),
-                            });
+                        } else if ov_ptr.is_null() {
+                            // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
+                            let err = unsafe { GetLastError() };
+                            if err == WAIT_TIMEOUT {
+                                continue;
+                            }
+                            if !stop_bg.load(Ordering::Acquire) {
+                                let _ = tx.send(DirectoryWatchEvent {
+                                    kind: WatchEventKind::Error,
+                                    rel_path: String::new(),
+                                });
+                            }
                             break 'outer;
+                        } else {
+                            // Overlapped operation completed with error (e.g. overflow, cancellation, or fatal I/O).
+                            irp_pending = false;
+                            if stop_bg.load(Ordering::Acquire) {
+                                break 'outer;
+                            }
+                            // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
+                            let err = unsafe { GetLastError() };
+                            if err == ERROR_NOTIFY_ENUM_DIR {
+                                if tx
+                                    .send(DirectoryWatchEvent {
+                                        kind: WatchEventKind::Overflow,
+                                        rel_path: String::new(),
+                                    })
+                                    .is_err()
+                                {
+                                    break 'outer;
+                                }
+                                break;
+                            } else {
+                                let _ = tx.send(DirectoryWatchEvent {
+                                    kind: WatchEventKind::Error,
+                                    rel_path: String::new(),
+                                });
+                                break 'outer;
+                            }
                         }
                     }
                 }
-            }
 
-            if irp_pending {
-                drain_pending_irp(dir_h, iocp_h, &mut overlapped);
-            }
+                if irp_pending {
+                    drain_pending_irp(dir_h, iocp_h, &mut overlapped);
+                }
 
-            // Clear the shared handle under the mutex BEFORE closing `dir_h` so concurrent or
-            // subsequent `stop()` calls never invoke `CancelIoEx` on a closed/recycled handle.
-            {
-                let mut guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
-            }
+                // Clear the shared handle under the mutex BEFORE closing `dir_h` so concurrent or
+                // subsequent `stop()` calls never invoke `CancelIoEx` on a closed/recycled handle.
+                {
+                    let mut guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                }
 
-            drop(overlapped);
-            drop(buf);
-            // SAFETY: No overlapped IRP is pending and `dir_handle_bg` is `None`, so this
-            // thread exclusively owns both handles.
-            unsafe {
-                let _ = CloseHandle(iocp_h);
-                let _ = CloseHandle(dir_h);
-            }
-        }) {
+                drop(overlapped);
+                drop(buf);
+                // SAFETY: No overlapped IRP is pending and `dir_handle_bg` is `None`, so this
+                // thread exclusively owns both handles.
+                unsafe {
+                    let _ = CloseHandle(iocp_h);
+                    let _ = CloseHandle(dir_h);
+                }
+            }) {
             Ok(h) => h,
             Err(e) => {
                 // SAFETY: Spawn failed before the worker took ownership of `iocp` and `dir_handle`.
@@ -1070,24 +1081,13 @@ mod win_imp {
             if header_end > buf.len() {
                 break;
             }
-            let next_entry_offset = u32::from_le_bytes([
-                buf[off],
-                buf[off + 1],
-                buf[off + 2],
-                buf[off + 3],
-            ]) as usize;
-            let action = u32::from_le_bytes([
-                buf[off + 4],
-                buf[off + 5],
-                buf[off + 6],
-                buf[off + 7],
-            ]);
-            let name_bytes = u32::from_le_bytes([
-                buf[off + 8],
-                buf[off + 9],
-                buf[off + 10],
-                buf[off + 11],
-            ]) as usize;
+            let next_entry_offset =
+                u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+            let action =
+                u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            let name_bytes =
+                u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]])
+                    as usize;
 
             let Some(name_end) = header_end.checked_add(name_bytes) else {
                 break;
@@ -1152,11 +1152,17 @@ mod tests {
 
         // Verify diagnostics distinguish intentional reparse skips from unexpected failures
         let mut diag = CrawlDiagnostics::default();
-        diag.record_skip(CrawlSkipReason::ReparsePointSkipped, Path::new("symlink_dir"));
+        diag.record_skip(
+            CrawlSkipReason::ReparsePointSkipped,
+            Path::new("symlink_dir"),
+        );
         assert_eq!(diag.completeness(), CrawlCompleteness::Complete);
         assert_eq!(diag.skipped_reparse_points, 1);
 
-        diag.record_skip(CrawlSkipReason::AccessDenied, Path::new("System Volume Information"));
+        diag.record_skip(
+            CrawlSkipReason::AccessDenied,
+            Path::new("System Volume Information"),
+        );
         assert_eq!(diag.completeness(), CrawlCompleteness::Partial);
         assert_eq!(diag.unexpected_skip_count(), 1);
         assert_eq!(diag.skipped_access_denied, 1);
@@ -1230,8 +1236,14 @@ mod tests {
         assert!(win_imp::parse_notify_buffer(&chained, &tx));
         let first = rx.try_recv().expect("first chained entry");
         let second = rx.try_recv().expect("second chained entry");
-        assert_eq!((first.kind, first.rel_path.as_str()), (WatchEventKind::Added, "x"));
-        assert_eq!((second.kind, second.rel_path.as_str()), (WatchEventKind::Removed, "y"));
+        assert_eq!(
+            (first.kind, first.rel_path.as_str()),
+            (WatchEventKind::Added, "x")
+        );
+        assert_eq!(
+            (second.kind, second.rel_path.as_str()),
+            (WatchEventKind::Removed, "y")
+        );
 
         // Receiver disconnect returns false cleanly.
         drop(rx);
@@ -1241,10 +1253,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn watcher_handles_one_char_file_and_idempotent_stop_then_drop() {
-        let dir = std::env::temp_dir().join(format!(
-            "kanso_watcher_issue36_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kanso_watcher_issue36_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -1271,7 +1281,11 @@ mod tests {
         // and never touch a closed handle.
         watcher.stop();
         assert!(
-            watcher.dir_handle.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            watcher
+                .dir_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
             "dir_handle must be cleared before CloseHandle on worker exit"
         );
         watcher.stop();
@@ -1353,9 +1367,12 @@ mod tests {
         std::fs::create_dir_all(&ext_deep).expect("create > MAX_PATH dir");
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            DirectoryWatcher::start_with_buffer_size(deep.clone(), tx, MIN_WATCHER_BUFFER_BYTES + 3)
-                .expect("start watcher on > MAX_PATH dir with odd buffer size");
+        let mut watcher = DirectoryWatcher::start_with_buffer_size(
+            deep.clone(),
+            tx,
+            MIN_WATCHER_BUFFER_BYTES + 3,
+        )
+        .expect("start watcher on > MAX_PATH dir with odd buffer size");
         std::fs::write(ext_deep.join("probe.txt"), b"ok").expect("write probe file");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

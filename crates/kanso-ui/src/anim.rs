@@ -124,8 +124,14 @@ mod tests {
             "critically-damped hide must not overshoot below 0, min_val={min_val}"
         );
         // Both directions should settle smoothly within comparable frame counts (~15..45 frames).
-        assert!((12..=50).contains(&reveal_frames), "reveal_frames={reveal_frames}");
-        assert!((12..=50).contains(&hide_frames), "hide_frames={hide_frames}");
+        assert!(
+            (12..=50).contains(&reveal_frames),
+            "reveal_frames={reveal_frames}"
+        );
+        assert!(
+            (12..=50).contains(&hide_frames),
+            "hide_frames={hide_frames}"
+        );
     }
 
     #[test]
@@ -135,7 +141,10 @@ mod tests {
         for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
             let _ = s.step(dt);
             assert!(s.value.is_finite(), "spring value poisoned by dt={dt}");
-            assert!(s.velocity.is_finite(), "spring velocity poisoned by dt={dt}");
+            assert!(
+                s.velocity.is_finite(),
+                "spring velocity poisoned by dt={dt}"
+            );
         }
         for _ in 0..120 {
             s.step(1.0 / 60.0);

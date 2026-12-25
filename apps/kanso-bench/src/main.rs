@@ -245,7 +245,12 @@ fn build_bench_taskbar_tree(entries: &[TaskbarEntry], width_pt: f32, height_pt: 
         .radius(17.0)
         .glass(glass)
         .align_items(Align::Center)
-        .child(UiNode::row().size(32.0, 32.0).radius(9.0).hit_id("btn-win-start"))
+        .child(
+            UiNode::row()
+                .size(32.0, 32.0)
+                .radius(9.0)
+                .hit_id("btn-win-start"),
+        )
         .child(
             UiNode::row()
                 .h(32.0)
@@ -253,7 +258,10 @@ fn build_bench_taskbar_tree(entries: &[TaskbarEntry], width_pt: f32, height_pt: 
                 .radius(9.0)
                 .fill(pal.chip_bg)
                 .hit_id("btn-win-search")
-                .child(UiNode::label("Search", TextStyle::new(11.0, 500, pal.text_muted))),
+                .child(UiNode::label(
+                    "Search",
+                    TextStyle::new(11.0, 500, pal.text_muted),
+                )),
         );
 
     let mut center = UiNode::row()
@@ -294,7 +302,12 @@ fn build_bench_taskbar_tree(entries: &[TaskbarEntry], width_pt: f32, height_pt: 
             "14:48",
             TextStyle::new(12.0, 600, pal.text).tabular(),
         ))
-        .child(UiNode::row().size(28.0, 28.0).radius(8.0).hit_id("btn-open-settings"));
+        .child(
+            UiNode::row()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .hit_id("btn-open-settings"),
+        );
 
     UiNode::col()
         .size(width_pt, height_pt)
@@ -346,7 +359,12 @@ fn build_bench_studio_tree(tab_idx: usize, width_pt: f32, height_pt: f32) -> UiN
                     format!("Control Row {row}"),
                     TextStyle::new(12.0, 500, RgbaColor::rgb(235, 240, 250)),
                 ))
-                .child(UiNode::row().size(96.0, 26.0).radius(8.0).hit_id(format!("ctl-{row}"))),
+                .child(
+                    UiNode::row()
+                        .size(96.0, 26.0)
+                        .radius(8.0)
+                        .hit_id(format!("ctl-{row}")),
+                ),
         );
     }
 
@@ -593,10 +611,13 @@ fn main() {
     let mut gpu_has_liquid_glass = false;
 
     if !args.skip_gpu {
-        println!("\n[2/5 GPU & Window RAM Lifecycle (D3D11 + Direct2D + DirectComposition + HLSL)]");
+        println!(
+            "\n[2/5 GPU & Window RAM Lifecycle (D3D11 + Direct2D + DirectComposition + HLSL)]"
+        );
         let ov_init_t = ResourceTimer::start();
-        let ov_win = OverlayWindow::new("Kanso Bench Overlay", -32000, -32000, 1920, 104, 1.0, true)
-            .expect("create offscreen OverlayWindow");
+        let ov_win =
+            OverlayWindow::new("Kanso Bench Overlay", -32000, -32000, 1920, 104, 1.0, true)
+                .expect("create offscreen OverlayWindow");
         ov_win.set_visible(false);
         let mut renderer =
             D2dOverlayRenderer::new(ov_win.hwnd(), 1920, 104, 1.0).expect("create renderer");
@@ -653,8 +674,11 @@ fn main() {
                 .expect("create Studio AppWindow host");
             let mut st_ren =
                 D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
-            let st_cmds = compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
-            st_ren.render(&st_cmds, 940.0, 640.0).expect("studio render");
+            let st_cmds =
+                compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
+            st_ren
+                .render(&st_cmds, 940.0, 640.0)
+                .expect("studio render");
             let during_studio = sample_process_resources();
             gpu_studio_priv_delta_mb =
                 mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64);
@@ -763,7 +787,14 @@ fn main() {
     session.invalidate_cache();
     let mut prefix_us = Vec::new();
     for p in ["c", "co", "con", "conf", "confi", "config"] {
-        let rep = session.search(&index, p, SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let rep = session.search(
+            &index,
+            p,
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
         prefix_us.push((p, rep.used_prefix_cache, rep.elapsed_us));
     }
     println!(
@@ -840,13 +871,21 @@ fn main() {
     print_cpu_mem(&format!("IOCP watcher idle ({watch_ms}ms)"), w_m);
 
     // Release binary sizes on disk
-    let bin_names = ["kanso-daemon.exe", "kanso-index-bench.exe", "kanso-bench.exe"];
+    let bin_names = [
+        "kanso-daemon.exe",
+        "kanso-index-bench.exe",
+        "kanso-bench.exe",
+    ];
     let mut bin_sizes_bytes: Vec<(&'static str, Option<u64>)> = Vec::new();
     for name in bin_names {
         let p = args.release_dir.join(name);
         let sz = fs::metadata(&p).ok().map(|m| m.len());
         if let Some(bytes) = sz {
-            println!("  release binary {name:<22} {:.2} MB ({} B)", mb(bytes), bytes);
+            println!(
+                "  release binary {name:<22} {:.2} MB ({} B)",
+                mb(bytes),
+                bytes
+            );
         }
         bin_sizes_bytes.push((name, sz));
     }
@@ -965,8 +1004,7 @@ fn main() {
             },
             ram: RamReport {
                 gpu_has_liquid_glass: (!args.skip_gpu).then_some(gpu_has_liquid_glass),
-                gpu_overlay_private_delta_mb: (!args.skip_gpu)
-                    .then_some(gpu_overlay_priv_delta_mb),
+                gpu_overlay_private_delta_mb: (!args.skip_gpu).then_some(gpu_overlay_priv_delta_mb),
                 gpu_studio_private_delta_mb: (!args.skip_gpu).then_some(gpu_studio_priv_delta_mb),
                 gpu_studio_reclaimed_mb: (!args.skip_gpu).then_some(gpu_studio_reclaimed_mb),
                 soa_entries: bd.entry_count,

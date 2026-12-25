@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateBitmap, CreateRectRgn, DeleteObject, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -23,7 +25,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE, GWLP_USERDATA,
+    GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
     HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IsIconic,
     LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
@@ -69,13 +71,17 @@ impl SingleInstanceGuard {
             return None;
         }
         {
-            let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = held_instance_mutexes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !held.insert(name.to_owned()) {
                 return None;
             }
         }
         let release_tracking = || {
-            let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = held_instance_mutexes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             held.remove(name);
         };
         let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
@@ -107,7 +113,9 @@ impl Drop for SingleInstanceGuard {
             let _ = ReleaseMutex(self.handle);
             let _ = CloseHandle(self.handle);
         }
-        let mut held = held_instance_mutexes().lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = held_instance_mutexes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         held.remove(&self.name);
     }
 }
@@ -115,10 +123,19 @@ impl Drop for SingleInstanceGuard {
 /// User-facing events delivered by [`OverlayWindow::wait_for_events`] / [`OverlayWindow::poll_events`].
 #[derive(Clone, Debug)]
 pub enum OverlayEvent {
-    MouseMove { x_pt: f32, y_pt: f32 },
+    MouseMove {
+        x_pt: f32,
+        y_pt: f32,
+    },
     MouseLeave,
-    LeftDown { x_pt: f32, y_pt: f32 },
-    LeftUp { x_pt: f32, y_pt: f32 },
+    LeftDown {
+        x_pt: f32,
+        y_pt: f32,
+    },
+    LeftUp {
+        x_pt: f32,
+        y_pt: f32,
+    },
     /// Mouse capture was lost externally (Alt+Tab, Win key, UAC, or `WM_CANCELMODE`).
     CaptureLost,
     RightClick {
@@ -127,7 +144,10 @@ pub enum OverlayEvent {
         screen_x: i32,
         screen_y: i32,
     },
-    TrayRightClick { screen_x: i32, screen_y: i32 },
+    TrayRightClick {
+        screen_x: i32,
+        screen_y: i32,
+    },
     TrayLeftClick,
     /// Monitor resolution, work area, or DPI scale changed.
     DisplayChanged,
@@ -189,7 +209,16 @@ impl OverlayWindow {
         scale: f32,
         exclude_from_capture: bool,
     ) -> WinResult<Self> {
-        Self::create(title, x_px, y_px, width_px, height_px, scale, exclude_from_capture, true)
+        Self::create(
+            title,
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            scale,
+            exclude_from_capture,
+            true,
+        )
     }
 
     /// Creates a secondary overlay window (e.g., Kanso Notch) sharing the daemon's UI thread
@@ -203,7 +232,16 @@ impl OverlayWindow {
         scale: f32,
         exclude_from_capture: bool,
     ) -> WinResult<Self> {
-        Self::create(title, x_px, y_px, width_px, height_px, scale, exclude_from_capture, false)
+        Self::create(
+            title,
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            scale,
+            exclude_from_capture,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,10 +273,8 @@ impl OverlayWindow {
             };
             let _ = RegisterClassExW(&wc);
 
-            let ex_style = WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE;
+            let ex_style =
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -457,10 +493,7 @@ impl OverlayWindow {
         }
         // SAFETY: Updating visibility of our own popup HWND without stealing focus.
         unsafe {
-            let _ = ShowWindow(
-                self.hwnd,
-                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
-            );
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
         self.visible.set(visible);
     }
@@ -676,13 +709,8 @@ unsafe fn populate_menu(hmenu: HMENU, items: &[MenuItem]) {
                     if let Ok(sub_menu) = CreatePopupMenu() {
                         populate_menu(sub_menu, sub);
                         let text: Vec<u16> = format!("{label}\0").encode_utf16().collect();
-                        if AppendMenuW(
-                            hmenu,
-                            MF_POPUP,
-                            sub_menu.0 as usize,
-                            PCWSTR(text.as_ptr()),
-                        )
-                        .is_err()
+                        if AppendMenuW(hmenu, MF_POPUP, sub_menu.0 as usize, PCWSTR(text.as_ptr()))
+                            .is_err()
                         {
                             // Ownership did not transfer to `hmenu`; destroy to avoid leaking `HMENU`.
                             let _ = DestroyMenu(sub_menu);
@@ -932,7 +960,10 @@ unsafe extern "system" fn wnd_proc(
 
         let tb_created = shared.borrow().taskbar_created_msg;
         if tb_created != 0 && msg == tb_created {
-            shared.borrow_mut().events.push(OverlayEvent::TaskbarCreated);
+            shared
+                .borrow_mut()
+                .events
+                .push(OverlayEvent::TaskbarCreated);
             return LRESULT(0);
         }
 
@@ -977,17 +1008,23 @@ unsafe extern "system" fn wnd_proc(
                 if mouse_msg == WM_RBUTTONUP {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    shared.borrow_mut().events.push(OverlayEvent::TrayRightClick {
-                        screen_x: pt.x,
-                        screen_y: pt.y,
-                    });
+                    shared
+                        .borrow_mut()
+                        .events
+                        .push(OverlayEvent::TrayRightClick {
+                            screen_x: pt.x,
+                            screen_y: pt.y,
+                        });
                 } else if mouse_msg == WM_LBUTTONUP {
                     shared.borrow_mut().events.push(OverlayEvent::TrayLeftClick);
                 }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                shared.borrow_mut().events.push(OverlayEvent::DisplayChanged);
+                shared
+                    .borrow_mut()
+                    .events
+                    .push(OverlayEvent::DisplayChanged);
                 LRESULT(0)
             }
             WM_ENDSESSION => {
@@ -1358,8 +1395,8 @@ mod tests {
     #[test]
     fn app_window_click_emits_left_down_and_left_up_without_spurious_capture_lost() {
         let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let app = AppWindow::new("Kanso Studio Test", 700.0, 500.0, 1.0, true)
-            .expect("create AppWindow");
+        let app =
+            AppWindow::new("Kanso Studio Test", 700.0, 500.0, 1.0, true).expect("create AppWindow");
         let _ = app.take_events();
 
         // SAFETY: Sending synthetic pointer click messages to our own test HWND.
@@ -1404,7 +1441,9 @@ mod tests {
 
         let events = overlay.poll_events();
         assert!(
-            !events.iter().any(|e| matches!(e, OverlayEvent::CaptureLost)),
+            !events
+                .iter()
+                .any(|e| matches!(e, OverlayEvent::CaptureLost)),
             "normal overlay click must never emit CaptureLost, got {events:?}"
         );
         assert!(
@@ -1429,18 +1468,43 @@ mod tests {
         // SAFETY: Testing genuine external capture loss (`WM_CAPTURECHANGED` / `WM_CANCELMODE`)
         // and confirming re-entrant `WM_CAPTURECHANGED` during `releasing_capture` is suppressed.
         unsafe {
-            let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                app.hwnd(),
+                WM_CAPTURECHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
             let _ = SendMessageW(app.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
 
             app.shared().borrow_mut().releasing_capture = true;
-            let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                app.hwnd(),
+                WM_CAPTURECHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
             app.shared().borrow_mut().releasing_capture = false;
 
-            let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
-            let _ = SendMessageW(overlay.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                overlay.hwnd(),
+                WM_CAPTURECHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                overlay.hwnd(),
+                WM_CANCELMODE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
 
             overlay.shared().borrow_mut().releasing_capture = true;
-            let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                overlay.hwnd(),
+                WM_CAPTURECHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
             overlay.shared().borrow_mut().releasing_capture = false;
         }
 
@@ -1492,7 +1556,10 @@ mod tests {
             elapsed.as_millis() < 200,
             "wait_for_events blocked for {elapsed:?} despite sibling AppWindow messages"
         );
-        assert!(ov_events.is_empty(), "expected no overlay events, got {ov_events:?}");
+        assert!(
+            ov_events.is_empty(),
+            "expected no overlay events, got {ov_events:?}"
+        );
         assert!(app.has_events(), "expected AppWindow to have queued events");
 
         // Filter out OS-synthesized cursor hover messages (`WM_MOUSEMOVE` / `WM_MOUSELEAVE`)
@@ -1540,8 +1607,8 @@ mod tests {
     #[test]
     fn app_window_installs_custom_kanso_icons() {
         let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let app = AppWindow::new("Kanso Icon Test", 700.0, 500.0, 1.0, true)
-            .expect("create AppWindow");
+        let app =
+            AppWindow::new("Kanso Icon Test", 700.0, 500.0, 1.0, true).expect("create AppWindow");
         // SAFETY: Querying `WM_GETICON` on our own `AppWindow`.
         unsafe {
             let big = SendMessageW(
@@ -1580,7 +1647,10 @@ mod tests {
             let _ = PostMessageW(Some(secondary.hwnd()), WM_LBUTTONUP, WPARAM(0), lp);
         }
         let _ = primary.wait_for_events(Some(200));
-        assert!(secondary.has_events(), "secondary overlay should report queued events");
+        assert!(
+            secondary.has_events(),
+            "secondary overlay should report queued events"
+        );
         let sec_events = secondary.take_events();
         assert!(
             matches!(
@@ -1677,9 +1747,16 @@ mod tests {
         assert_eq!(compute_px_region_rects(&partial, 2.0), vec![(0, 0, 40, 40)]);
 
         // Live OverlayWindow: passing only offscreen rects must leave WS_EX_TRANSPARENT set.
-        let overlay =
-            OverlayWindow::new_secondary("Kanso Offscreen Test", -32000, -32000, 300, 60, 1.0, true)
-                .expect("create secondary OverlayWindow");
+        let overlay = OverlayWindow::new_secondary(
+            "Kanso Offscreen Test",
+            -32000,
+            -32000,
+            300,
+            60,
+            1.0,
+            true,
+        )
+        .expect("create secondary OverlayWindow");
         overlay.set_interactive_regions(offscreen.clone(), &offscreen, true);
         // SAFETY: Reading extended window style on our own live test HWND.
         let ex_style = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
@@ -1702,7 +1779,12 @@ mod tests {
         // SAFETY: Sending synthetic WM_SIZE / WM_MOUSEMOVE / WM_MOUSELEAVE to our own HWND.
         unsafe {
             let _ = SendMessageW(app.hwnd(), WM_SIZE, Some(WPARAM(0)), Some(large_lp));
-            let _ = SendMessageW(app.hwnd(), WM_MOUSEMOVE, Some(WPARAM(0)), Some(make_lparam(15, 25)));
+            let _ = SendMessageW(
+                app.hwnd(),
+                WM_MOUSEMOVE,
+                Some(WPARAM(0)),
+                Some(make_lparam(15, 25)),
+            );
             let _ = SendMessageW(app.hwnd(), WM_MOUSELEAVE, Some(WPARAM(0)), Some(LPARAM(0)));
         }
         let events = app.take_events();
@@ -1717,7 +1799,9 @@ mod tests {
             "expected Resized(40000, 2160), got {events:?}"
         );
         assert!(
-            events.iter().any(|e| matches!(e, AppWindowEvent::MouseLeave)),
+            events
+                .iter()
+                .any(|e| matches!(e, AppWindowEvent::MouseLeave)),
             "expected MouseLeave, got {events:?}"
         );
         assert!(!app.shared().borrow().tracking_leave);
@@ -1756,8 +1840,8 @@ mod tests {
     #[test]
     fn app_window_enforces_min_client_size_via_wm_getminmaxinfo() {
         let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let app = AppWindow::new("Kanso MinMax Test", 940.0, 640.0, 1.0, true)
-            .expect("create AppWindow");
+        let app =
+            AppWindow::new("Kanso MinMax Test", 940.0, 640.0, 1.0, true).expect("create AppWindow");
         app.set_min_client_size_pt(760.0, 480.0);
 
         let mut mmi = MINMAXINFO::default();
@@ -1794,7 +1878,12 @@ mod tests {
         // SAFETY: Exercising `WM_LBUTTONDOWN` -> `WM_CANCELMODE` on our owned test overlay HWND.
         unsafe {
             let _ = SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
-            let _ = SendMessageW(overlay.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                overlay.hwnd(),
+                WM_CANCELMODE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
             assert!(
                 GetCapture().0.is_null(),
                 "WM_CANCELMODE must release OS mouse capture on OverlayWindow"

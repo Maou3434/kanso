@@ -551,10 +551,19 @@ impl FileIndex {
     #[must_use]
     pub fn slots_for_file_id(&self, volume_idx: usize, file_id: u64) -> Vec<u32> {
         let mut out = Vec::new();
-        if let Some(primary) = self.mft_to_slot.get(volume_idx).and_then(|m| m.get(&file_id)).copied() {
+        if let Some(primary) = self
+            .mft_to_slot
+            .get(volume_idx)
+            .and_then(|m| m.get(&file_id))
+            .copied()
+        {
             out.push(primary);
         }
-        if let Some(extra) = self.mft_extra_slots.get(volume_idx).and_then(|m| m.get(&file_id)) {
+        if let Some(extra) = self
+            .mft_extra_slots
+            .get(volume_idx)
+            .and_then(|m| m.get(&file_id))
+        {
             out.extend_from_slice(extra);
         }
         out
@@ -740,7 +749,10 @@ impl FileIndex {
 
         for (vi, vol) in self.volumes.iter().enumerate() {
             if (vol.root_slot as usize) >= n {
-                return Err(format!("volume {vi} root_slot {} out of bounds", vol.root_slot));
+                return Err(format!(
+                    "volume {vi} root_slot {} out of bounds",
+                    vol.root_slot
+                ));
             }
             if self.parents[vol.root_slot as usize] != ROOT_PARENT {
                 return Err(format!(
@@ -750,7 +762,9 @@ impl FileIndex {
             }
             for (&_fid, &slot) in &self.mft_to_slot[vi] {
                 if (slot as usize) >= n {
-                    return Err(format!("volume {vi} mft_to_slot entry {slot} out of bounds"));
+                    return Err(format!(
+                        "volume {vi} mft_to_slot entry {slot} out of bounds"
+                    ));
                 }
             }
         }
@@ -802,8 +816,7 @@ impl FileIndex {
         };
         let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
         let name_len = checked_name_len(lower_byte_len)?;
-        let lower_offset =
-            checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
         let differs_from_lower = match lower_unicode {
             Some(ref l) => l.as_bytes() != name_bytes,
             None => name_bytes.iter().any(u8::is_ascii_uppercase),
@@ -1226,15 +1239,17 @@ impl FileIndex {
         }
 
         let final_state = if had_graph_anomaly
-            && matches!(sync_state, VolumeSyncState::InSync | VolumeSyncState::Offline)
-        {
+            && matches!(
+                sync_state,
+                VolumeSyncState::InSync | VolumeSyncState::Offline
+            ) {
             VolumeSyncState::Partial
         } else {
             sync_state
         };
 
-        let (journal_id, first_usn, last_usn) = checkpoint
-            .map_or((0, 0, 0), |c| (c.journal_id, c.first_usn, c.next_usn));
+        let (journal_id, first_usn, last_usn) =
+            checkpoint.map_or((0, 0, 0), |c| (c.journal_id, c.first_usn, c.next_usn));
         let vol_idx = self.volumes.len();
         self.volumes.push(IndexedVolumeMeta {
             drive_letter: drive,
@@ -1369,8 +1384,7 @@ impl FileIndex {
         };
         let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
         let name_len = checked_name_len(lower_byte_len)?;
-        let lower_offset =
-            checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
         let differs_from_lower = match lower_unicode {
             Some(ref l) => l.as_bytes() != name_bytes,
             None => name_bytes.iter().any(u8::is_ascii_uppercase),
@@ -1457,9 +1471,7 @@ impl FileIndex {
     fn lower_name_for_match(name: &str) -> std::borrow::Cow<'_, [u8]> {
         if name.is_ascii() {
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(
-                    name.bytes().map(|b| b.to_ascii_lowercase()).collect(),
-                )
+                std::borrow::Cow::Owned(name.bytes().map(|b| b.to_ascii_lowercase()).collect())
             } else {
                 std::borrow::Cow::Borrowed(name.as_bytes())
             }
@@ -1502,7 +1514,13 @@ impl FileIndex {
         None
     }
 
-    fn replace_extra_slot(&mut self, volume_idx: usize, file_id: u64, old_slot: u32, new_slot: u32) {
+    fn replace_extra_slot(
+        &mut self,
+        volume_idx: usize,
+        file_id: u64,
+        old_slot: u32,
+        new_slot: u32,
+    ) {
         let extras = self.mft_extra_slots[volume_idx].entry(file_id).or_default();
         if let Some(pos) = extras.iter().position(|&s| s == old_slot) {
             extras[pos] = new_slot;
@@ -1698,7 +1716,9 @@ impl FileIndex {
                             LinkTarget::ReplaceExtra(matched_slot)
                         };
                         (sz, mt, f, Some((matched_slot, is_dir)), target)
-                    } else if let Some(old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id).copied() {
+                    } else if let Some(old_slot) =
+                        self.mft_to_slot[volume_idx].get(&ev.file_id).copied()
+                    {
                         let idx = old_slot as usize;
                         let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
                         let sz = self.sizes[idx];
@@ -1729,7 +1749,13 @@ impl FileIndex {
                         }
                     } else {
                         // Brand-new entry: never leave silent zero-valued metadata marked current!
-                        (0, 0, ev.flags | FLAG_METADATA_STALE, None, LinkTarget::Primary)
+                        (
+                            0,
+                            0,
+                            ev.flags | FLAG_METADATA_STALE,
+                            None,
+                            LinkTarget::Primary,
+                        )
                     };
 
                 if ev.is_dir {
@@ -1836,17 +1862,17 @@ impl FileIndex {
                                         let preserved =
                                             self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
                                         let safe_attrs = attr_flags
-                                            & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
+                                            & (FLAG_IS_DIR
+                                                | FLAG_HIDDEN
+                                                | FLAG_SYSTEM
+                                                | FLAG_REPARSE);
                                         self.flags[idx] = preserved | safe_attrs;
                                     }
                                     report.metadata_refreshed += 1;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                     self.remove_link_slot_and_promote(
-                                        volume_idx,
-                                        ev.file_id,
-                                        slot,
-                                        root_slot,
+                                        volume_idx, ev.file_id, slot, root_slot,
                                     );
                                 }
                                 Err(_) => {
@@ -1880,8 +1906,9 @@ impl FileIndex {
                             if let Ok(meta) = prov.fetch_metadata(path_buf) {
                                 let safe_attrs = meta.flags.unwrap_or(0)
                                     & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
-                                let new_flags =
-                                    (ev.flags & !(FLAG_TOMBSTONE | FLAG_METADATA_STALE)) | safe_attrs;
+                                let new_flags = (ev.flags
+                                    & !(FLAG_TOMBSTONE | FLAG_METADATA_STALE))
+                                    | safe_attrs;
                                 let new_slot = self.try_push_entry_raw(
                                     p_slot,
                                     &ev.name,
@@ -1947,14 +1974,9 @@ impl FileIndex {
             let mut progress = false;
 
             for ev in queued {
-                if self.apply_single_usn_event(
-                    volume_idx,
-                    &ev,
-                    provider,
-                    path_buf,
-                    report,
-                    false,
-                )? {
+                if self
+                    .apply_single_usn_event(volume_idx, &ev, provider, path_buf, report, false)?
+                {
                     report.resolved_orphans += 1;
                     progress = true;
                 } else {
@@ -2268,7 +2290,10 @@ impl FileIndex {
 
         for vi in 0..self.volumes.len() {
             let mut v = self.volumes[vi].clone();
-            let remapped_root = remap.get(v.root_slot as usize).copied().unwrap_or(ROOT_PARENT);
+            let remapped_root = remap
+                .get(v.root_slot as usize)
+                .copied()
+                .unwrap_or(ROOT_PARENT);
             if remapped_root == ROOT_PARENT {
                 // Volume root itself was removed — drop this volume cleanly instead of pointing it
                 // at another volume's slot 0.
@@ -2313,13 +2338,7 @@ impl FileIndex {
                 .iter()
                 .filter_map(|(&fid, &pr)| {
                     let ns = *remap.get(pr.old_slot as usize)?;
-                    (ns != ROOT_PARENT).then_some((
-                        fid,
-                        PendingRename {
-                            old_slot: ns,
-                            ..pr
-                        },
-                    ))
+                    (ns != ROOT_PARENT).then_some((fid, PendingRename { old_slot: ns, ..pr }))
                 })
                 .collect();
             new_pending_renames.push(renames);
@@ -2396,18 +2415,8 @@ impl FileIndex {
             "SDKs",
         ];
         const SUB_DIRS: [&str; 12] = [
-            "src",
-            "target",
-            "assets",
-            "docs",
-            "include",
-            "bin",
-            "shaders",
-            "tests",
-            "cache",
-            "config",
-            "models",
-            "scripts",
+            "src", "target", "assets", "docs", "include", "bin", "shaders", "tests", "cache",
+            "config", "models", "scripts",
         ];
         const PREFIXES: [&str; 16] = [
             "config",
@@ -2519,19 +2528,31 @@ mod tests {
         );
         assert!(matches!(
             checked_slot_index(ROOT_PARENT as usize),
-            Err(IndexerError::CapacityExceeded { field: "slot_index", .. })
+            Err(IndexerError::CapacityExceeded {
+                field: "slot_index",
+                ..
+            })
         ));
 
         assert_eq!(checked_name_len(u16::MAX as usize).unwrap(), u16::MAX);
         assert!(matches!(
             checked_name_len(u16::MAX as usize + 1),
-            Err(IndexerError::CapacityExceeded { field: "name_byte_len", .. })
+            Err(IndexerError::CapacityExceeded {
+                field: "name_byte_len",
+                ..
+            })
         ));
 
-        assert_eq!(checked_slab_offset(u32::MAX as usize - 10, 10).unwrap(), u32::MAX - 10);
+        assert_eq!(
+            checked_slab_offset(u32::MAX as usize - 10, 10).unwrap(),
+            u32::MAX - 10
+        );
         assert!(matches!(
             checked_slab_offset(u32::MAX as usize - 10, 11),
-            Err(IndexerError::CapacityExceeded { field: "name_slab_offset", .. })
+            Err(IndexerError::CapacityExceeded {
+                field: "name_slab_offset",
+                ..
+            })
         ));
     }
 
@@ -2546,9 +2567,7 @@ mod tests {
                 .try_push_entry(parent, &format!("d{level}"), 0, 100, FLAG_IS_DIR)
                 .unwrap();
         }
-        let leaf = idx
-            .try_push_entry(parent, "deep.txt", 42, 100, 0)
-            .unwrap();
+        let leaf = idx.try_push_entry(parent, "deep.txt", 42, 100, 0).unwrap();
 
         let mut path = String::new();
         idx.try_resolve_path(leaf, &mut path)
@@ -2642,7 +2661,8 @@ mod tests {
         .unwrap();
 
         idx.compact_tombstones();
-        idx.validate_invariants().expect("valid invariants after compaction");
+        idx.validate_invariants()
+            .expect("valid invariants after compaction");
 
         // C:, KeepC.txt, D:, KeepD.txt = 4 live entries; Nested and orphan.txt must be gone!
         assert_eq!(idx.len(), 4);
@@ -2927,7 +2947,9 @@ mod tests {
         )
         .unwrap();
 
-        let deep_slot = idx.slot_for_file_id(0, 12).expect("descendant must survive");
+        let deep_slot = idx
+            .slot_for_file_id(0, 12)
+            .expect("descendant must survive");
         let mut path = String::new();
         idx.try_resolve_path(deep_slot, &mut path).unwrap();
         assert_eq!(path, "C:\\Workspace\\Nested\\deep.rs");
@@ -2935,7 +2957,9 @@ mod tests {
         // Next compaction cleanly reclaims the now-resolved placeholder tombstone.
         idx.compact_tombstones();
         assert_eq!(idx.tombstone_count(), 0);
-        let deep_slot2 = idx.slot_for_file_id(0, 12).expect("descendant after final compact");
+        let deep_slot2 = idx
+            .slot_for_file_id(0, 12)
+            .expect("descendant after final compact");
         idx.try_resolve_path(deep_slot2, &mut path).unwrap();
         assert_eq!(path, "C:\\Workspace\\Nested\\deep.rs");
     }
@@ -2997,7 +3021,14 @@ mod tests {
         }
 
         let mut session = SearchSession::with_workers(1);
-        let stale_report = session.search(&idx, "size:>100kb", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        let stale_report = session.search(
+            &idx,
+            "size:>100kb",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+        );
         assert_eq!(stale_report.total_matches, 0);
         assert_eq!(stale_report.stale_metadata_encountered, 1);
 
@@ -3244,9 +3275,10 @@ mod tests {
                 flags: 0,
             },
         ];
-        assert!(idx
-            .try_add_mft_volume('D', bad_recs, None, VolumeSyncState::Offline)
-            .is_err());
+        assert!(
+            idx.try_add_mft_volume('D', bad_recs, None, VolumeSyncState::Offline)
+                .is_err()
+        );
         assert_eq!(idx.len(), before_len);
         assert_eq!(idx.volumes().len(), before_vols);
         assert!(idx.validate_invariants().is_ok());
@@ -3527,7 +3559,10 @@ mod tests {
                         flags: Some(0),
                     })
                 } else {
-                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unlinked"))
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "unlinked",
+                    ))
                 }
             }
         }
@@ -3566,7 +3601,9 @@ mod tests {
     fn issue72_cycles_missing_parent_descendants_parent_bounds_and_version_bumps() {
         // 1. `validate_invariants` detects multi-node parent cycles (`1 <-> 2`).
         let mut cyc = FileIndex::new();
-        let root = cyc.try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR).unwrap();
+        let root = cyc
+            .try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR)
+            .unwrap();
         let a = cyc.try_push_entry(root, "A", 0, 0, FLAG_IS_DIR).unwrap();
         let b = cyc.try_push_entry(a, "B", 0, 0, FLAG_IS_DIR).unwrap();
         cyc.parents[a as usize] = b;
@@ -3702,7 +3739,10 @@ mod tests {
             )
             .unwrap();
         assert!(usn_idx.validate_invariants().is_ok());
-        assert_eq!(usn_idx.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+        assert_eq!(
+            usn_idx.volume_sync_state(0),
+            Some(VolumeSyncState::NeedsRescan)
+        );
 
         // 4. `pub fn try_push_entry` rejects invalid/self parent and bumps `version`.
         let mut push_idx = FileIndex::new();
@@ -3721,7 +3761,9 @@ mod tests {
             Err(IndexerError::InvalidParent { .. })
         ));
         let v_before_push = push_idx.version();
-        let _ = push_idx.try_push_entry(root2, "good.txt", 10, 1, 0).unwrap();
+        let _ = push_idx
+            .try_push_entry(root2, "good.txt", 10, 1, 0)
+            .unwrap();
         assert_ne!(push_idx.version(), v_before_push);
 
         // 5. `apply_usn_handoff` bumps `version` and degrades to `NeedsRescan` on mid-batch error

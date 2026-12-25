@@ -220,7 +220,11 @@ mod win_imp {
         ];
         // SAFETY: Passing stack-allocated valid `INPUT` structs; `VK_NONAME` is marked `LLKHF_INJECTED` so the hook ignores it.
         unsafe {
-            SendInput(inputs.len() as u32, inputs.as_mut_ptr(), size_of::<INPUT>() as i32);
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_mut_ptr(),
+                size_of::<INPUT>() as i32,
+            );
         }
     }
 
@@ -273,10 +277,7 @@ mod win_imp {
                 let win_held = key_down(VK_LWIN) || key_down(VK_RWIN);
                 let ctrl_or_alt = key_down(VK_CONTROL) || key_down(VK_MENU);
                 if win_held && !ctrl_or_alt {
-                    if kb.vkCode == VK_NOTCH_TOGGLE
-                        && !key_down(VK_SHIFT)
-                        && is_notch_enabled()
-                    {
+                    if kb.vkCode == VK_NOTCH_TOGGLE && !key_down(VK_SHIFT) && is_notch_enabled() {
                         if !NOTCH_KEY_HELD.swap(true, Ordering::AcqRel) {
                             let _ = try_dispatch_notch_toggle();
                         }

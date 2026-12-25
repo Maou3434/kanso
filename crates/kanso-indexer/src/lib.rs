@@ -50,7 +50,7 @@ pub use signature::{
 pub use store::{
     ALL_KNOWN_FLAGS, EntryMetadata, ExtensionInterner, FLAG_HIDDEN, FLAG_IS_DIR,
     FLAG_METADATA_STALE, FLAG_MIXED_CASE, FLAG_REPARSE, FLAG_SYSTEM, FLAG_TOMBSTONE, FileIndex,
-    FsMetadataProvider, IndexMemoryBreakdown, IndexedVolumeMeta, MAX_SLOT_COUNT,
-    MetadataProvider, MetadataRefreshReport, NameSpan, OrigNameRef, ROOT_PARENT, UsnApplyReport,
-    VolumeSyncState, checked_name_len, checked_slab_offset, checked_slot_index,
+    FsMetadataProvider, IndexMemoryBreakdown, IndexedVolumeMeta, MAX_SLOT_COUNT, MetadataProvider,
+    MetadataRefreshReport, NameSpan, OrigNameRef, ROOT_PARENT, UsnApplyReport, VolumeSyncState,
+    checked_name_len, checked_slab_offset, checked_slot_index,
 };

@@ -186,7 +186,11 @@ fn parse_and_verify_header_with_digest(
 
     // Enforce strict allocation bounds before allocating any hydration Vec.
     let _ = check_limit("entry_count", hdr.entry_count, MAX_SNAPSHOT_ENTRIES)?;
-    let _ = check_limit("lower_slab_len", hdr.lower_slab_len, MAX_SNAPSHOT_SLAB_BYTES)?;
+    let _ = check_limit(
+        "lower_slab_len",
+        hdr.lower_slab_len,
+        MAX_SNAPSHOT_SLAB_BYTES,
+    )?;
     let _ = check_limit("orig_refs_count", hdr.orig_refs_count, hdr.entry_count)?;
     let _ = check_limit("orig_slab_len", hdr.orig_slab_len, MAX_SNAPSHOT_SLAB_BYTES)?;
     let _ = check_limit("ext_count", hdr.ext_count, MAX_SNAPSHOT_EXT_COUNT)?;
@@ -261,9 +265,9 @@ fn read_exact_slice<'a>(
     off: &mut usize,
     len: usize,
 ) -> Result<&'a [u8], PersistenceError> {
-    let end = off
-        .checked_add(len)
-        .ok_or_else(|| PersistenceError::InvalidData("snapshot slice offset overflow".to_owned()))?;
+    let end = off.checked_add(len).ok_or_else(|| {
+        PersistenceError::InvalidData("snapshot slice offset overflow".to_owned())
+    })?;
     if end > data.len() {
         return Err(PersistenceError::InvalidData(
             "truncated snapshot section".to_owned(),
@@ -494,9 +498,10 @@ pub fn save_snapshot_checked(index: &FileIndex, path: &Path) -> Result<u64, Pers
 
     // Atomically replace `path` without ever unlinking the previous known-good snapshot first.
     // On failure, `PersistError` drops the `NamedTempFile`, removing the stale temp file cleanly.
-    tmp.persist(path).map_err(|pe| PersistenceError::AtomicReplaceFailed {
-        message: pe.error.to_string(),
-    })?;
+    tmp.persist(path)
+        .map_err(|pe| PersistenceError::AtomicReplaceFailed {
+            message: pe.error.to_string(),
+        })?;
 
     Ok(total_bytes)
 }
@@ -595,9 +600,9 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
             "ext_count must be >= 1 (sentinel 0 required)".to_owned(),
         ));
     }
-    let min_ext_bytes = ext_count
-        .checked_mul(2)
-        .ok_or_else(|| PersistenceError::InvalidData("ext_count byte length overflow".to_owned()))?;
+    let min_ext_bytes = ext_count.checked_mul(2).ok_or_else(|| {
+        PersistenceError::InvalidData("ext_count byte length overflow".to_owned())
+    })?;
     if payload.len().saturating_sub(off) < min_ext_bytes {
         return Err(PersistenceError::InvalidData(
             "truncated snapshot extension table".to_owned(),
@@ -629,9 +634,9 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         ext_table.names.push(s);
     }
 
-    let min_vol_bytes = volume_count
-        .checked_mul(40)
-        .ok_or_else(|| PersistenceError::InvalidData("volume_count byte length overflow".to_owned()))?;
+    let min_vol_bytes = volume_count.checked_mul(40).ok_or_else(|| {
+        PersistenceError::InvalidData("volume_count byte length overflow".to_owned())
+    })?;
     if payload.len().saturating_sub(off) < min_vol_bytes {
         return Err(PersistenceError::InvalidData(
             "truncated snapshot volume table".to_owned(),
@@ -646,7 +651,9 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         let ch_u32 = u32::from_le_bytes(rec[0..4].try_into().unwrap());
         let drive_letter = char::from_u32(ch_u32)
             .filter(|c| c.is_ascii_alphabetic())
-            .ok_or_else(|| PersistenceError::InvalidData("invalid volume drive letter".to_owned()))?;
+            .ok_or_else(|| {
+                PersistenceError::InvalidData("invalid volume drive letter".to_owned())
+            })?;
         let root_slot = u32::from_le_bytes(rec[4..8].try_into().unwrap());
         let journal_id = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let first_usn = i64::from_le_bytes(rec[16..24].try_into().unwrap());
@@ -681,9 +688,9 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         )));
     }
 
-    let min_map_bytes = total_mft_mappings
-        .checked_mul(12)
-        .ok_or_else(|| PersistenceError::InvalidData("mft mapping byte length overflow".to_owned()))?;
+    let min_map_bytes = total_mft_mappings.checked_mul(12).ok_or_else(|| {
+        PersistenceError::InvalidData("mft mapping byte length overflow".to_owned())
+    })?;
     if payload.len().saturating_sub(off) < min_map_bytes {
         return Err(PersistenceError::InvalidData(
             "truncated snapshot mft_to_slot table".to_owned(),
@@ -693,9 +700,9 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
     let mut mft_to_slot = Vec::with_capacity(volume_count);
     let mut mft_extra_slots: Vec<FxHashMap<u64, Vec<u32>>> = Vec::with_capacity(volume_count);
     for (vi, map_len) in expected_map_lens.into_iter().enumerate() {
-        let vol_map_bytes = map_len
-            .checked_mul(12)
-            .ok_or_else(|| PersistenceError::InvalidData("mft map byte length overflow".to_owned()))?;
+        let vol_map_bytes = map_len.checked_mul(12).ok_or_else(|| {
+            PersistenceError::InvalidData("mft map byte length overflow".to_owned())
+        })?;
         if payload.len().saturating_sub(off) < vol_map_bytes {
             return Err(PersistenceError::InvalidData(
                 "truncated snapshot volume mft_to_slot entries".to_owned(),
@@ -1037,7 +1044,10 @@ mod tests {
         let hostile = resign_snapshot(hostile);
         assert!(matches!(
             hydrate_snapshot_bytes(&hostile),
-            Err(PersistenceError::AllocationLimitExceeded { field: "entry_count", .. })
+            Err(PersistenceError::AllocationLimitExceeded {
+                field: "entry_count",
+                ..
+            })
         ));
 
         // 2. Unexpected trailing byte (re-signed so checksum passes!)
@@ -1085,13 +1095,8 @@ mod tests {
         ));
 
         // 6. Unknown flag bit (re-signed!)
-        let flags_off = HEADER_SIZE
-            + idx.name_lower_slab.len()
-            + 64 * 8
-            + 64 * 8
-            + 64 * 4
-            + 64 * 8
-            + 64 * 4;
+        let flags_off =
+            HEADER_SIZE + idx.name_lower_slab.len() + 64 * 8 + 64 * 8 + 64 * 4 + 64 * 8 + 64 * 4;
         let mut bad_flag = valid.clone();
         bad_flag[flags_off..flags_off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
         let bad_flag = resign_snapshot(bad_flag);
@@ -1154,7 +1159,10 @@ mod tests {
         // by FILE_SHARE_READ-only sharing rather than racing with an active writer.
         #[cfg(target_os = "windows")]
         {
-            let _writer = OpenOptions::new().write(true).open(&path).expect("open writer");
+            let _writer = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open writer");
             assert!(load_snapshot_checked(&path).is_err());
             assert!(MmapSnapshotView::open(&path).is_err());
         }
@@ -1199,7 +1207,10 @@ mod tests {
 
         save_snapshot(&idx, &path).expect("save snapshot with pending rename");
         let reloaded = load_snapshot_checked(&path).expect("load snapshot");
-        assert_eq!(reloaded.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
+        assert_eq!(
+            reloaded.volume_sync_state(0),
+            Some(VolumeSyncState::NeedsRescan)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

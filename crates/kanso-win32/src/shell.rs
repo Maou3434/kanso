@@ -375,11 +375,21 @@ pub fn run_watchdog_wait<F: FnOnce()>(
 ) -> WatchdogOutcome {
     #[cfg(target_os = "windows")]
     {
-        win_imp::run_watchdog_wait(parent_pid, clean_event_name, instance_mutex_name, on_recover)
+        win_imp::run_watchdog_wait(
+            parent_pid,
+            clean_event_name,
+            instance_mutex_name,
+            on_recover,
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (parent_pid, clean_event_name, instance_mutex_name, on_recover);
+        let _ = (
+            parent_pid,
+            clean_event_name,
+            instance_mutex_name,
+            on_recover,
+        );
         WatchdogOutcome::InvalidConfiguration
     }
 }
@@ -430,7 +440,7 @@ mod win_imp {
     };
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
         MonitorFromPoint, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -450,16 +460,46 @@ mod win_imp {
     };
 
     const SHELL_TRAY_WND: &[u16] = &[
-        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16,
-        b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16,
-        b'd' as u16, 0,
+        b'S' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'_' as u16,
+        b'T' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        b'W' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        0,
     ];
 
     const SHELL_SECONDARY_TRAY_WND: &[u16] = &[
-        b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16,
-        b'S' as u16, b'e' as u16, b'c' as u16, b'o' as u16, b'n' as u16, b'd' as u16,
-        b'a' as u16, b'r' as u16, b'y' as u16, b'T' as u16, b'r' as u16, b'a' as u16,
-        b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16, 0,
+        b'S' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'_' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'y' as u16,
+        b'T' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        b'W' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        0,
     ];
 
     #[derive(Default)]
@@ -586,7 +626,12 @@ mod win_imp {
                 let mut len = buf.len() as u32;
                 // SAFETY: `buf` is a writable UTF-16 buffer of length `len`.
                 let ok = unsafe {
-                    QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+                    QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_WIN32,
+                        buf.as_mut_ptr(),
+                        &raw mut len,
+                    )
                 };
                 // SAFETY: Valid process handle opened above.
                 unsafe {
@@ -740,7 +785,10 @@ mod win_imp {
                 info.rcMonitor.right,
                 info.rcMonitor.bottom,
             ];
-            if guard.original_monitor_bounds.is_some_and(|orig_mon| orig_mon != cur_mon) {
+            if guard
+                .original_monitor_bounds
+                .is_some_and(|orig_mon| orig_mon != cur_mon)
+            {
                 guard.original_work_area = None;
                 guard.original_monitor_bounds = Some(cur_mon);
             }
@@ -1282,10 +1330,19 @@ mod tests {
     #[test]
     fn reserved_work_area_carves_bottom_or_top_edge() {
         let mon = [0, 0, 1920, 1080];
-        assert_eq!(compute_reserved_work_area(mon, true, 56), [0, 0, 1920, 1024]);
-        assert_eq!(compute_reserved_work_area(mon, false, 56), [0, 56, 1920, 1080]);
+        assert_eq!(
+            compute_reserved_work_area(mon, true, 56),
+            [0, 0, 1920, 1024]
+        );
+        assert_eq!(
+            compute_reserved_work_area(mon, false, 56),
+            [0, 56, 1920, 1080]
+        );
         // Clamps absurd values to 1/3 of screen height
-        assert_eq!(compute_reserved_work_area(mon, true, 900), [0, 0, 1920, 720]);
+        assert_eq!(
+            compute_reserved_work_area(mon, true, 900),
+            [0, 0, 1920, 720]
+        );
     }
 
     #[test]
@@ -1325,8 +1382,16 @@ mod tests {
     fn issue83_should_restore_work_area_skips_unmodified_in_process_cleanup() {
         assert!(!should_restore_work_area(false, None, false));
         assert!(should_restore_work_area(true, None, false));
-        assert!(should_restore_work_area(false, Some([0, 0, 1920, 1032]), false));
-        assert!(should_restore_work_area(true, Some([0, 0, 1920, 1032]), false));
+        assert!(should_restore_work_area(
+            false,
+            Some([0, 0, 1920, 1032]),
+            false
+        ));
+        assert!(should_restore_work_area(
+            true,
+            Some([0, 0, 1920, 1032]),
+            false
+        ));
         // Forced recovery (`--restore` / `--watchdog`) always recalculates.
         assert!(should_restore_work_area(false, None, true));
     }

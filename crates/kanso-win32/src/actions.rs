@@ -455,10 +455,16 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             minimize_window(hwnd as isize);
-            assert!(pump_until(hwnd, true), "ShowWindowAsync(SW_MINIMIZE) must minimize HWND");
+            assert!(
+                pump_until(hwnd, true),
+                "ShowWindowAsync(SW_MINIMIZE) must minimize HWND"
+            );
 
             focus_window(hwnd as isize);
-            assert!(pump_until(hwnd, false), "ShowWindowAsync(SW_RESTORE) must restore HWND");
+            assert!(
+                pump_until(hwnd, false),
+                "ShowWindowAsync(SW_RESTORE) must restore HWND"
+            );
 
             let _ = DestroyWindow(hwnd);
         }

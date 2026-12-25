@@ -198,9 +198,7 @@ impl MediaSessionPoller {
             };
             if art_key != self.cached_art_key {
                 self.cached_art_key = art_key;
-                self.cached_art_rgba = props_opt
-                    .as_ref()
-                    .and_then(decode_gsmtc_thumbnail_rgba);
+                self.cached_art_rgba = props_opt.as_ref().and_then(decode_gsmtc_thumbnail_rgba);
             }
 
             MediaSnapshot {
@@ -284,11 +282,7 @@ fn decode_gsmtc_thumbnail_rgba(
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let decoder = factory
-            .CreateDecoderFromStream(
-                &mem_stream,
-                std::ptr::null(),
-                WICDecodeMetadataCacheOnLoad,
-            )
+            .CreateDecoderFromStream(&mem_stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let scaler = factory.CreateBitmapScaler().ok()?;
@@ -308,7 +302,9 @@ fn decode_gsmtc_thumbnail_rgba(
             .ok()?;
         let stride = ART_SIZE * 4;
         let mut rgba = vec![0u8; (stride * ART_SIZE) as usize];
-        converter.CopyPixels(std::ptr::null(), stride, &mut rgba).ok()?;
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .ok()?;
         Some(rgba)
     }
 }

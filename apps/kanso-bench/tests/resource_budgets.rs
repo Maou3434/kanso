@@ -115,7 +115,14 @@ fn repeated_layout_and_search_cycles_have_bounded_memory_growth() {
     }
     for _ in 0..100 {
         session.invalidate_cache();
-        let rep = session.search(&index, "config", SearchMode::Auto, SortOrder::Relevance, 25, None);
+        let rep = session.search(
+            &index,
+            "config",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            25,
+            None,
+        );
         std::hint::black_box(rep.total_matches);
     }
     let m = timer.finish();

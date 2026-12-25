@@ -43,8 +43,11 @@ fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
     fs::create_dir_all(root.join("nested").join("deep")).expect("mkdir deep");
 
     fs::write(root.join("src").join("main.rs"), "fn main() {}\n").expect("write main.rs");
-    fs::write(root.join("src").join("Config_Loader.rs"), "pub fn load() {}\n")
-        .expect("write Config_Loader.rs");
+    fs::write(
+        root.join("src").join("Config_Loader.rs"),
+        "pub fn load() {}\n",
+    )
+    .expect("write Config_Loader.rs");
     fs::write(root.join("docs").join("guide.md"), "# Guide\n").expect("write guide.md");
     fs::write(root.join("logs").join("debug.log"), "ok\n").expect("write debug.log");
     fs::write(root.join("assets").join("big_blob.bin"), vec![0xABu8; 4096]).expect("write blob");
@@ -56,35 +59,87 @@ fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
     let mut session = SearchSession::new();
 
     // Multi-extension & structured filters
-    let ext_rep = session.search(&index, "ext:rs,toml", SearchMode::Auto, SortOrder::NameAsc, 20, None);
+    let ext_rep = session.search(
+        &index,
+        "ext:rs,toml",
+        SearchMode::Auto,
+        SortOrder::NameAsc,
+        20,
+        None,
+    );
     let ext_names: Vec<&str> = ext_rep.results.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(ext_names, vec!["app.toml", "Config_Loader.rs", "main.rs"]);
 
     // Directory-only and file-only filters
-    let dir_rep = session.search(&index, "type:dir deep", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let dir_rep = session.search(
+        &index,
+        "type:dir deep",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(dir_rep.total_matches, 1);
     assert!(dir_rep.results[0].is_dir);
 
-    let file_rep = session.search(&index, "type:file deep", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let file_rep = session.search(
+        &index,
+        "type:file deep",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(file_rep.total_matches, 0);
 
     // Size filter + exclusion + path filter + fuzzy
-    let big_rep = session.search(&index, "size:>2kb !log", SearchMode::Auto, SortOrder::SizeDesc, 10, None);
+    let big_rep = session.search(
+        &index,
+        "size:>2kb !log",
+        SearchMode::Auto,
+        SortOrder::SizeDesc,
+        10,
+        None,
+    );
     assert_eq!(big_rep.results[0].name, "big_blob.bin");
     assert_eq!(big_rep.results[0].size, 4096);
 
-    let path_rep = session.search(&index, "path:nested ext:toml", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let path_rep = session.search(
+        &index,
+        "path:nested ext:toml",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(path_rep.total_matches, 1);
     assert!(path_rep.results[0].full_path.contains("nested"));
 
-    let fuzzy_rep = session.search(&index, "~cfgl", SearchMode::Fuzzy, SortOrder::Relevance, 10, None);
+    let fuzzy_rep = session.search(
+        &index,
+        "~cfgl",
+        SearchMode::Fuzzy,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert!(
-        fuzzy_rep.results.iter().any(|r| r.name == "Config_Loader.rs"),
+        fuzzy_rep
+            .results
+            .iter()
+            .any(|r| r.name == "Config_Loader.rs"),
         "expected Config_Loader.rs in fuzzy matches: {:?}",
         fuzzy_rep.results
     );
 
-    let mtime_sort = session.search(&index, "ext:rs", SearchMode::Substring, SortOrder::ModifiedDesc, 10, None);
+    let mtime_sort = session.search(
+        &index,
+        "ext:rs",
+        SearchMode::Substring,
+        SortOrder::ModifiedDesc,
+        10,
+        None,
+    );
     assert_eq!(mtime_sort.total_matches, 2);
 
     // Persist + zero-copy open + full hydrate round-trip
@@ -99,8 +154,22 @@ fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
     assert_eq!(loaded.len(), index.len());
 
     let mut s_loaded = SearchSession::new();
-    let rep_orig = session.search(&index, "config", SearchMode::Auto, SortOrder::Relevance, 10, None);
-    let rep_load = s_loaded.search(&loaded, "config", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let rep_orig = session.search(
+        &index,
+        "config",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    let rep_load = s_loaded.search(
+        &loaded,
+        "config",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(rep_orig.total_matches, rep_load.total_matches);
     assert_eq!(rep_orig.results, rep_load.results);
 }
@@ -182,9 +251,23 @@ fn usn_delta_mutations_tombstones_and_prefix_cache_invalidation() {
     let mut session = SearchSession::new();
 
     // Prime prefix cache for "al" -> "alp"
-    let r1 = session.search(&idx, "al", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    let r1 = session.search(
+        &idx,
+        "al",
+        SearchMode::Substring,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(r1.total_matches, 2);
-    let r2 = session.search(&idx, "alp", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    let r2 = session.search(
+        &idx,
+        "alp",
+        SearchMode::Substring,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert!(r2.used_prefix_cache);
     assert_eq!(r2.total_matches, 2);
 
@@ -236,10 +319,20 @@ fn usn_delta_mutations_tombstones_and_prefix_cache_invalidation() {
     );
 
     let bd = idx.memory_breakdown();
-    assert!(bd.live_count < bd.entry_count, "tombstones must reduce live_count");
+    assert!(
+        bd.live_count < bd.entry_count,
+        "tombstones must reduce live_count"
+    );
 
     // Version bump must invalidate stale prefix cache automatically
-    let r3 = session.search(&idx, "alpha", SearchMode::Substring, SortOrder::NameAsc, 10, None);
+    let r3 = session.search(
+        &idx,
+        "alpha",
+        SearchMode::Substring,
+        SortOrder::NameAsc,
+        10,
+        None,
+    );
     assert!(!r3.used_prefix_cache);
     let names: Vec<&str> = r3.results.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["alpha_new.rs", "alpha_renamed.rs"]);
@@ -431,7 +524,10 @@ fn metadata_dependent_queries_never_serve_stale_usn_entries_as_current() {
     };
     assert!(matches!(
         idx.apply_usn_handoff(0, recreated, &[], 50, Some(&provider)),
-        Err(IndexerError::JournalIdMismatch { expected: 42, actual: 9999 })
+        Err(IndexerError::JournalIdMismatch {
+            expected: 42,
+            actual: 9999
+        })
     ));
     assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
     // Subsequent incremental sync stays disabled until rescan rebuilds the volume
@@ -447,7 +543,9 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1_750_000_000u32, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
+        .map_or(1_750_000_000u32, |d| {
+            d.as_secs().min(u64::from(u32::MAX)) as u32
+        });
 
     let idx_a = FileIndex::from_mft_records(
         'C',
@@ -491,11 +589,25 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
     let mut session = SearchSession::new();
 
     // dm:/modified: relative (Nd / Nh) and calendar date filters
-    let recent = session.search(&idx_a, "dm:>1d", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let recent = session.search(
+        &idx_a,
+        "dm:>1d",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert!(recent.results.iter().any(|r| r.name == "recent_notes.md"));
     assert!(!recent.results.iter().any(|r| r.name == "archive_2019.md"));
 
-    let recent_h = session.search(&idx_a, "modified:>2h ext:md", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    let recent_h = session.search(
+        &idx_a,
+        "modified:>2h ext:md",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(recent_h.total_matches, 1);
     assert_eq!(recent_h.results[0].name, "recent_notes.md");
 
@@ -557,10 +669,31 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
         }],
         None,
     );
-    let _ = session.search(&idx_a, "rec", SearchMode::Substring, SortOrder::Relevance, 10, None);
-    let cross = session.search(&idx_b, "recent", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    let _ = session.search(
+        &idx_a,
+        "rec",
+        SearchMode::Substring,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    let cross = session.search(
+        &idx_b,
+        "recent",
+        SearchMode::Substring,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(cross.total_matches, 0);
-    let hit_b = session.search(&idx_b, "different", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    let hit_b = session.search(
+        &idx_b,
+        "different",
+        SearchMode::Substring,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
     assert_eq!(hit_b.total_matches, 1);
     assert_eq!(hit_b.results[0].name, "completely_different.txt");
 
@@ -574,7 +707,11 @@ fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
         .expect("fetch live metadata");
     assert_eq!(meta.size, 14);
     assert!(meta.mtime_unix_secs > 0);
-    assert!(provider.fetch_metadata("C:\\kanso_nonexistent_path_xyz_999.bin").is_err());
+    assert!(
+        provider
+            .fetch_metadata("C:\\kanso_nonexistent_path_xyz_999.bin")
+            .is_err()
+    );
 }
 
 #[test]

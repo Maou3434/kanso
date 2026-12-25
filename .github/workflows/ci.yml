@@ -19,17 +19,17 @@ env:
 
 jobs:
   verify-windows:
-    name: Windows Build, Clippy, Tests & Registry Guard
+    name: Windows Build, Format, Clippy, Tests & Registry Guard
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain, Clippy & llvm-tools
+      - name: Install Rust toolchain, Clippy, rustfmt & llvm-tools
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, llvm-tools-preview
+          components: clippy, rustfmt, llvm-tools-preview
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -44,6 +44,9 @@ jobs:
       - name: Architecture & Invariant Guard
         shell: pwsh
         run: ./scripts/check-architecture-guard.ps1
+
+      - name: Format Check (rustfmt)
+        run: cargo fmt --all -- --check
 
       - name: Workspace Check (warnings denied via workspace.lints)
         run: cargo check --workspace --all-targets
@@ -76,11 +79,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
-          $releaseDir = Join-Path $targetDir "release"
-          cargo build --release --bin kanso-daemon --bin kanso-bench
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & (Join-Path $releaseDir "kanso-bench.exe") --quick --release-dir $releaseDir --check-budgets --json target/benchmarks/ci-report.json
+          ./scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets -JsonOut target/benchmarks/ci-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Benchmark Report (ci-report.json)
@@ -90,3 +89,31 @@ jobs:
           name: benchmark-report-windows
           path: target/benchmarks/ci-report.json
           if-no-files-found: warn
+
+  dependency-audit:
+    name: Dependency, License & Advisory Audit (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  secret-scan:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -14,18 +14,81 @@ fn cursor_in_expanded_notch_respects_style_scale_and_boundaries() {
     // 1920x1080 @ 1.0x: center_x = 960, expanded width = 456 -> half = 228 + 12 pad = 240.
     // expanded height = 178, top_offset = 0 -> bottom = 178 + 12 = 190.
     assert!(!cursor_in_expanded_notch(None, 0, 0, 1920, 1.0, &cfg));
-    assert!(cursor_in_expanded_notch(Some((960, 0)), 0, 0, 1920, 1.0, &cfg));
-    assert!(cursor_in_expanded_notch(Some((960 - 240, 190)), 0, 0, 1920, 1.0, &cfg));
-    assert!(cursor_in_expanded_notch(Some((960 + 240, 190)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960 - 241, 80)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960 + 241, 80)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960, 191)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960, -1)), 0, 0, 1920, 1.0, &cfg));
+    assert!(cursor_in_expanded_notch(
+        Some((960, 0)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(cursor_in_expanded_notch(
+        Some((960 - 240, 190)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(cursor_in_expanded_notch(
+        Some((960 + 240, 190)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(!cursor_in_expanded_notch(
+        Some((960 - 241, 80)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(!cursor_in_expanded_notch(
+        Some((960 + 241, 80)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(!cursor_in_expanded_notch(
+        Some((960, 191)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(!cursor_in_expanded_notch(
+        Some((960, -1)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
 
     // FloatingIsland adds 8 pt top offset -> bottom extends to 198 at 1.0x.
     cfg.style = NotchStyle::FloatingIsland;
-    assert!(cursor_in_expanded_notch(Some((960, 198)), 0, 0, 1920, 1.0, &cfg));
-    assert!(!cursor_in_expanded_notch(Some((960, 199)), 0, 0, 1920, 1.0, &cfg));
+    assert!(cursor_in_expanded_notch(
+        Some((960, 198)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
+    assert!(!cursor_in_expanded_notch(
+        Some((960, 199)),
+        0,
+        0,
+        1920,
+        1.0,
+        &cfg
+    ));
 
     // At 2.0x HiDPI on 3840x2160 with negative monitor origin (-3840, 0):
     // center_x = -1920, half = 456 + 24 = 480, bottom = (8 + 178) * 2 + 24 = 396.
@@ -210,7 +273,14 @@ fn media_track_info_is_active_and_width_scale_clamping_and_labels() {
 
     // Trigger zone rejects None and honors clamped width_scale.
     assert!(!cursor_in_notch_trigger_zone(None, 0, 0, 1920, 1.0, 1.0));
-    assert!(cursor_in_notch_trigger_zone(Some((960, 0)), 0, 0, 1920, 1.0, 0.1));
+    assert!(cursor_in_notch_trigger_zone(
+        Some((960, 0)),
+        0,
+        0,
+        1920,
+        1.0,
+        0.1
+    ));
     assert_eq!(NotchStyle::MacBookNotch.label(), "MacBook Notch");
     assert_eq!(NotchStyle::FloatingIsland.label(), "Floating Island");
     assert_eq!(NotchSurface::Obsidian.label(), "Obsidian");

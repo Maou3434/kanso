@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Canonical one-command verification runner for Kanso (guards, lints, tests, build, and optional benchmarks).
+    Canonical one-command verification runner for Kanso (guards, format, lints, tests, build, and optional benchmarks).
 .PARAMETER Bench
     Also runs the release benchmark suite with budget checks (`scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets`).
 .PARAMETER Coverage
@@ -38,19 +38,34 @@ try {
         }
     }
 
-    Write-Host "[1/6] Running Zero-Registry Safety Guard..." -ForegroundColor Cyan
+    Write-Host "[1/7] Running Zero-Registry Safety Guard..." -ForegroundColor Cyan
     & (Join-Path $PSScriptRoot "check-registry-guard.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[2/6] Running Architecture & Invariant Guard..." -ForegroundColor Cyan
+    Write-Host "[2/7] Running Architecture & Invariant Guard..." -ForegroundColor Cyan
     & (Join-Path $PSScriptRoot "check-architecture-guard.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/6] Running cargo check --workspace --all-targets..." -ForegroundColor Cyan
+    Write-Host "[3/7] Checking formatting (rustfmt)..." -ForegroundColor Cyan
+    $fmtOk = $false
+    try {
+        $null = & cargo fmt --version 2>$null
+        if ($LASTEXITCODE -eq 0) { $fmtOk = $true }
+    } catch {
+        $fmtOk = $false
+    }
+    if ($fmtOk) {
+        cargo fmt --all -- --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } else {
+        Write-Host "  Info: cargo-fmt is not installed locally; rustfmt runs in GitHub Actions CI." -ForegroundColor Yellow
+    }
+
+    Write-Host "[4/7] Running cargo check --workspace --all-targets..." -ForegroundColor Cyan
     cargo check --workspace --all-targets
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[4/6] Checking Clippy availability..." -ForegroundColor Cyan
+    Write-Host "[5/7] Checking Clippy availability..." -ForegroundColor Cyan
     $clippyOk = $false
     try {
         $null = & cargo clippy --version 2>$null
@@ -65,16 +80,16 @@ try {
         Write-Host "  Info: cargo-clippy is not installed locally; Clippy runs in GitHub Actions CI." -ForegroundColor Yellow
     }
 
-    Write-Host "[5/6] Running cargo test --workspace..." -ForegroundColor Cyan
+    Write-Host "[6/7] Running cargo test --workspace..." -ForegroundColor Cyan
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if (-not $SkipBuild) {
-        Write-Host "[6/6] Running cargo build --workspace..." -ForegroundColor Cyan
+        Write-Host "[7/7] Running cargo build --workspace..." -ForegroundColor Cyan
         cargo build --workspace
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
-        Write-Host "[6/6] Skipped cargo build --workspace (-SkipBuild)." -ForegroundColor Yellow
+        Write-Host "[7/7] Skipped cargo build --workspace (-SkipBuild)." -ForegroundColor Yellow
     }
 
     if ($Coverage) {

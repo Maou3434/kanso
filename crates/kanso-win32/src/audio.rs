@@ -54,10 +54,10 @@ mod win_imp {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .ok()?;
-            device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            device
+                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                .ok()
         }
     }
 
@@ -67,7 +67,10 @@ mod win_imp {
         };
         // SAFETY: Reading master scalar volume and mute flag from a live `IAudioEndpointVolume`.
         unsafe {
-            let scalar = ep.GetMasterVolumeLevelScalar().unwrap_or(0.0).clamp(0.0, 1.0);
+            let scalar = ep
+                .GetMasterVolumeLevelScalar()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
             let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             MasterAudioState {
                 volume_pct: (scalar * 100.0).round().clamp(0.0, 100.0) as u8,
@@ -82,7 +85,10 @@ mod win_imp {
             return false;
         };
         // SAFETY: Setting master scalar volume on a live `IAudioEndpointVolume` with null event context.
-        unsafe { ep.SetMasterVolumeLevelScalar(level, std::ptr::null()).is_ok() }
+        unsafe {
+            ep.SetMasterVolumeLevelScalar(level, std::ptr::null())
+                .is_ok()
+        }
     }
 }
 

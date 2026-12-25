@@ -27,8 +27,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -41,10 +40,10 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -52,15 +51,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::layout::{
-    DrawCmd, GlassAppearance, Rect, TextAlign, TextFont, TextStyle, VectorShape,
-    estimate_text_size,
+    DrawCmd, GlassAppearance, Rect, TextAlign, TextFont, TextStyle, VectorShape, estimate_text_size,
 };
 use crate::liquid_glass::LiquidGlassPass;
 
@@ -309,7 +307,9 @@ impl GpuResources {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 ..Default::default()
             };
-            let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            let bmp = self
+                .dc
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
             self.target_bitmap = Some(bmp);
@@ -464,9 +464,7 @@ impl D2dOverlayRenderer {
     /// Returns `true` when the D3D11 HLSL Liquid Glass pass compiled and initialized successfully.
     #[must_use]
     pub fn has_liquid_glass(&self) -> bool {
-        self.gpu
-            .as_ref()
-            .is_some_and(|g| g.liquid_glass.is_some())
+        self.gpu.as_ref().is_some_and(|g| g.liquid_glass.is_some())
     }
 
     /// Checks whether the DXGI adapter/factory became stale or the D3D11 device was removed
@@ -957,7 +955,12 @@ impl D2dOverlayRenderer {
     }
 
     /// Renders a flattened draw list with no translation and full opacity.
-    pub fn render(&mut self, commands: &[DrawCmd], canvas_w_pt: f32, canvas_h_pt: f32) -> WinResult<()> {
+    pub fn render(
+        &mut self,
+        commands: &[DrawCmd],
+        canvas_w_pt: f32,
+        canvas_h_pt: f32,
+    ) -> WinResult<()> {
         self.render_with_transform(commands, canvas_w_pt, canvas_h_pt, 0.0, 1.0)
     }
 
@@ -998,8 +1001,14 @@ impl D2dOverlayRenderer {
         if self.gpu.is_none() {
             self.recover_device()?;
         }
-        match self.render_once(commands, canvas_w_pt, canvas_h_pt, y_offset_pt, global_opacity, None)
-        {
+        match self.render_once(
+            commands,
+            canvas_w_pt,
+            canvas_h_pt,
+            y_offset_pt,
+            global_opacity,
+            None,
+        ) {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost(err.code()) => {
                 self.recover_device()?;
@@ -1107,10 +1116,8 @@ impl D2dOverlayRenderer {
                                 radiusX: *radius,
                                 radiusY: *radius,
                             };
-                            solid_brush.SetColor(&to_d2d_color(
-                                appearance.tint.with_alpha(0.75),
-                                opacity,
-                            ));
+                            solid_brush
+                                .SetColor(&to_d2d_color(appearance.tint.with_alpha(0.75), opacity));
                             dc.FillRoundedRectangle(&rr, &solid_brush);
                             solid_brush.SetColor(&to_d2d_color(appearance.border, opacity));
                             dc.DrawRoundedRectangle(
@@ -1603,7 +1610,13 @@ mod tests {
             style: TextStyle::new(12.0, 500, RgbaColor::rgb(255, 255, 255)),
         };
 
-        let interleaved = [glass_cmd(), text_cmd(), glass_cmd(), glass_cmd(), text_cmd()];
+        let interleaved = [
+            glass_cmd(),
+            text_cmd(),
+            glass_cmd(),
+            glass_cmd(),
+            text_cmd(),
+        ];
         assert_eq!(
             partition_render_passes(&interleaved),
             vec![
@@ -1627,8 +1640,8 @@ mod tests {
             true,
         )
         .expect("secondary test window");
-        let mut renderer = D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0)
-            .expect("renderer init");
+        let mut renderer =
+            D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0).expect("renderer init");
 
         let frame_a = vec![0x33u8; 160 * 48 * 4];
         let frame_b = vec![0x77u8; 160 * 48 * 4];
@@ -1664,8 +1677,8 @@ mod tests {
             true,
         )
         .expect("secondary test window");
-        let mut renderer = D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0)
-            .expect("renderer init");
+        let mut renderer =
+            D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0).expect("renderer init");
 
         // Bounding icon_cache & icon_recovery_store at MAX_ICON_CACHE.
         let rgba = vec![255u8; 4 * 4 * 4];
@@ -1674,7 +1687,10 @@ mod tests {
         }
         assert!(renderer.icon_cache.len() <= MAX_ICON_CACHE);
         assert!(renderer.icon_recovery_store.len() <= MAX_ICON_CACHE);
-        assert!(!renderer.has_icon("icon-0"), "oldest icon should be evicted");
+        assert!(
+            !renderer.has_icon("icon-0"),
+            "oldest icon should be evicted"
+        );
         assert!(
             renderer.has_icon(&format!("icon-{}", MAX_ICON_CACHE + 24)),
             "newest icon should remain cached"

@@ -197,7 +197,9 @@ impl SearchPool {
             }
         }
 
-        self.sync.remaining.store(self.worker_count, Ordering::Release);
+        self.sync
+            .remaining
+            .store(self.worker_count, Ordering::Release);
         self.sync.job_panics.store(0, Ordering::Release);
         {
             let mut guard = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,7 +217,11 @@ impl SearchPool {
         }
 
         {
-            let mut dguard = self.sync.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dguard = self
+                .sync
+                .done_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             while self.sync.remaining.load(Ordering::Acquire) > 0 {
                 dguard = self
                     .sync
