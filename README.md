@@ -1,6 +1,6 @@
 # Kanso
 
-**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust — powered by native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`kanso-ui`, `~23–37 MB` Private Working Set, `1.79 MB` release binary) with a custom **HLSL Liquid Glass** optical refraction shader and pure in-memory Win32 APIs (`kanso-win32`).
+**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust — powered by native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`kanso-ui`, `~23–37 MB` Private Working Set, `1.22 MiB` thin-LTO release binary) with a custom **HLSL Liquid Glass** optical refraction shader and pure in-memory Win32 APIs (`kanso-win32`).
 
 ---
 
@@ -23,7 +23,7 @@
 
 ## Workspace Crates
 
-- **`apps/kanso-daemon`** (`bin: kanso-daemon`) — Always-on lightweight native Windows customization daemon (`~23–37 MB` RAM, `~10–16 MB` GPU commit, `1.79 MB` release exe).
+- **`apps/kanso-daemon`** (`bin: kanso-daemon`) — Always-on lightweight native Windows customization daemon (`~23–37 MB` RAM, `~10–16 MB` GPU commit, `1.22 MiB` release exe).
 - **`apps/kanso-bench`** (`bin: kanso-bench`) — Comprehensive CPU, RAM, storage, and latency benchmark suite with automated `--check-budgets` verification.
 - **`crates/kanso-ui`** — Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` flexbox overlay engine with a real-time **HLSL Liquid Glass** refraction pass (`liquid_glass.rs`), damped spring animations (`anim.rs`), click-through `WM_NCHITTEST` regions, native Win32 popup menus, and system tray support.
 - **`crates/kanso-core`** — Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`).
@@ -53,7 +53,8 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 - **[AGENTS.md](AGENTS.md)** — AI agent operating manual, anti-context-rot protocol, hard invariants & verification workflow
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Crate dependency DAG and runtime architecture
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — Visual tokens, typography ramp & HLSL Liquid Glass calibration
-- **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide & hotkeys
+- **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide, hotkeys & multi-monitor boundaries
+- **[docs/SUPPORT_AND_OPERATIONS.md](docs/SUPPORT_AND_OPERATIONS.md)** — Installation, safe update, rollback, uninstall, recovery & compatibility matrix
 - **[docs/ROADMAP.md](docs/ROADMAP.md)** — Completed milestones & upcoming customization phases
 - **[docs/INDEXER_SECURITY.md](docs/INDEXER_SECURITY.md)** — Snapshot integrity, authenticity & untrusted local-file threat model
 - **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** — Open-source crate credits & architectural acknowledgements
