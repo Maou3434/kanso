@@ -607,6 +607,7 @@ pub enum QuickSearchCommand {
     QueryChanged(String),
     OpenPath(String),
     RevealInExplorer(String),
+    CopyText(String),
     RefreshIndex,
     Dismiss,
     MarkDirty,
@@ -616,6 +617,8 @@ pub enum QuickSearchCommand {
 #[derive(Clone, Debug, Default)]
 pub struct QuickSearchInteractionState {
     pub query: String,
+    pub cursor_pos: usize,
+    pub select_all: bool,
     pub results: Vec<QuickSearchItem>,
     pub total_matches: usize,
     pub elapsed_us: u64,
@@ -626,11 +629,78 @@ pub struct QuickSearchInteractionState {
     pub index_status: QuickSearchStatus,
 }
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn prev_word_start_char(s: &str, cursor_pos: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = cursor_pos.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn next_word_end_char(s: &str, cursor_pos: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut i = cursor_pos.min(len);
+    while i < len && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < len && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
 impl QuickSearchInteractionState {
     fn max_scroll(&self) -> usize {
         self.results
             .len()
             .saturating_sub(MAX_VISIBLE_SEARCH_RESULTS)
+    }
+
+    fn query_char_len(&self) -> usize {
+        self.query.chars().count()
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor_pos = self.cursor_pos.min(self.query_char_len());
+    }
+
+    fn insert_text_at_cursor(&mut self, text: &str) -> bool {
+        if self.select_all {
+            self.query.clear();
+            self.cursor_pos = 0;
+            self.select_all = false;
+        } else {
+            self.clamp_cursor();
+        }
+        let existing_len = self.query_char_len();
+        let budget = MAX_QUERY_CHARS.saturating_sub(existing_len);
+        if budget == 0 {
+            return false;
+        }
+        let insert: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(budget)
+            .collect();
+        if insert.is_empty() {
+            return false;
+        }
+        let added = insert.chars().count();
+        let byte_idx = char_to_byte_idx(&self.query, self.cursor_pos);
+        self.query.insert_str(byte_idx, &insert);
+        self.cursor_pos += added;
+        true
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -657,11 +727,31 @@ impl QuickSearchInteractionState {
     }
 
     pub fn handle_char(&mut self, ch: char) -> Vec<QuickSearchCommand> {
-        if ch.is_control() || self.query.chars().count() >= MAX_QUERY_CHARS {
+        if ch.is_control() {
             return Vec::new();
         }
-        self.query.push(ch);
-        vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+        let mut buf = [0u8; 4];
+        if self.insert_text_at_cursor(ch.encode_utf8(&mut buf)) {
+            vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> Vec<QuickSearchCommand> {
+        let normalized: String = text
+            .chars()
+            .filter_map(|c| match c {
+                '\r' | '\n' | '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .collect();
+        if self.insert_text_at_cursor(&normalized) {
+            vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn handle_key_down(&mut self, key: OverlayKey, ctrl: bool) -> Vec<QuickSearchCommand> {
@@ -696,6 +786,70 @@ impl QuickSearchInteractionState {
                     Vec::new()
                 }
             }
+            OverlayKey::PageUp => {
+                if self.selected_idx > 0 {
+                    self.selected_idx =
+                        self.selected_idx.saturating_sub(MAX_VISIBLE_SEARCH_RESULTS);
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::PageDown => {
+                let last = self.results.len().saturating_sub(1);
+                if self.selected_idx < last {
+                    self.selected_idx = (self.selected_idx + MAX_VISIBLE_SEARCH_RESULTS).min(last);
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Tab => {
+                if self.results.len() > 1 {
+                    self.selected_idx = (self.selected_idx + 1) % self.results.len();
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Left => {
+                self.clamp_cursor();
+                if self.select_all {
+                    self.select_all = false;
+                    self.cursor_pos = 0;
+                    vec![QuickSearchCommand::MarkDirty]
+                } else if self.cursor_pos > 0 {
+                    self.cursor_pos = if ctrl {
+                        prev_word_start_char(&self.query, self.cursor_pos)
+                    } else {
+                        self.cursor_pos - 1
+                    };
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Right => {
+                self.clamp_cursor();
+                let len = self.query_char_len();
+                if self.select_all {
+                    self.select_all = false;
+                    self.cursor_pos = len;
+                    vec![QuickSearchCommand::MarkDirty]
+                } else if self.cursor_pos < len {
+                    self.cursor_pos = if ctrl {
+                        next_word_end_char(&self.query, self.cursor_pos)
+                    } else {
+                        self.cursor_pos + 1
+                    };
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
             OverlayKey::Home => {
                 if self.selected_idx != 0 || self.scroll_offset != 0 {
                     self.selected_idx = 0;
@@ -716,16 +870,74 @@ impl QuickSearchInteractionState {
                 }
             }
             OverlayKey::Backspace => {
-                if self.query.pop().is_some() {
+                self.clamp_cursor();
+                if self.select_all {
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        self.cursor_pos = 0;
+                        self.select_all = false;
+                        vec![QuickSearchCommand::QueryChanged(String::new())]
+                    } else {
+                        self.select_all = false;
+                        Vec::new()
+                    }
+                } else if self.cursor_pos > 0 {
+                    let start_char = if ctrl {
+                        prev_word_start_char(&self.query, self.cursor_pos)
+                    } else {
+                        self.cursor_pos - 1
+                    };
+                    let start_byte = char_to_byte_idx(&self.query, start_char);
+                    let end_byte = char_to_byte_idx(&self.query, self.cursor_pos);
+                    self.query.replace_range(start_byte..end_byte, "");
+                    self.cursor_pos = start_char;
                     vec![QuickSearchCommand::QueryChanged(self.query.clone())]
                 } else {
                     Vec::new()
                 }
             }
             OverlayKey::Delete => {
-                if !self.query.is_empty() {
-                    self.query.clear();
-                    vec![QuickSearchCommand::QueryChanged(String::new())]
+                self.clamp_cursor();
+                let len = self.query_char_len();
+                if self.select_all {
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        self.cursor_pos = 0;
+                        self.select_all = false;
+                        vec![QuickSearchCommand::QueryChanged(String::new())]
+                    } else {
+                        self.select_all = false;
+                        Vec::new()
+                    }
+                } else if self.cursor_pos < len {
+                    let end_char = if ctrl {
+                        next_word_end_char(&self.query, self.cursor_pos)
+                    } else {
+                        self.cursor_pos + 1
+                    };
+                    let start_byte = char_to_byte_idx(&self.query, self.cursor_pos);
+                    let end_byte = char_to_byte_idx(&self.query, end_char);
+                    self.query.replace_range(start_byte..end_byte, "");
+                    vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::SelectAll => {
+                if !self.query.is_empty() && !self.select_all {
+                    self.select_all = true;
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Copy => {
+                if self.select_all && !self.query.is_empty() {
+                    vec![QuickSearchCommand::CopyText(self.query.clone())]
+                } else if let Some(item) = self.results.get(self.selected_idx) {
+                    vec![QuickSearchCommand::CopyText(item.full_path.clone())]
+                } else if !self.query.is_empty() {
+                    vec![QuickSearchCommand::CopyText(self.query.clone())]
                 } else {
                     Vec::new()
                 }
@@ -807,18 +1019,35 @@ impl QuickSearchInteractionState {
                     Vec::new()
                 } else {
                     self.query.clear();
+                    self.cursor_pos = 0;
+                    self.select_all = false;
                     vec![QuickSearchCommand::QueryChanged(String::new())]
                 }
             }
             id if id.starts_with("filter:") => {
                 let token = &id["filter:".len()..];
-                if !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
-                    self.query.push(' ');
+                let existing: Vec<&str> = self.query.split_whitespace().collect();
+                if existing.contains(&token) {
+                    let kept: Vec<&str> = existing.into_iter().filter(|&t| t != token).collect();
+                    self.query = if kept.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", kept.join(" "))
+                    };
+                } else {
+                    if !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
+                        self.query.push(' ');
+                    }
+                    self.query.push_str(token);
+                    if token != "~" && !self.query.ends_with(char::is_whitespace) {
+                        self.query.push(' ');
+                    }
+                    if self.query.chars().count() > MAX_QUERY_CHARS {
+                        self.query = self.query.chars().take(MAX_QUERY_CHARS).collect();
+                    }
                 }
-                self.query.push_str(token);
-                if self.query.chars().count() > MAX_QUERY_CHARS {
-                    self.query = self.query.chars().take(MAX_QUERY_CHARS).collect();
-                }
+                self.cursor_pos = self.query_char_len();
+                self.select_all = false;
                 vec![QuickSearchCommand::QueryChanged(self.query.clone())]
             }
             id if id.starts_with("reveal:") => {
@@ -1909,17 +2138,24 @@ mod tests {
         assert!(st.handle_mouse_wheel(-960.0));
         assert_eq!(st.scroll_offset, 4);
 
-        // Backspace edits last char; Delete clears query.
+        // Backspace edits last char; SelectAll + Delete clears query.
         assert_eq!(
             st.handle_key_down(OverlayKey::Backspace, false),
             vec![QuickSearchCommand::QueryChanged("r".to_owned())]
         );
         assert_eq!(
+            st.handle_key_down(OverlayKey::SelectAll, true),
+            vec![QuickSearchCommand::MarkDirty]
+        );
+        assert!(st.select_all);
+        assert_eq!(
             st.handle_key_down(OverlayKey::Delete, false),
             vec![QuickSearchCommand::QueryChanged(String::new())]
         );
+        assert!(!st.select_all);
+        assert_eq!(st.cursor_pos, 0);
 
-        // Filter chip click appends space-separated token cleanly.
+        // Filter chip click appends space-separated token with trailing space.
         let cfg = ReplacementTaskbarConfig::default();
         let tree = crate::search_view::build_search_tree(&cfg, &st);
         let layout = kanso_ui::layout::compute_layout(
@@ -1937,11 +2173,11 @@ mod tests {
         assert!(st.handle_left_down(cx, cy, &layout).is_empty());
         assert_eq!(
             st.handle_left_up(cx, cy, &layout, false),
-            vec![QuickSearchCommand::QueryChanged("ext:rs".to_owned())]
+            vec![QuickSearchCommand::QueryChanged("ext:rs ".to_owned())]
         );
-        assert_eq!(st.query, "ext:rs");
+        assert_eq!(st.query, "ext:rs ");
 
-        // Second chip appends with leading space.
+        // Second chip appends cleanly.
         let dir_chip = layout
             .hit_regions
             .iter()
@@ -1953,11 +2189,33 @@ mod tests {
         assert_eq!(
             st.handle_left_up(dx, dy, &layout, false),
             vec![QuickSearchCommand::QueryChanged(
-                "ext:rs type:dir".to_owned()
+                "ext:rs type:dir ".to_owned()
             )]
         );
 
+        // Re-clicking ext:rs toggles it OFF cleanly.
+        let _ = st.handle_left_down(cx, cy, &layout);
+        assert_eq!(
+            st.handle_left_up(cx, cy, &layout, false),
+            vec![QuickSearchCommand::QueryChanged("type:dir ".to_owned())]
+        );
+
+        // Clicking `~` fuzzy chip appends WITHOUT trailing space so user can type `~cfg`.
+        let fuzzy_chip = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "filter:~")
+            .expect("~ chip");
+        let fx = fuzzy_chip.rect.x + fuzzy_chip.rect.w * 0.5;
+        let fy = fuzzy_chip.rect.y + fuzzy_chip.rect.h * 0.5;
+        let _ = st.handle_left_down(fx, fy, &layout);
+        assert_eq!(
+            st.handle_left_up(fx, fy, &layout, false),
+            vec![QuickSearchCommand::QueryChanged("type:dir ~".to_owned())]
+        );
+
         // Clicking reveal:<idx> emits RevealInExplorer + Dismiss; clicking result:<idx> emits OpenPath + Dismiss.
+        // Ctrl+Click on result:<idx> emits RevealInExplorer + Dismiss.
         st.scroll_offset = 0;
         let tree2 = crate::search_view::build_search_tree(&cfg, &st);
         let layout2 = kanso_ui::layout::compute_layout(
@@ -1995,6 +2253,64 @@ mod tests {
                 QuickSearchCommand::OpenPath("C:\\src\\file_1.rs".to_owned()),
                 QuickSearchCommand::Dismiss,
             ]
+        );
+        let _ = st.handle_left_down(ox, oy, &layout2);
+        assert_eq!(
+            st.handle_left_up(ox, oy, &layout2, true),
+            vec![
+                QuickSearchCommand::RevealInExplorer("C:\\src\\file_1.rs".to_owned()),
+                QuickSearchCommand::Dismiss,
+            ]
+        );
+    }
+
+    #[test]
+    fn quick_search_caret_editing_word_jumps_paste_and_copy() {
+        let mut st = QuickSearchInteractionState::default();
+        let _ = st.handle_paste("alpha\tbeta\ngamma");
+        assert_eq!(st.query, "alpha beta gamma");
+        assert_eq!(st.cursor_pos, 16);
+
+        // Ctrl+Left jumps to start of "gamma", then Delete removes 'g'.
+        let _ = st.handle_key_down(OverlayKey::Left, true);
+        assert_eq!(st.cursor_pos, 11);
+        let _ = st.handle_key_down(OverlayKey::Delete, false);
+        assert_eq!(st.query, "alpha beta amma");
+
+        // Typing inserts at caret.
+        let _ = st.handle_char('g');
+        assert_eq!(st.query, "alpha beta gamma");
+        assert_eq!(st.cursor_pos, 12);
+
+        // Ctrl+Backspace deletes word before caret ("beta ").
+        let _ = st.handle_key_down(OverlayKey::Left, false); // before 'g'
+        assert_eq!(st.cursor_pos, 11);
+        let _ = st.handle_key_down(OverlayKey::Backspace, true);
+        assert_eq!(st.query, "alpha gamma");
+        assert_eq!(st.cursor_pos, 6);
+
+        // Ctrl+A + Ctrl+C copies the query; without select_all copies selected item path.
+        let _ = st.handle_key_down(OverlayKey::SelectAll, true);
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Copy, true),
+            vec![QuickSearchCommand::CopyText("alpha gamma".to_owned())]
+        );
+        let _ = st.handle_key_down(OverlayKey::Right, false);
+        assert!(!st.select_all);
+        st.apply_results(
+            vec![QuickSearchItem {
+                name: "a.rs".to_owned(),
+                full_path: "C:\\a.rs".to_owned(),
+                size: 10,
+                mtime_unix_secs: 0,
+                is_dir: false,
+            }],
+            1,
+            10,
+        );
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Copy, true),
+            vec![QuickSearchCommand::CopyText("C:\\a.rs".to_owned())]
         );
     }
 }

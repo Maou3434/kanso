@@ -6,20 +6,28 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateBitmap, CreateRectRgn, DeleteObject, RGN_OR, ScreenToClient, SetWindowRgn,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentThreadId, INFINITE, ReleaseMutex,
     WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
+    VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -54,6 +62,100 @@ pub const WM_KANSO_WAKE: u32 = WM_APP + 1;
 const WM_KANSO_TRAY: u32 = WM_USER + 42;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_UID: u32 = 1;
+const CF_UNICODETEXT: u32 = 13;
+const MAX_PASTE_CHARS: usize = 1024;
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches a successful `OpenClipboard` call on the current thread.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct GlobalUnlockGuard(HGLOBAL);
+
+impl Drop for GlobalUnlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches a successful `GlobalLock` call on `self.0`.
+        unsafe {
+            let _ = GlobalUnlock(self.0);
+        }
+    }
+}
+
+/// Sanitizes pasted clipboard text for single-line search input by normalizing
+/// CR/LF/TAB to spaces, stripping remaining control characters, and capping length.
+#[must_use]
+pub fn sanitize_paste_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .take(MAX_PASTE_CHARS)
+        .collect()
+}
+
+/// Writes UTF-16 text (`CF_UNICODETEXT`) to the Windows clipboard safely.
+#[must_use]
+pub fn write_clipboard_text(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: Standard Win32 clipboard write with RAII close and error-path `GlobalFree`.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _clip = ClipboardGuard;
+        if EmptyClipboard().is_err() {
+            return false;
+        }
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            return false;
+        };
+        let dst = GlobalLock(hmem);
+        if dst.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dst.cast::<u8>(), bytes);
+        let _ = GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
+        }
+        true
+    }
+}
+
+/// Reads UTF-16 text (`CF_UNICODETEXT`) from the Windows clipboard safely.
+#[must_use]
+pub fn read_clipboard_text() -> Option<String> {
+    // SAFETY: Standard Win32 clipboard read with RAII close and unlock guards.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let _clip = ClipboardGuard;
+        let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return None;
+        }
+        let _unlock = GlobalUnlockGuard(hmem);
+        let max_u16 = GlobalSize(hmem) / std::mem::size_of::<u16>();
+        if max_u16 == 0 {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr.cast::<u16>(), max_u16);
+        let len = slice.iter().position(|&u| u == 0).unwrap_or(max_u16);
+        Some(String::from_utf16_lossy(&slice[..len]))
+    }
+}
 
 fn held_instance_mutexes() -> &'static Mutex<HashSet<String>> {
     static HELD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -132,10 +234,17 @@ pub enum OverlayKey {
     Enter,
     Up,
     Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Tab,
     Backspace,
     Delete,
     Home,
     End,
+    SelectAll,
+    Copy,
 }
 
 /// User-facing events delivered by [`OverlayWindow::wait_for_events`] / [`OverlayWindow::poll_events`].
@@ -153,6 +262,7 @@ pub enum OverlayEvent {
     LeftUp {
         x_pt: f32,
         y_pt: f32,
+        ctrl: bool,
     },
     MouseWheel {
         delta_y: f32,
@@ -162,6 +272,7 @@ pub enum OverlayEvent {
         ctrl: bool,
     },
     CharInput(char),
+    PasteText(String),
     FocusLost,
     /// Mouse capture was lost externally (Alt+Tab, Win key, UAC, or `WM_CANCELMODE`).
     CaptureLost,
@@ -205,6 +316,7 @@ struct WindowShared {
     quit_on_destroy: bool,
     focusable: bool,
     suppress_focus_lost: bool,
+    pending_high_surrogate: Option<u16>,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
     releasing_capture: bool,
@@ -425,6 +537,7 @@ impl OverlayWindow {
                 quit_on_destroy: primary,
                 focusable,
                 suppress_focus_lost: false,
+                pending_high_surrogate: None,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
                 releasing_capture: false,
@@ -951,7 +1064,7 @@ trait PointerSink {
     fn push_mouse_move(&mut self, x_pt: f32, y_pt: f32);
     fn push_mouse_leave(&mut self);
     fn push_left_down(&mut self, x_pt: f32, y_pt: f32);
-    fn push_left_up(&mut self, x_pt: f32, y_pt: f32);
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32, ctrl: bool);
     fn push_capture_lost(&mut self);
 }
 
@@ -980,8 +1093,8 @@ impl PointerSink for WindowShared {
     fn push_left_down(&mut self, x_pt: f32, y_pt: f32) {
         self.events.push(OverlayEvent::LeftDown { x_pt, y_pt });
     }
-    fn push_left_up(&mut self, x_pt: f32, y_pt: f32) {
-        self.events.push(OverlayEvent::LeftUp { x_pt, y_pt });
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32, ctrl: bool) {
+        self.events.push(OverlayEvent::LeftUp { x_pt, y_pt, ctrl });
     }
     fn push_capture_lost(&mut self) {
         self.events.push(OverlayEvent::CaptureLost);
@@ -1013,7 +1126,7 @@ impl PointerSink for AppWindowShared {
     fn push_left_down(&mut self, x_pt: f32, y_pt: f32) {
         self.events.push(AppWindowEvent::LeftDown { x_pt, y_pt });
     }
-    fn push_left_up(&mut self, x_pt: f32, y_pt: f32) {
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32, _ctrl: bool) {
         self.events.push(AppWindowEvent::LeftUp { x_pt, y_pt });
     }
     fn push_capture_lost(&mut self) {
@@ -1072,12 +1185,13 @@ unsafe fn handle_pointer_message<S: PointerSink>(
             }
             WM_LBUTTONUP => {
                 let (cx, cy) = lparam_xy(lparam);
+                let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                 shared.borrow_mut().set_releasing_capture(true);
                 let _ = ReleaseCapture();
                 let mut st = shared.borrow_mut();
                 st.set_releasing_capture(false);
                 let scale = st.scale();
-                st.push_left_up(cx as f32 / scale, cy as f32 / scale);
+                st.push_left_up(cx as f32 / scale, cy as f32 / scale, ctrl);
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
@@ -1157,6 +1271,21 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                let focusable = shared.borrow().focusable;
+                if focusable && ctrl && vk == VK_V.0 {
+                    // Read clipboard outside any `RefCell` borrow.
+                    if let Some(raw) = read_clipboard_text() {
+                        let cleaned = sanitize_paste_text(&raw);
+                        if !cleaned.is_empty() {
+                            shared
+                                .borrow_mut()
+                                .events
+                                .push(OverlayEvent::PasteText(cleaned));
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 let key = if vk == VK_ESCAPE.0 {
                     Some(OverlayKey::Escape)
                 } else if vk == VK_RETURN.0 {
@@ -1165,6 +1294,16 @@ unsafe extern "system" fn wnd_proc(
                     Some(OverlayKey::Up)
                 } else if vk == VK_DOWN.0 {
                     Some(OverlayKey::Down)
+                } else if vk == VK_LEFT.0 {
+                    Some(OverlayKey::Left)
+                } else if vk == VK_RIGHT.0 {
+                    Some(OverlayKey::Right)
+                } else if vk == VK_PRIOR.0 {
+                    Some(OverlayKey::PageUp)
+                } else if vk == VK_NEXT.0 {
+                    Some(OverlayKey::PageDown)
+                } else if vk == VK_TAB.0 {
+                    Some(OverlayKey::Tab)
                 } else if vk == VK_BACK.0 {
                     Some(OverlayKey::Backspace)
                 } else if vk == VK_DELETE.0 {
@@ -1173,11 +1312,14 @@ unsafe extern "system" fn wnd_proc(
                     Some(OverlayKey::Home)
                 } else if vk == VK_END.0 {
                     Some(OverlayKey::End)
+                } else if focusable && ctrl && vk == VK_A.0 {
+                    Some(OverlayKey::SelectAll)
+                } else if focusable && ctrl && vk == VK_C.0 {
+                    Some(OverlayKey::Copy)
                 } else {
                     None
                 };
                 if let Some(key) = key {
-                    let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                     shared
                         .borrow_mut()
                         .events
@@ -1188,10 +1330,24 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_CHAR => {
-                if let Some(ch) = char::from_u32(wparam.0 as u32)
-                    && !ch.is_control()
-                {
-                    shared.borrow_mut().events.push(OverlayEvent::CharInput(ch));
+                let code = wparam.0 as u32;
+                let mut st = shared.borrow_mut();
+                if (0xD800..=0xDBFF).contains(&code) {
+                    st.pending_high_surrogate = Some(code as u16);
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    if let Some(high) = st.pending_high_surrogate.take()
+                        && let Some(Ok(ch)) = char::decode_utf16([high, code as u16]).next()
+                        && !ch.is_control()
+                    {
+                        st.events.push(OverlayEvent::CharInput(ch));
+                    }
+                } else {
+                    st.pending_high_surrogate = None;
+                    if let Some(ch) = char::from_u32(code)
+                        && !ch.is_control()
+                    {
+                        st.events.push(OverlayEvent::CharInput(ch));
+                    }
                 }
                 LRESULT(0)
             }
@@ -2407,5 +2563,81 @@ mod tests {
                 .any(|e| matches!(e, OverlayEvent::FocusLost)),
             "FocusLost must resume after suppress_focus_lost(false)"
         );
+    }
+
+    #[test]
+    fn wm_char_decodes_utf16_surrogate_pairs_and_forwards_extended_keys() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let popup = OverlayWindow::new_interactive_popup(
+            "Kanso Surrogate Test",
+            -32_000,
+            -32_000,
+            320,
+            240,
+            1.0,
+            true,
+        )
+        .expect("create interactive popup");
+        let _ = popup.take_events();
+
+        // SAFETY: Sending synthetic UTF-16 surrogate pair and navigation VK messages to our own HWND.
+        unsafe {
+            // 😀 = U+1F600 -> UTF-16 high 0xD83D, low 0xDE00
+            let _ = SendMessageW(popup.hwnd(), WM_CHAR, Some(WPARAM(0xD83D)), Some(LPARAM(0)));
+            let _ = SendMessageW(popup.hwnd(), WM_CHAR, Some(WPARAM(0xDE00)), Some(LPARAM(0)));
+            // Orphan low surrogate is ignored; normal BMP char clears stale high surrogate.
+            let _ = SendMessageW(popup.hwnd(), WM_CHAR, Some(WPARAM(0xDC00)), Some(LPARAM(0)));
+            let _ = SendMessageW(popup.hwnd(), WM_CHAR, Some(WPARAM(0xD83D)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_CHAR,
+                Some(WPARAM('a' as usize)),
+                Some(LPARAM(0)),
+            );
+
+            for vk in [VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT, VK_TAB] {
+                let _ = SendMessageW(
+                    popup.hwnd(),
+                    WM_KEYDOWN,
+                    Some(WPARAM(vk.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+
+        let events = popup.take_events();
+        let chars: Vec<char> = events
+            .iter()
+            .filter_map(|e| match e {
+                OverlayEvent::CharInput(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chars, vec!['\u{1F600}', 'a']);
+
+        let keys: Vec<OverlayKey> = events
+            .iter()
+            .filter_map(|e| match e {
+                OverlayEvent::KeyDown { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                OverlayKey::Left,
+                OverlayKey::Right,
+                OverlayKey::PageUp,
+                OverlayKey::PageDown,
+                OverlayKey::Tab,
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_paste_text_strips_controls_normalizes_whitespace_and_caps_length() {
+        assert_eq!(sanitize_paste_text("a\r\nb\tc\x07d"), "a  b cd");
+        let long = "x".repeat(2000);
+        assert_eq!(sanitize_paste_text(&long).chars().count(), MAX_PASTE_CHARS);
     }
 }

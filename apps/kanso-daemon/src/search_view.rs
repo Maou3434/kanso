@@ -139,9 +139,27 @@ pub fn build_search_tree(
             "Search files, folders, ext:rs, size:>10mb, dm:>7d, ~fuzzy...",
             TextStyle::new(14.0, 400, pal.text_muted.with_alpha(0.8)),
         )
+    } else if state.select_all {
+        UiNode::row()
+            .pad(Insets::xy(4.0, 2.0))
+            .radius(4.0)
+            .fill(accent.with_alpha(if pal.dark { 0.30 } else { 0.22 }))
+            .child(UiNode::label(
+                state.query.clone(),
+                TextStyle::new(15.0, 500, pal.text),
+            ))
     } else {
+        let char_len = state.query.chars().count();
+        let caret = state.cursor_pos.min(char_len);
+        let byte_idx = state
+            .query
+            .char_indices()
+            .nth(caret)
+            .map_or(state.query.len(), |(b, _)| b);
+        let before = &state.query[..byte_idx];
+        let after = &state.query[byte_idx..];
         UiNode::label(
-            format!("{}|", state.query),
+            format!("{before}|{after}"),
             TextStyle::new(15.0, 500, pal.text),
         )
     };

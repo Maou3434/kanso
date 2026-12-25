@@ -859,7 +859,7 @@ fn main() {
                         &mut dirty,
                     );
                 }
-                OverlayEvent::LeftUp { x_pt, y_pt } => {
+                OverlayEvent::LeftUp { x_pt, y_pt, .. } => {
                     let cmds = bar_input.handle_left_up(x_pt, y_pt, &last_layout, &entries);
                     apply_bar_commands(
                         &cmds,
@@ -985,6 +985,7 @@ fn main() {
                         studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
                     }
                 }
+                OverlayEvent::PasteText(_) => {}
             }
         }
 
@@ -1045,7 +1046,7 @@ fn main() {
                             n.dirty = true;
                         }
                     }
-                    OverlayEvent::LeftUp { x_pt, y_pt } => {
+                    OverlayEvent::LeftUp { x_pt, y_pt, .. } => {
                         if let Some(cmd) = n.input.handle_left_up(x_pt, y_pt, &n.last_layout) {
                             match cmd {
                                 NotchCommand::MediaTogglePlayPause => {
@@ -1256,6 +1257,9 @@ fn main() {
                     OverlayEvent::CharInput(ch) => {
                         cmds.extend(sh.state.handle_char(ch));
                     }
+                    OverlayEvent::PasteText(text) => {
+                        cmds.extend(sh.state.handle_paste(&text));
+                    }
                     OverlayEvent::MouseWheel { delta_y } => {
                         if sh.state.handle_mouse_wheel(delta_y) {
                             sh.dirty = true;
@@ -1274,8 +1278,8 @@ fn main() {
                     OverlayEvent::LeftDown { x_pt, y_pt } => {
                         cmds.extend(sh.state.handle_left_down(x_pt, y_pt, &sh.last_layout));
                     }
-                    OverlayEvent::LeftUp { x_pt, y_pt } => {
-                        cmds.extend(sh.state.handle_left_up(x_pt, y_pt, &sh.last_layout, false));
+                    OverlayEvent::LeftUp { x_pt, y_pt, ctrl } => {
+                        cmds.extend(sh.state.handle_left_up(x_pt, y_pt, &sh.last_layout, ctrl));
                     }
                     OverlayEvent::CaptureLost => {
                         let _ = sh.state.handle_capture_lost();
@@ -1294,6 +1298,9 @@ fn main() {
                     QuickSearchCommand::OpenPath(path) => actions::launch_shortcut(&path),
                     QuickSearchCommand::RevealInExplorer(path) => {
                         actions::reveal_in_explorer(&path);
+                    }
+                    QuickSearchCommand::CopyText(text) => {
+                        let _ = kanso_ui::window::write_clipboard_text(&text);
                     }
                     QuickSearchCommand::RefreshIndex => {
                         if let Some(ref svc) = shutdown_guard.search_service {
