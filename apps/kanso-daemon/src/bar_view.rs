@@ -180,7 +180,14 @@ fn build_center_dock(
     let icon_sz = (bar_h * 0.54).clamp(24.0, 30.0);
     let tile_radius = (outer_radius - 6.0).clamp(9.0, 13.0);
 
-    for entry in entries.iter().take(max_entries) {
+    let (visible_count, overflow_count) = if entries.len() > max_entries && max_entries >= 2 {
+        let vis = max_entries - 1;
+        (vis, entries.len() - vis)
+    } else {
+        (entries.len().min(max_entries), 0)
+    };
+
+    for entry in entries.iter().take(visible_count) {
         let hit = format!("entry:{}", entry.id);
         let is_running = !entry.windows.is_empty();
         let is_focused = entry.is_focused;
@@ -273,6 +280,27 @@ fn build_center_dock(
             tile = tile.border(0.6, pal.border.with_alpha(0.75));
         }
         dock = dock.child(tile);
+    }
+
+    if overflow_count > 0 {
+        let overflow_hovered = hovered_id == Some("btn-dock-overflow");
+        let overflow_tile = UiNode::row()
+            .hit_id("btn-dock-overflow")
+            .size(tile_sz, tile_sz)
+            .radius(tile_radius)
+            .justify(Align::Center)
+            .align_items(Align::Center)
+            .fill(if overflow_hovered {
+                pal.active_chip_bg
+            } else {
+                pal.chip_bg
+            })
+            .border(0.6, pal.border.with_alpha(0.65))
+            .child(UiNode::label(
+                format!("+{overflow_count}"),
+                TextStyle::new(11.0, 650, pal.text).tabular(),
+            ));
+        dock = dock.child(overflow_tile);
     }
 
     dock
@@ -434,10 +462,15 @@ fn build_tooltip_band(
         return band;
     }
 
+    let visible_entries = if entries.len() > max_entries && max_entries >= 2 {
+        max_entries - 1
+    } else {
+        max_entries
+    };
     let preview_entry = preview_entry_id.and_then(|entry_id| {
         entries
             .iter()
-            .take(max_entries)
+            .take(visible_entries)
             .enumerate()
             .find(|(_, e)| e.id == entry_id && e.windows.len() > 1)
     });
@@ -446,15 +479,24 @@ fn build_tooltip_band(
         .and_then(|entry_id| {
             entries
                 .iter()
-                .take(max_entries)
+                .take(visible_entries)
                 .enumerate()
                 .find(|(_, e)| e.id == entry_id)
         });
 
+    if preview_entry.is_some() {
+        // Align preview switcher flush against the dock strip (0 pt dead zone) so moving the
+        // pointer vertically from a multi-window tile into a preview card never drops hover.
+        band.align_items = match cfg.position {
+            BarPosition::Bottom => Align::End,
+            BarPosition::Top => Align::Start,
+        };
+    }
+
     if let Some((idx, entry)) = preview_entry {
         let mut switcher = UiNode::row()
             .hit_id("preview-bar")
-            .h(34.0)
+            .h(38.0)
             .pad(Insets::xy(6.0, 0.0))
             .gap(5.0)
             .radius(11.0)
@@ -602,6 +644,25 @@ fn build_tooltip_band(
         let tip_text = truncate_chars(&entry.tooltip, 52);
         pill = pill.child(UiNode::label(tip_text, TextStyle::new(10.5, 550, pal.text)));
 
+        band = band.child(pill);
+    } else if hovered_id == Some("btn-dock-overflow") && entries.len() > visible_entries {
+        let overflow = entries.len() - visible_entries;
+        let mut pill = UiNode::row()
+            .h(28.0)
+            .pad(Insets::xy(10.0, 0.0))
+            .radius(9.5)
+            .align_items(Align::Center)
+            .glass(GlassAppearance {
+                bevel_pt: (glass.bevel_pt * 0.65).clamp(4.0, 12.0),
+                dispersion: glass.dispersion * 0.65,
+                shadow_alpha: glass.shadow_alpha * 0.85,
+                ..glass
+            })
+            .child(UiNode::label(
+                format!("+{overflow} more (Task View)"),
+                TextStyle::new(10.5, 550, pal.text),
+            ));
+        pill.interactive_surface = false;
         band = band.child(pill);
     }
 
@@ -1248,10 +1309,19 @@ mod tests {
                         .iter()
                         .filter(|r| r.id.starts_with("entry:"))
                         .count();
+                    let overflow_pills = res
+                        .hit_regions
+                        .iter()
+                        .filter(|r| r.id == "btn-dock-overflow")
+                        .count();
                     assert_eq!(
-                        rendered_entries, expected_cap,
-                        "expected {expected_cap} rendered entries for {layout:?} w={canvas_w_pt} h={bar_height}"
+                        rendered_entries + overflow_pills,
+                        expected_cap,
+                        "expected {expected_cap} rendered slots (entries + overflow) for {layout:?} w={canvas_w_pt} h={bar_height}"
                     );
+                    if entries.len() > expected_cap && expected_cap >= 2 {
+                        assert_eq!(overflow_pills, 1);
+                    }
 
                     for id in required_controls {
                         let hr = res

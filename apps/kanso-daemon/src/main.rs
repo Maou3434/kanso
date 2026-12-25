@@ -83,6 +83,7 @@ const CMD_ENTRY_LAUNCH: u32 = 2003;
 const CMD_ENTRY_CLOSE: u32 = 2004;
 const CMD_ENTRY_MOVE_LEFT: u32 = 2005;
 const CMD_ENTRY_MOVE_RIGHT: u32 = 2006;
+const CMD_ENTRY_CLOSE_ALL: u32 = 2007;
 
 fn execute_resolved_action(action: EntryAction) {
     match action {
@@ -157,6 +158,13 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
             label: "Close Window".to_owned(),
             checked: false,
         });
+        if entry.windows.len() > 1 {
+            items.push(MenuItem::Action {
+                id: CMD_ENTRY_CLOSE_ALL,
+                label: format!("Close All Windows ({})", entry.windows.len()),
+                checked: false,
+            });
+        }
     } else if launch_target_for_entry(entry).is_some() {
         items.push(MenuItem::Action {
             id: CMD_ENTRY_LAUNCH,
@@ -235,6 +243,7 @@ fn main() {
     let shared_notch_config = Arc::new(Mutex::new(notch_cfg.clone()));
     let shared_order = Arc::new(Mutex::new(load_custom_order()));
     let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
+    let is_dragging_flag = Arc::new(AtomicBool::new(false));
     let hotkeys_enabled = Arc::new(AtomicBool::new(cfg.enable_win_number_shortcuts));
     let search_hotkey_enabled = Arc::new(AtomicBool::new(cfg.enable_alt_space_search));
     let notch_hotkey_enabled = Arc::new(AtomicBool::new(
@@ -365,6 +374,7 @@ fn main() {
         shared_config.clone(),
         shared_order.clone(),
         shared_entries.clone(),
+        is_dragging_flag.clone(),
         running.clone(),
         shutdown.clone(),
     ) {
@@ -875,6 +885,10 @@ fn main() {
                         .map(|(idx, e)| (idx, e.clone()));
 
                     if let Some((idx, entry)) = picked_entry {
+                        // Snapshot focus state BEFORE `show_popup_menu` steals foreground to the
+                        // taskbar HWND so "Focus / Toggle" can actually minimize a focused app.
+                        let was_focused =
+                            active_window_for_entry(&entry).is_some_and(|w| w.is_focused);
                         hold_open_count.fetch_add(1, Ordering::AcqRel);
                         let max_vis = bar_view::max_visible_entries(canvas_w_pt, &cfg);
                         let visible_total = entries.len().min(max_vis);
@@ -885,7 +899,11 @@ fn main() {
                         match picked {
                             Some(CMD_ENTRY_FOCUS) => {
                                 if let Some(h) = hwnd {
-                                    actions::focus_or_toggle_window(h);
+                                    if was_focused {
+                                        actions::minimize_window(h);
+                                    } else {
+                                        actions::focus_window(h);
+                                    }
                                 }
                             }
                             Some(CMD_ENTRY_MINIMIZE) => {
@@ -896,6 +914,11 @@ fn main() {
                             Some(CMD_ENTRY_CLOSE) => {
                                 if let Some(h) = hwnd {
                                     actions::close_window(h);
+                                }
+                            }
+                            Some(CMD_ENTRY_CLOSE_ALL) => {
+                                for win in &entry.windows {
+                                    actions::close_window(win.hwnd);
                                 }
                             }
                             Some(CMD_ENTRY_LAUNCH) => {
@@ -958,6 +981,9 @@ fn main() {
                 }
             }
         }
+
+        // Keep poller aware of active drag so `shared_entries` is never overwritten mid-drag.
+        is_dragging_flag.store(bar_input.is_dragging(), Ordering::Release);
 
         // Flush any `EntriesUpdated` snapshot buffered while an icon press/drag was active.
         if !bar_input.is_dragging() && pending_entries.is_some() {
@@ -2448,7 +2474,12 @@ mod tests {
         icon_changed[0].icon_key = "C:\\alt\\pwsh.exe".to_owned();
         assert_ne!(h_base, entry_signature_hash(&icon_changed));
 
-        // 4. Replacing a single window's HWND with identical id/title/count (e.g., Studio reopen)
+        // 4. Changing an individual window's title (even background) must change the hash.
+        let mut bg_title_changed = base_multi.clone();
+        bg_title_changed[0].windows[1].title = "Updated Background Title".to_owned();
+        assert_ne!(h_base, entry_signature_hash(&bg_title_changed));
+
+        // 5. Replacing a single window's HWND with identical id/title/count (e.g., Studio reopen)
         // must change the hash so shared_entries never retains a destroyed HWND.
         let studio_old = vec![TaskbarEntry {
             id: "exe:kanso-daemon".to_owned(),

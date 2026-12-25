@@ -103,7 +103,13 @@ impl TaskbarInteractionState {
         } else {
             let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
             let next_preview = match next_hover.as_deref() {
-                Some(id) if id.starts_with("preview:") || id == "preview-bar" => {
+                Some(id)
+                    if id.starts_with("preview:")
+                        || matches!(
+                            id,
+                            "preview-bar" | "island-center" | "island-dock" | "island-full"
+                        ) =>
+                {
                     self.preview_entry_id.clone()
                 }
                 Some(id) => id
@@ -215,7 +221,9 @@ impl TaskbarInteractionState {
                 match hit.id.as_str() {
                     "btn-win-start" => cmds.push(TaskbarCommand::OpenStartMenu),
                     "btn-win-search" => cmds.push(TaskbarCommand::OpenSearch),
-                    "btn-win-taskview" => cmds.push(TaskbarCommand::OpenTaskView),
+                    "btn-win-taskview" | "btn-dock-overflow" => {
+                        cmds.push(TaskbarCommand::OpenTaskView)
+                    }
                     "btn-quick-settings" => cmds.push(TaskbarCommand::OpenQuickSettings),
                     "btn-clock-notify" => cmds.push(TaskbarCommand::OpenNotifications),
                     "btn-open-settings" => cmds.push(TaskbarCommand::OpenOrFocusStudio),
@@ -1760,7 +1768,8 @@ mod tests {
         );
         assert_eq!(st.active_preview_entry_id(), Some("exe:demo"));
 
-        // Moving onto preview:202 keeps preview sticky, and clicking emits FocusWindow(202).
+        // Moving vertically step-by-step (1 pt) from tile center across the dock strip border
+        // straight up into preview:202 must keep preview_entry_id active at EVERY single point.
         let prev_tree = crate::bar_view::build_taskbar_tree_with_preview(
             &cfg,
             &entries,
@@ -1779,6 +1788,28 @@ mod tests {
             .iter()
             .find(|r| r.id == "preview:202")
             .expect("preview:202 hit");
+        let start_x = entry_hr.rect.x + entry_hr.rect.w * 0.5;
+        let start_y = entry_hr.rect.y + entry_hr.rect.h * 0.5;
+        let target_y = p202.rect.y + p202.rect.h * 0.5;
+        let mut y = start_y;
+        while y >= target_y {
+            let _ = st.handle_mouse_move(
+                start_x,
+                y,
+                &cfg,
+                1920.0,
+                &prev_layout,
+                &mut entries_mut,
+                &mut order,
+            );
+            assert_eq!(
+                st.active_preview_entry_id(),
+                Some("exe:demo"),
+                "hover preview dropped prematurely at y={y} (start_y={start_y}, target_y={target_y})"
+            );
+            y -= 1.0;
+        }
+
         let px = p202.rect.x + p202.rect.w * 0.5;
         let py = p202.rect.y + p202.rect.h * 0.5;
         let _ = st.handle_mouse_move(

@@ -10,7 +10,7 @@
 //! - Invariant #8: desktop enumeration uses `enumerate_taskbar_windows_excluding`, never
 //!   `enumerate_taskbar_windows`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -382,6 +382,10 @@ pub(crate) fn capture_strip_into(
     false
 }
 
+/// Maximum icon keys cached by `kanso-desktop-poller` (kept strictly below `renderer::MAX_ICON_CACHE = 256`
+/// so evicted renderer icons are automatically re-extracted and never get stuck on letter badges).
+const MAX_POLLER_ICON_CACHE: usize = 200;
+
 /// Zero-allocation fingerprint of visible taskbar entries for 250 ms change detection.
 pub(crate) fn entry_signature_hash(entries: &[TaskbarEntry]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -395,6 +399,7 @@ pub(crate) fn entry_signature_hash(entries: &[TaskbarEntry]) -> u64 {
         e.windows.len().hash(&mut hasher);
         for w in &e.windows {
             w.hwnd.hash(&mut hasher);
+            w.title.hash(&mut hasher);
             w.is_focused.hash(&mut hasher);
             w.is_minimized.hash(&mut hasher);
         }
@@ -452,6 +457,7 @@ pub(crate) fn spawn_desktop_poller(
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_order: Arc<Mutex<Vec<String>>>,
     shared_entries: Arc<Mutex<Vec<TaskbarEntry>>>,
+    is_dragging: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     shutdown: ShutdownSignal,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -464,6 +470,7 @@ pub(crate) fn spawn_desktop_poller(
             let mut last_pinned_mtime = pinned_taskbar_dir_mtime();
             let mut prev_entry_ids: Vec<String> = Vec::new();
             let mut extracted_icons: HashSet<String> = HashSet::new();
+            let mut extracted_icon_order: VecDeque<String> = VecDeque::new();
             // Negatively cache failed icon lookups (key -> tick of failure) so broken/iconless
             // shortcuts don't hammer SendMessageTimeoutW/SHGetFileInfoW 4x/sec forever.
             let mut failed_icons: HashMap<String, u32> = HashMap::new();
@@ -499,8 +506,20 @@ pub(crate) fn spawn_desktop_poller(
                 let sig_hash = entry_signature_hash(&entries);
                 let entries_changed = last_sig_hash != Some(sig_hash);
                 if entries_changed {
-                    // Window/process set changed: allow previously failed icons to retry.
+                    // Window/process set changed: allow previously failed icons to retry and prune
+                    // stale `hwnd:*` icon keys from closed windows.
                     failed_icons.clear();
+                    let live_keys: HashSet<&str> =
+                        entries.iter().map(|e| e.icon_key.as_str()).collect();
+                    let mut kept_order = VecDeque::with_capacity(extracted_icon_order.len());
+                    while let Some(k) = extracted_icon_order.pop_front() {
+                        if k.starts_with("hwnd:") && !live_keys.contains(k.as_str()) {
+                            extracted_icons.remove(&k);
+                        } else {
+                            kept_order.push_back(k);
+                        }
+                    }
+                    extracted_icon_order = kept_order;
                 }
 
                 let mut woke = false;
@@ -526,7 +545,16 @@ pub(crate) fn spawn_desktop_poller(
                     };
                     if let Some(rgba) = rgba_opt {
                         failed_icons.remove(&entry.icon_key);
-                        extracted_icons.insert(entry.icon_key.clone());
+                        if extracted_icons.insert(entry.icon_key.clone()) {
+                            extracted_icon_order.push_back(entry.icon_key.clone());
+                            while extracted_icons.len() > MAX_POLLER_ICON_CACHE {
+                                if let Some(evicted) = extracted_icon_order.pop_front() {
+                                    extracted_icons.remove(&evicted);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
                         let _ = tx.send(WorkerMsg::IconReady {
                             key: entry.icon_key.clone(),
                             rgba,
@@ -539,7 +567,9 @@ pub(crate) fn spawn_desktop_poller(
 
                 if entries_changed {
                     last_sig_hash = Some(sig_hash);
-                    if let Ok(mut guard) = shared_entries.lock() {
+                    if !is_dragging.load(Ordering::Acquire)
+                        && let Ok(mut guard) = shared_entries.lock()
+                    {
                         *guard = entries.clone();
                     }
                     let _ = tx.send(WorkerMsg::EntriesUpdated(entries));
