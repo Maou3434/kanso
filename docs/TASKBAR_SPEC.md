@@ -67,3 +67,18 @@ This document describes the lifecycle, high-resolution icon pipeline, native D3D
 - **Pre-Reveal Capture, Spring Pop-Out & Click-Through**:
   - Pre-captures live desktop pixels immediately before triggering `AutoHideTransition::Reveal`.
   - `Spring::snappy` glides the bar smoothly into/out of view (`render_with_transform`) and clears `WM_NCHITTEST` interactive regions whenever the bar is not nearly settled (`progress < 0.85`) so desktop apps beneath remain 100% clickable and `effective_reserve_work_area()` releases `SPI_SETWORKAREA`.
+
+---
+
+## 6. Multi-Monitor & Mixed-DPI Support Matrix
+
+Kanso explicitly distinguishes **currently supported primary-monitor behavior** from planned full multi-monitor support:
+
+| Capability / Scenario | Status | Notes & Boundaries |
+| :--- | :--- | :--- |
+| **Single monitor (any DPI: 100%–250%+)** | **Supported** | Per-Monitor V2 DPI initialized before monitor/cursor queries (`init_dpi_awareness()`). |
+| **Multi-monitor with Kanso on primary display** | **Supported** | Replacement taskbar and Dynamic Notch attach to the primary monitor; secondary native taskbars remain visible and usable by default (`bar.include_secondary_monitors = false`). |
+| **Display hot-plug, primary switch & DPI changes** | **Supported** | `WM_DISPLAYCHANGE` / `WM_DPICHANGED` invalidates cached work area and desktop backdrop capturer; `kanso_win32::shell` exposes `enumerate_monitors()`, `diff_display_topologies()`, `resolve_primary_monitor()`, `compute_taskbar_rect_for_monitor()`, and `compute_work_area_for_monitor()` with mixed-DPI unit & live tests. |
+| **Hiding secondary native taskbars (`Shell_SecondaryTrayWnd`)** | **Opt-in (experimental)** | Controlled by `bar.include_secondary_monitors` (default `false`); hides native secondary bars without yet spawning secondary Kanso bars. |
+| **Secondary Kanso replacement bars** | **Planned (Phase 4)** | Per-monitor overlay hosts and drag-to-monitor placement are not yet enabled in `kanso-daemon`. |
+| **Independent secondary-monitor work-area reservation** | **Planned (Phase 4)** | Win32 `SPI_SETWORKAREA` targets the primary monitor; per-monitor work-area reservation requires AppBar or per-monitor shell registration in a future milestone. |

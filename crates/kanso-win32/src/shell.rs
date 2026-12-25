@@ -15,7 +15,7 @@
 //! `explorer.exe` is unavailable. In those cases, run `kanso-daemon.exe --restore` (or reboot,
 //! since Kanso performs zero Windows Registry writes).
 
-/// Physical and logical geometry of the primary monitor.
+/// Physical and logical geometry of a single display monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorGeometry {
     pub left_px: i32,
@@ -38,6 +38,195 @@ impl Default for MonitorGeometry {
             width_px: 1920,
             height_px: 1080,
         }
+    }
+}
+
+/// Complete physical-pixel and per-monitor DPI snapshot for a single display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorDescriptor {
+    /// Stable handle identifier (`HMONITOR` cast to `isize` on Windows, or synthetic ID in tests).
+    pub id: isize,
+    /// Full physical monitor rectangle `[left, top, right, bottom]` (may include negative coords).
+    pub bounds_px: [i32; 4],
+    /// Current physical work area `[left, top, right, bottom]` excluding docked shell bars.
+    pub work_area_px: [i32; 4],
+    /// Effective DPI for this monitor (e.g. `96` = 100%, `120` = 125%, `144` = 150%).
+    pub dpi: u32,
+    /// Effective DPI scale factor (`dpi / 96.0`, clamped to `>= 0.5`).
+    pub scale: f32,
+    /// `true` when this monitor is the OS primary display (`MONITORINFOF_PRIMARY`).
+    pub is_primary: bool,
+}
+
+impl MonitorDescriptor {
+    /// Converts this descriptor into a [`MonitorGeometry`] using the monitor's own effective scale.
+    #[must_use]
+    pub fn geometry(&self) -> MonitorGeometry {
+        let [l, t, r, b] = self.bounds_px;
+        let width_px = r.saturating_sub(l).max(1);
+        let height_px = b.saturating_sub(t).max(1);
+        let scale = if self.scale.is_finite() {
+            self.scale.max(0.5)
+        } else {
+            1.0
+        };
+        MonitorGeometry {
+            left_px: l,
+            top_px: t,
+            width_pt: width_px as f32 / scale,
+            height_pt: height_px as f32 / scale,
+            scale,
+            width_px,
+            height_px,
+        }
+    }
+
+    /// Returns `true` when physical screen coordinate `(x, y)` lies inside `[left, right) × [top, bottom)`.
+    #[must_use]
+    pub const fn contains_point_px(&self, x: i32, y: i32) -> bool {
+        let [l, t, r, b] = self.bounds_px;
+        x >= l && x < r && y >= t && y < b
+    }
+}
+
+/// Summary of display hot-plug, primary-switch, geometry, and per-monitor DPI changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayTopologyChange {
+    pub added_ids: Vec<isize>,
+    pub removed_ids: Vec<isize>,
+    pub primary_changed: bool,
+    pub dpi_changed_ids: Vec<isize>,
+    pub geometry_changed_ids: Vec<isize>,
+}
+
+impl DisplayTopologyChange {
+    /// Returns `true` if any display change requires re-syncing overlay placement or work area.
+    #[must_use]
+    pub fn requires_shell_resync(&self) -> bool {
+        !self.added_ids.is_empty()
+            || !self.removed_ids.is_empty()
+            || self.primary_changed
+            || !self.dpi_changed_ids.is_empty()
+            || !self.geometry_changed_ids.is_empty()
+    }
+}
+
+/// Selects the primary display from `monitors` (preferring `is_primary`, then the display
+/// containing `(0, 0)`, then the first entry).
+#[must_use]
+pub fn resolve_primary_monitor(monitors: &[MonitorDescriptor]) -> Option<MonitorDescriptor> {
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.iter().find(|m| m.contains_point_px(0, 0)))
+        .or_else(|| monitors.first())
+        .copied()
+}
+
+/// Computes a deterministic [`DisplayTopologyChange`] between two monitor snapshots.
+#[must_use]
+pub fn diff_display_topologies(
+    prev: &[MonitorDescriptor],
+    next: &[MonitorDescriptor],
+) -> DisplayTopologyChange {
+    use std::collections::BTreeMap;
+
+    let prev_map: BTreeMap<isize, &MonitorDescriptor> = prev.iter().map(|m| (m.id, m)).collect();
+    let next_map: BTreeMap<isize, &MonitorDescriptor> = next.iter().map(|m| (m.id, m)).collect();
+
+    let mut change = DisplayTopologyChange {
+        primary_changed: resolve_primary_monitor(prev).map(|m| m.id)
+            != resolve_primary_monitor(next).map(|m| m.id),
+        ..DisplayTopologyChange::default()
+    };
+
+    for (&id, nm) in &next_map {
+        match prev_map.get(&id) {
+            None => change.added_ids.push(id),
+            Some(pm) => {
+                if pm.dpi != nm.dpi {
+                    change.dpi_changed_ids.push(id);
+                }
+                if pm.bounds_px != nm.bounds_px || pm.work_area_px != nm.work_area_px {
+                    change.geometry_changed_ids.push(id);
+                }
+            }
+        }
+    }
+    for &id in prev_map.keys() {
+        if !next_map.contains_key(&id) {
+            change.removed_ids.push(id);
+        }
+    }
+    change
+}
+
+/// Computes the physical-pixel taskbar overlay rectangle `[left, top, right, bottom]` strictly
+/// inside `monitor.bounds_px`, scaling `canvas_height_pt` by that monitor's own effective DPI.
+#[must_use]
+pub fn compute_taskbar_rect_for_monitor(
+    monitor: &MonitorDescriptor,
+    bottom_edge: bool,
+    canvas_height_pt: f32,
+) -> [i32; 4] {
+    let [l, t, r, b] = monitor.bounds_px;
+    let total_h = b.saturating_sub(t).max(1);
+    let scale = if monitor.scale.is_finite() {
+        monitor.scale.max(0.5)
+    } else {
+        1.0
+    };
+    let raw_h = if canvas_height_pt.is_finite() {
+        (canvas_height_pt.max(0.0) * scale).round() as i32
+    } else {
+        0
+    };
+    let h = raw_h.clamp(1, total_h);
+    if bottom_edge {
+        [l, b.saturating_sub(h), r, b]
+    } else {
+        [l, t, r, t.saturating_add(h)]
+    }
+}
+
+/// Computes the physical-pixel work area `[left, top, right, bottom]` inside `monitor.bounds_px`
+/// reserving `reserve_pt` scaled by that monitor's own effective DPI.
+#[must_use]
+pub fn compute_work_area_for_monitor(
+    monitor: &MonitorDescriptor,
+    bottom_edge: bool,
+    reserve_pt: f32,
+) -> [i32; 4] {
+    let scale = if monitor.scale.is_finite() {
+        monitor.scale.max(0.5)
+    } else {
+        1.0
+    };
+    let reserve_px = if reserve_pt.is_finite() {
+        (reserve_pt.max(0.0) * scale).round() as i32
+    } else {
+        0
+    };
+    compute_reserved_work_area(monitor.bounds_px, bottom_edge, reserve_px)
+}
+
+/// Enumerates all active display monitors with their bounds, work areas, and effective per-monitor DPI.
+#[must_use]
+pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::enumerate_monitors()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![MonitorDescriptor {
+            id: 1,
+            bounds_px: [0, 0, 1920, 1080],
+            work_area_px: [0, 0, 1920, 1080],
+            dpi: 96,
+            scale: 1.0,
+            is_primary: true,
+        }]
     }
 }
 
@@ -435,13 +624,13 @@ mod win_imp {
     use std::sync::{Mutex, Once, OnceLock};
     use std::thread::ThreadId;
     use windows_sys::Win32::Foundation::{
-        BOOL, CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, POINT, RECT,
+        BOOL, CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT,
         WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, MonitorFromWindow,
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Threading::{
@@ -451,7 +640,8 @@ mod win_imp {
         WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
+        MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -546,6 +736,68 @@ mod win_imp {
             }
         }
         hwnds
+    }
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    unsafe extern "system" fn enum_monitor_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` points to the stack-allocated `Vec<MonitorDescriptor>` passed to
+        // `EnumDisplayMonitors`, which invokes this callback synchronously on the same thread.
+        unsafe {
+            let out = &mut *(lparam as *mut Vec<MonitorDescriptor>);
+            let mut info: MONITORINFO = MaybeUninit::zeroed().assume_init();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &raw mut info) != 0 {
+                let mut dpi_x: u32 = 0;
+                let mut dpi_y: u32 = 0;
+                let hr = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y);
+                let dpi = if hr == 0 && dpi_x > 0 {
+                    dpi_x
+                } else {
+                    let sys = GetDpiForSystem();
+                    if sys > 0 { sys } else { 96 }
+                };
+                let scale = (dpi as f32 / 96.0).max(0.5);
+                out.push(MonitorDescriptor {
+                    id: hmon as isize,
+                    bounds_px: [
+                        info.rcMonitor.left,
+                        info.rcMonitor.top,
+                        info.rcMonitor.right,
+                        info.rcMonitor.bottom,
+                    ],
+                    work_area_px: [
+                        info.rcWork.left,
+                        info.rcWork.top,
+                        info.rcWork.right,
+                        info.rcWork.bottom,
+                    ],
+                    dpi,
+                    scale,
+                    is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                });
+            }
+        }
+        1
+    }
+
+    pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
+        let mut monitors: Vec<MonitorDescriptor> = Vec::new();
+        // SAFETY: `monitors` outlives the synchronous `EnumDisplayMonitors` call.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                null_mut(),
+                std::ptr::null(),
+                Some(enum_monitor_proc),
+                (&raw mut monitors) as LPARAM,
+            );
+        }
+        monitors
     }
 
     fn query_primary_monitor_info() -> Option<(MONITORINFO, f32)> {
@@ -1436,5 +1688,132 @@ mod tests {
         assert!(!combined.contains("Users"));
         assert!(combined.contains("RecoveredAfterAbnormalExit"));
         assert!(combined.contains("width_px"));
+    }
+
+    #[test]
+    fn issue21_mixed_dpi_monitors_placement_and_work_area() {
+        let primary = MonitorDescriptor {
+            id: 10,
+            bounds_px: [0, 0, 1920, 1080],
+            work_area_px: [0, 0, 1920, 1080],
+            dpi: 96,
+            scale: 1.0,
+            is_primary: true,
+        };
+        let right_4k = MonitorDescriptor {
+            id: 20,
+            bounds_px: [1920, 0, 5760, 2160],
+            work_area_px: [1920, 0, 5760, 2160],
+            dpi: 144,
+            scale: 1.5,
+            is_primary: false,
+        };
+        let left_neg = MonitorDescriptor {
+            id: 30,
+            bounds_px: [-2560, -200, 0, 1240],
+            work_area_px: [-2560, -200, 0, 1240],
+            dpi: 120,
+            scale: 1.25,
+            is_primary: false,
+        };
+
+        assert_eq!(right_4k.geometry().width_pt, 2560.0);
+        assert_eq!(right_4k.geometry().height_pt, 1440.0);
+        assert_eq!(left_neg.geometry().width_pt, 2048.0);
+        assert!(left_neg.contains_point_px(-100, 0));
+        assert!(!left_neg.contains_point_px(0, 0));
+        assert!(primary.contains_point_px(0, 0));
+
+        // Bottom taskbar placement on secondary 150% display (80 pt * 1.5 = 120 px)
+        let right_bar_bottom = compute_taskbar_rect_for_monitor(&right_4k, true, 80.0);
+        assert_eq!(right_bar_bottom, [1920, 2040, 5760, 2160]);
+        assert!(right_bar_bottom[0] >= primary.bounds_px[2]);
+
+        // Top taskbar placement on negative-coordinate 125% secondary display (64 pt * 1.25 = 80 px)
+        let left_bar_top = compute_taskbar_rect_for_monitor(&left_neg, false, 64.0);
+        assert_eq!(left_bar_top, [-2560, -200, 0, -120]);
+        assert!(left_bar_top[2] <= primary.bounds_px[0]);
+
+        // Work area reservation uses each monitor's own DPI
+        assert_eq!(
+            compute_work_area_for_monitor(&right_4k, true, 60.0),
+            [1920, 0, 5760, 2070]
+        );
+        assert_eq!(
+            compute_work_area_for_monitor(&left_neg, false, 48.0),
+            [-2560, -140, 0, 1240]
+        );
+    }
+
+    #[test]
+    fn issue21_topology_diff_handles_hotplug_dpi_and_primary_change() {
+        let m1 = MonitorDescriptor {
+            id: 1,
+            bounds_px: [0, 0, 1920, 1080],
+            work_area_px: [0, 0, 1920, 1080],
+            dpi: 96,
+            scale: 1.0,
+            is_primary: true,
+        };
+        let m2 = MonitorDescriptor {
+            id: 2,
+            bounds_px: [1920, 0, 4480, 1440],
+            work_area_px: [1920, 0, 4480, 1440],
+            dpi: 120,
+            scale: 1.25,
+            is_primary: false,
+        };
+        let m3 = MonitorDescriptor {
+            id: 3,
+            bounds_px: [-1920, 0, 0, 1080],
+            work_area_px: [-1920, 0, 0, 1080],
+            dpi: 96,
+            scale: 1.0,
+            is_primary: false,
+        };
+
+        // Unchanged topology requires no resync.
+        let same = diff_display_topologies(&[m1, m2], &[m1, m2]);
+        assert!(!same.requires_shell_resync());
+
+        // Add m3 + remove m2.
+        let plug = diff_display_topologies(&[m1, m2], &[m1, m3]);
+        assert_eq!(plug.added_ids, vec![3]);
+        assert_eq!(plug.removed_ids, vec![2]);
+        assert!(!plug.primary_changed);
+        assert!(plug.requires_shell_resync());
+
+        // Primary switch + DPI change on m2.
+        let mut m1_sec = m1;
+        m1_sec.is_primary = false;
+        let mut m2_prim_hidpi = m2;
+        m2_prim_hidpi.is_primary = true;
+        m2_prim_hidpi.dpi = 144;
+        m2_prim_hidpi.scale = 1.5;
+
+        let swapped = diff_display_topologies(&[m1, m2], &[m1_sec, m2_prim_hidpi]);
+        assert!(swapped.primary_changed);
+        assert_eq!(swapped.dpi_changed_ids, vec![2]);
+        assert_eq!(
+            resolve_primary_monitor(&[m1_sec, m2_prim_hidpi]).map(|m| m.id),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn issue21_live_windows_enumerate_monitors_matches_primary_bounds() {
+        init_dpi_awareness();
+        let monitors = enumerate_monitors();
+        assert!(!monitors.is_empty(), "expected at least one live display");
+        for m in &monitors {
+            let g = m.geometry();
+            assert!(g.width_px > 0 && g.height_px > 0);
+            assert!((0.5..=5.0).contains(&m.scale));
+            assert!(m.dpi >= 48);
+        }
+        let prim = resolve_primary_monitor(&monitors).expect("primary monitor");
+        let geom = primary_monitor_geometry();
+        assert_eq!(prim.geometry().width_px, geom.width_px);
+        assert_eq!(prim.geometry().height_px, geom.height_px);
     }
 }
