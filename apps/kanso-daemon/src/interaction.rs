@@ -626,6 +626,7 @@ pub struct QuickSearchInteractionState {
     pub scroll_offset: usize,
     pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
+    pub last_mouse_pt: Option<(f32, f32)>,
     pub index_status: QuickSearchStatus,
 }
 
@@ -724,6 +725,7 @@ impl QuickSearchInteractionState {
         self.elapsed_us = elapsed_us;
         self.selected_idx = 0;
         self.scroll_offset = 0;
+        self.pressed_id = None;
     }
 
     pub fn handle_char(&mut self, ch: char) -> Vec<QuickSearchCommand> {
@@ -961,9 +963,17 @@ impl QuickSearchInteractionState {
     }
 
     pub fn handle_mouse_move(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) -> bool {
+        let moved = matches!(
+            self.last_mouse_pt,
+            Some((lx, ly)) if (x_pt - lx).abs() + (y_pt - ly).abs() >= 1.5
+        );
+        if self.last_mouse_pt.is_none() || moved {
+            self.last_mouse_pt = Some((x_pt, y_pt));
+        }
         let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
         let mut dirty = false;
-        if let Some(id) = next_hover.as_deref()
+        if moved
+            && let Some(id) = next_hover.as_deref()
             && let Some(idx_str) = id
                 .strip_prefix("result:")
                 .or_else(|| id.strip_prefix("reveal:"))
@@ -982,6 +992,7 @@ impl QuickSearchInteractionState {
     }
 
     pub fn handle_mouse_leave(&mut self) -> bool {
+        self.last_mouse_pt = None;
         self.hovered_id.take().is_some()
     }
 
@@ -2312,5 +2323,63 @@ mod tests {
             st.handle_key_down(OverlayKey::Copy, true),
             vec![QuickSearchCommand::CopyText("C:\\a.rs".to_owned())]
         );
+    }
+
+    #[test]
+    fn quick_search_stationary_hover_does_not_hijack_selection_and_apply_clears_press() {
+        let mut st = QuickSearchInteractionState::default();
+        let items: Vec<QuickSearchItem> = (0..3)
+            .map(|i| QuickSearchItem {
+                name: format!("item_{i}.rs"),
+                full_path: format!("C:\\item_{i}.rs"),
+                size: 10,
+                mtime_unix_secs: 0,
+                is_dir: false,
+            })
+            .collect();
+        st.apply_results(items.clone(), 3, 10);
+
+        let cfg = ReplacementTaskbarConfig::default();
+        let tree = crate::search_view::build_search_tree(&cfg, &st);
+        let layout = kanso_ui::layout::compute_layout(
+            &tree,
+            crate::search_view::SEARCH_CANVAS_W_PT,
+            crate::search_view::SEARCH_CANVAS_H_PT,
+        );
+        let r0 = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "result:0")
+            .unwrap();
+        let r2 = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "result:2")
+            .unwrap();
+        let x0 = r0.rect.x + 20.0;
+        let y0 = r0.rect.y + r0.rect.h * 0.5;
+
+        // First sample records cursor without stealing selection; Down moves to row 1.
+        let _ = st.handle_mouse_move(x0, y0, &layout);
+        let _ = st.handle_key_down(OverlayKey::Down, false);
+        assert_eq!(st.selected_idx, 1);
+
+        // Stationary jitter (< 1.5 pt) over row 0 must NOT hijack keyboard selection.
+        let _ = st.handle_mouse_move(x0 + 0.5, y0 + 0.5, &layout);
+        assert_eq!(st.selected_idx, 1);
+
+        // Genuine pointer move onto row 2 updates selection.
+        let _ = st.handle_mouse_move(r2.rect.x + 20.0, r2.rect.y + r2.rect.h * 0.5, &layout);
+        assert_eq!(st.selected_idx, 2);
+
+        // MouseLeave resets last_mouse_pt.
+        assert!(st.handle_mouse_leave());
+        assert_eq!(st.last_mouse_pt, None);
+
+        // apply_results clears stale pressed_id.
+        let _ = st.handle_left_down(x0, y0, &layout);
+        assert!(st.pressed_id.is_some());
+        st.apply_results(items, 3, 12);
+        assert_eq!(st.pressed_id, None);
     }
 }

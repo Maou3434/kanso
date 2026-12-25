@@ -20,6 +20,7 @@ use kanso_win32::{MonitorGeometry, shell};
 use crate::interaction::StudioInteractionState;
 use crate::notch_host::NotchHost;
 use crate::reposition_overlay_and_recapture;
+use crate::search_host::SearchHost;
 use crate::studio_view::{self, build_studio_tree_scrolled};
 use crate::workers::{BackdropFrame, ShellSyncWorker, sequence_screenshot_exclusion_toggle};
 
@@ -100,6 +101,7 @@ pub(crate) struct StudioEffectCtx<'a> {
     pub(crate) window: &'a OverlayWindow,
     pub(crate) renderer: &'a mut D2dOverlayRenderer,
     pub(crate) notch: Option<&'a mut NotchHost>,
+    pub(crate) search_host: Option<&'a mut SearchHost>,
     pub(crate) shell_sync: &'a ShellSyncWorker,
     pub(crate) shared_config: &'a Arc<Mutex<ReplacementTaskbarConfig>>,
     pub(crate) shared_notch_config: &'a Arc<Mutex<NotchConfig>>,
@@ -199,6 +201,7 @@ pub(crate) fn apply_studio_side_effects(
     if act.screenshots_changed {
         let window = ctx.window;
         let notch = &mut ctx.notch;
+        let search_host = &mut ctx.search_host;
         let shared_config = ctx.shared_config;
         let cfg = ctx.cfg;
         sequence_screenshot_exclusion_toggle(
@@ -210,6 +213,9 @@ pub(crate) fn apply_studio_side_effects(
                 if let Some(ref mut n) = *notch {
                     n.window.set_exclude_from_capture(exclude);
                 }
+                if let Some(ref mut sh) = *search_host {
+                    sh.window.set_exclude_from_capture(exclude);
+                }
             },
             || {
                 if let Ok(mut guard) = shared_config.lock() {
@@ -219,6 +225,9 @@ pub(crate) fn apply_studio_side_effects(
         );
     } else if let Ok(mut guard) = ctx.shared_config.lock() {
         *guard = ctx.cfg.clone();
+    }
+    if let Some(ref mut sh) = ctx.search_host {
+        sh.dirty = true;
     }
     if !ctx.cfg.auto_hide {
         *ctx.bar_visible = true;

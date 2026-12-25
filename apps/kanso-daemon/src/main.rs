@@ -1190,6 +1190,7 @@ fn main() {
                                 window: &window,
                                 renderer: &mut renderer,
                                 notch: notch.as_mut(),
+                                search_host: search_host.as_mut(),
                                 shell_sync: &shutdown_guard.shell_sync,
                                 shared_config: &shared_config,
                                 shared_notch_config: &shared_notch_config,

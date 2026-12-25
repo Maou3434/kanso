@@ -178,19 +178,14 @@ impl SearchHost {
         let scale = monitor.scale.max(1.0);
         let (x_px, y_px, w_px, h_px) = Self::compute_bounds_px(monitor);
 
-        // Capture a clean desktop backdrop strip BEFORE creating/showing the popup HWND so
-        // `hide_in_screenshots == false` never creates a screen-capture feedback loop (Invariant #3).
+        // Capture a clean desktop backdrop strip at 1/2 resolution BEFORE creating/showing the popup HWND
+        // so `hide_in_screenshots == false` never creates a screen-capture feedback loop (Invariant #3).
+        let bw = ((w_px as u32) / 2).clamp(256, 768);
+        let bh = ((h_px as u32) / 2).clamp(192, 512);
         let mut capturer = DesktopStripCapturer::new();
         let mut backdrop_bgra = Vec::new();
-        let has_backdrop = capturer.capture_bgra_into(
-            x_px,
-            y_px,
-            w_px,
-            h_px,
-            w_px as u32,
-            h_px as u32,
-            &mut backdrop_bgra,
-        );
+        let has_backdrop =
+            capturer.capture_bgra_into(x_px, y_px, w_px, h_px, bw, bh, &mut backdrop_bgra);
 
         let window = OverlayWindow::new_interactive_popup(
             "Kanso Quick Search",
@@ -205,7 +200,7 @@ impl SearchHost {
         let mut renderer =
             D2dOverlayRenderer::new(window.hwnd(), w_px as u32, h_px as u32, scale).ok()?;
         if has_backdrop && !backdrop_bgra.is_empty() {
-            renderer.upload_backdrop_bgra(w_px as u32, h_px as u32, &backdrop_bgra);
+            renderer.upload_backdrop_bgra(bw, bh, &backdrop_bgra);
         }
         // Discard creation-time activation/focus messages so opening never self-dismisses.
         let _ = window.take_events();
@@ -234,7 +229,12 @@ impl SearchHost {
             compute_layout_with_measure(&tree, SEARCH_CANVAS_W_PT, SEARCH_CANVAS_H_PT, |s, st| {
                 self.renderer.measure_text(s, st)
             });
-        let region_rects = self.last_layout.interactive_rects.clone();
+        let region_rects = crate::bar_view::compute_window_region_rects(
+            &self.last_layout,
+            0.0,
+            SEARCH_CANVAS_W_PT,
+            SEARCH_CANVAS_H_PT,
+        );
         self.window.set_interactive_regions(
             self.last_layout.interactive_rects.clone(),
             &region_rects,
@@ -256,20 +256,14 @@ impl SearchHost {
             self.window.set_visible(false);
             std::thread::sleep(Duration::from_millis(20));
         }
+        let bw = ((w_px as u32) / 2).clamp(256, 768);
+        let bh = ((h_px as u32) / 2).clamp(192, 512);
         let mut capturer = DesktopStripCapturer::new();
         let mut backdrop_bgra = Vec::new();
-        if capturer.capture_bgra_into(
-            x_px,
-            y_px,
-            w_px,
-            h_px,
-            w_px as u32,
-            h_px as u32,
-            &mut backdrop_bgra,
-        ) && !backdrop_bgra.is_empty()
+        if capturer.capture_bgra_into(x_px, y_px, w_px, h_px, bw, bh, &mut backdrop_bgra)
+            && !backdrop_bgra.is_empty()
         {
-            self.renderer
-                .upload_backdrop_bgra(w_px as u32, h_px as u32, &backdrop_bgra);
+            self.renderer.upload_backdrop_bgra(bw, bh, &backdrop_bgra);
         }
         self.window.set_bounds(x_px, y_px, w_px, h_px, scale);
         let _ = self.renderer.resize(w_px as u32, h_px as u32, scale);
@@ -505,7 +499,7 @@ fn spawn_query_worker(
                         &query,
                         SearchMode::Auto,
                         SortOrder::Relevance,
-                        24,
+                        100,
                         Some((&query_gen, req_gen)),
                         &provider,
                     )
@@ -521,7 +515,7 @@ fn spawn_query_worker(
                         &query,
                         SearchMode::Auto,
                         SortOrder::Relevance,
-                        24,
+                        100,
                         Some((&query_gen, req_gen)),
                     )
                 };

@@ -70,9 +70,53 @@ pub fn truncate_path_for_display(path: &str, max_chars: usize) -> String {
 fn parent_directory_display(full_path: &str) -> String {
     let trimmed = full_path.trim_end_matches(['\\', '/']);
     match trimmed.rsplit_once(['\\', '/']) {
-        Some((parent, _)) if !parent.is_empty() => truncate_path_for_display(parent, 54),
-        _ => truncate_path_for_display(full_path, 54),
+        Some((parent, _)) if !parent.is_empty() => truncate_path_for_display(parent, 48),
+        _ => truncate_path_for_display(full_path, 48),
     }
+}
+
+/// Returns a visible query slice of at most `max_chars` characters windowed around `cursor_pos`,
+/// together with the adjusted caret character index inside the returned string.
+#[must_use]
+pub fn window_query_around_caret(
+    query: &str,
+    cursor_pos: usize,
+    max_chars: usize,
+) -> (String, usize) {
+    if max_chars == 0 {
+        return (String::new(), 0);
+    }
+    let chars: Vec<char> = query.chars().collect();
+    let caret = cursor_pos.min(chars.len());
+    if chars.len() <= max_chars {
+        return (query.to_owned(), caret);
+    }
+    let half = max_chars / 2;
+    let mut start = caret.saturating_sub(half);
+    let mut end = (start + max_chars).min(chars.len());
+    if end - start < max_chars {
+        start = end.saturating_sub(max_chars);
+    }
+    let prefix = start > 0;
+    let suffix = end < chars.len();
+    if prefix && start + 1 < end {
+        start += 1;
+    }
+    if suffix && end > start + 1 {
+        end -= 1;
+    }
+    let mut out = String::new();
+    if prefix {
+        out.push('\u{2026}');
+    }
+    for &c in &chars[start..end] {
+        out.push(c);
+    }
+    if suffix {
+        out.push('\u{2026}');
+    }
+    let out_caret = usize::from(prefix) + caret.saturating_sub(start).min(end - start);
+    (out, out_caret)
 }
 
 fn status_badge_text(status: &QuickSearchStatus) -> (String, bool) {
@@ -140,24 +184,20 @@ pub fn build_search_tree(
             TextStyle::new(14.0, 400, pal.text_muted.with_alpha(0.8)),
         )
     } else if state.select_all {
+        let (visible, _) = window_query_around_caret(&state.query, state.cursor_pos, 48);
         UiNode::row()
             .pad(Insets::xy(4.0, 2.0))
             .radius(4.0)
             .fill(accent.with_alpha(if pal.dark { 0.30 } else { 0.22 }))
-            .child(UiNode::label(
-                state.query.clone(),
-                TextStyle::new(15.0, 500, pal.text),
-            ))
+            .child(UiNode::label(visible, TextStyle::new(15.0, 500, pal.text)))
     } else {
-        let char_len = state.query.chars().count();
-        let caret = state.cursor_pos.min(char_len);
-        let byte_idx = state
-            .query
+        let (visible, caret) = window_query_around_caret(&state.query, state.cursor_pos, 48);
+        let byte_idx = visible
             .char_indices()
             .nth(caret)
-            .map_or(state.query.len(), |(b, _)| b);
-        let before = &state.query[..byte_idx];
-        let after = &state.query[byte_idx..];
+            .map_or(visible.len(), |(b, _)| b);
+        let before = &visible[..byte_idx];
+        let after = &visible[byte_idx..];
         UiNode::label(
             format!("{before}|{after}"),
             TextStyle::new(15.0, 500, pal.text),
@@ -182,6 +222,7 @@ pub fn build_search_tree(
             UiNode::row()
                 .gap(10.0)
                 .grow(1.0)
+                .max_w(510.0)
                 .align_items(Align::Center)
                 .child(UiNode::fluent_icon("\u{E721}", 15.0, accent))
                 .child(query_display),
@@ -215,6 +256,13 @@ pub fn build_search_tree(
     let timing_ms = state.elapsed_us as f64 / 1000.0;
     let metrics_text = if state.query.trim().is_empty() {
         String::new()
+    } else if state.total_matches > state.results.len() {
+        format!(
+            "top {} of {} · {:.2} ms",
+            state.results.len(),
+            state.total_matches,
+            timing_ms
+        )
     } else {
         format!("{} hits · {:.2} ms", state.total_matches, timing_ms)
     };
@@ -231,8 +279,8 @@ pub fn build_search_tree(
         ));
 
     let mut results_list = UiNode::col()
-        .h(336.0)
-        .pad(Insets::xy(10.0, 6.0))
+        .grow(1.0)
+        .h(324.0)
         .gap(3.0)
         .align_items(Align::Stretch);
 
@@ -324,6 +372,7 @@ pub fn build_search_tree(
                     UiNode::row()
                         .gap(10.0)
                         .grow(1.0)
+                        .max_w(470.0)
                         .align_items(Align::Center)
                         .child(UiNode::fluent_icon(glyph, 14.0, glyph_color))
                         .child(
@@ -332,7 +381,7 @@ pub fn build_search_tree(
                                 .grow(1.0)
                                 .align_items(Align::Start)
                                 .child(UiNode::label(
-                                    truncate_path_for_display(&item.name, 48),
+                                    truncate_path_for_display(&item.name, 40),
                                     TextStyle::new(12.0, 600, pal.text),
                                 ))
                                 .child(UiNode::label(
@@ -354,6 +403,46 @@ pub fn build_search_tree(
 
             results_list = results_list.child(row);
         }
+    }
+
+    let mut results_area = UiNode::row()
+        .h(336.0)
+        .pad(Insets::xy(10.0, 6.0))
+        .gap(4.0)
+        .align_items(Align::Center)
+        .child(results_list);
+    if state.results.len() > MAX_VISIBLE_SEARCH_RESULTS {
+        let track_h = 324.0;
+        let total = state.results.len() as f32;
+        let vis = MAX_VISIBLE_SEARCH_RESULTS as f32;
+        let thumb_h = ((vis / total) * track_h).clamp(24.0, track_h);
+        let max_scroll = state
+            .results
+            .len()
+            .saturating_sub(MAX_VISIBLE_SEARCH_RESULTS);
+        let frac = if max_scroll > 0 {
+            state.scroll_offset.min(max_scroll) as f32 / max_scroll as f32
+        } else {
+            0.0
+        };
+        let top_gap = (track_h - thumb_h) * frac;
+        let mut track = UiNode::col()
+            .w(4.0)
+            .h(track_h)
+            .radius(2.0)
+            .fill(pal.border.with_alpha(0.30))
+            .align_items(Align::Stretch);
+        if top_gap > 0.5 {
+            track = track.child(UiNode::row().h(top_gap));
+        }
+        track = track.child(
+            UiNode::row()
+                .w(4.0)
+                .h(thumb_h)
+                .radius(2.0)
+                .fill(pal.text_muted.with_alpha(0.55)),
+        );
+        results_area = results_area.child(track);
     }
 
     let (status_text, is_ok) = status_badge_text(&state.index_status);
@@ -393,7 +482,7 @@ pub fn build_search_tree(
         .child(UiNode::row().h(1.0).fill(pal.border.with_alpha(0.65)))
         .child(filter_bar)
         .child(UiNode::row().h(1.0).fill(pal.border.with_alpha(0.45)))
-        .child(results_list)
+        .child(results_area)
         .child(UiNode::row().h(1.0).fill(pal.border.with_alpha(0.55)))
         .child(footer);
 
@@ -517,5 +606,55 @@ mod tests {
         assert_eq!(truncate_path_for_display("short.rs", 20), "short.rs");
         assert_eq!(truncate_path_for_display("abcdef", 0), "");
         assert_eq!(truncate_path_for_display("abcdef", 2), "..");
+    }
+
+    #[test]
+    fn long_query_and_filename_stay_bounded_and_region_collapses_to_single_hull() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let mut st = sample_state();
+        st.query = "a".repeat(256);
+        st.cursor_pos = 128;
+        st.total_matches = 500;
+        let long_name = format!("{}.rs", "x".repeat(100));
+        st.results[0].name = long_name;
+        st.results[0].full_path = format!("C:\\{}\\{}.rs", "dir\\".repeat(25), "x".repeat(100));
+
+        let (windowed, caret) = window_query_around_caret(&st.query, st.cursor_pos, 48);
+        assert!(windowed.chars().count() <= 48);
+        assert!(windowed.starts_with('\u{2026}'));
+        assert!(windowed.ends_with('\u{2026}'));
+        assert!(caret <= windowed.chars().count());
+
+        let tree = build_search_tree(&cfg, &st);
+        let layout = compute_layout(&tree, SEARCH_CANVAS_W_PT, SEARCH_CANVAS_H_PT);
+
+        // Header close button and row reveal buttons remain strictly inside panel bounds.
+        let panel_right = SEARCH_CANVAS_PAD_PT + SEARCH_PANEL_W_PT;
+        for id in ["search-clear", "search-refresh", "search-close", "reveal:0"] {
+            let hr = layout
+                .hit_regions
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                hr.rect.x + hr.rect.w <= panel_right + 0.5,
+                "{id} overflowed panel right edge"
+            );
+        }
+
+        // Outer shadow-padded region collapses to a single hull.
+        let regions = crate::bar_view::compute_window_region_rects(
+            &layout,
+            0.0,
+            SEARCH_CANVAS_W_PT,
+            SEARCH_CANVAS_H_PT,
+        );
+        assert_eq!(regions.len(), 1, "expected single collapsed region hull");
+
+        // Metrics text reports "top N of M" when total_matches > results.len().
+        assert!(layout.commands.iter().any(|c| match c {
+            DrawCmd::Text { text, .. } => text.contains("top 10 of 500"),
+            _ => false,
+        }));
     }
 }
