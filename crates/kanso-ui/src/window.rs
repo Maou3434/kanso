@@ -14,28 +14,31 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId, INFINITE, ReleaseMutex,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IsIconic,
-    LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx,
-    TranslateMessage, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    ASFW_ANY, AdjustWindowRectEx, AllowSetForegroundWindow, AppendMenuW, BringWindowToTop,
+    CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICON_BIG, ICON_SMALL,
+    ICONINFO, IDC_ARROW, IsHungAppWindow, IsIconic, LoadCursorW, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SwitchToThisWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenuEx, TranslateMessage, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
+    WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENDSESSION, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP,
     WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -201,10 +204,49 @@ struct WindowShared {
     taskbar_created_msg: u32,
     quit_on_destroy: bool,
     focusable: bool,
+    suppress_focus_lost: bool,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
     releasing_capture: bool,
     events: Vec<OverlayEvent>,
+}
+
+/// Reliably brings a focusable popup HWND to the foreground even when Windows' foreground
+/// activation lock blocks a bare `SetForegroundWindow` call (e.g. triggered via global hotkey).
+///
+/// Safety invariants:
+/// - Caller must NOT hold any `RefCell` borrow across this call because Win32 focus/activation
+///   calls can synchronously re-enter `wnd_proc`.
+/// - Never attaches input queues to a hung foreground window (`IsHungAppWindow`).
+/// - Always detaches `AttachThreadInput` before returning.
+unsafe fn force_foreground_window(hwnd: HWND) {
+    // SAFETY: Caller supplies a live popup HWND owned by the current UI thread and holds no
+    // `RefCell` borrow across re-entrant activation messages.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            let _ = SetFocus(Some(hwnd));
+            return;
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let our_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() && !IsHungAppWindow(fg).as_bool() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != our_tid && AttachThreadInput(our_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(our_tid, fg_tid, false);
+        }
+    }
 }
 
 type PxRect = (i32, i32, i32, i32);
@@ -382,6 +424,7 @@ impl OverlayWindow {
                 taskbar_created_msg,
                 quit_on_destroy: primary,
                 focusable,
+                suppress_focus_lost: false,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
                 releasing_capture: false,
@@ -397,7 +440,7 @@ impl OverlayWindow {
             let _ = SetWindowDisplayAffinity(hwnd, affinity);
             if focusable {
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
+                force_foreground_window(hwnd);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -579,11 +622,25 @@ impl OverlayWindow {
 
     /// Shows and focuses this popup window (used by focusable interactive overlays).
     pub fn focus(&self) {
-        // SAFETY: Showing and focusing our own popup HWND.
+        // SAFETY: Showing and focusing our own popup HWND with no `RefCell` borrow held.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
+            force_foreground_window(self.hwnd);
         }
+    }
+
+    /// Suppresses or re-enables emission of [`OverlayEvent::FocusLost`] during intentional
+    /// self-initiated hide/capture/re-focus sequences (e.g. `SearchHost::reposition`).
+    pub fn set_suppress_focus_lost(&self, suppress: bool) {
+        self.shared().borrow_mut().suppress_focus_lost = suppress;
+    }
+
+    /// Removes any already-queued [`OverlayEvent::FocusLost`] events without dropping other input.
+    pub fn clear_pending_focus_lost(&self) {
+        self.shared()
+            .borrow_mut()
+            .events
+            .retain(|e| !matches!(e, OverlayEvent::FocusLost));
     }
 
     /// Shows or hides the overlay window without activating it (used for auto-hide collapse
@@ -1139,15 +1196,22 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                if shared.borrow().focusable {
-                    shared.borrow_mut().events.push(OverlayEvent::FocusLost);
+                let mut st = shared.borrow_mut();
+                if st.focusable && !st.suppress_focus_lost {
+                    st.events.push(OverlayEvent::FocusLost);
                 }
+                drop(st);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_ACTIVATE => {
-                if shared.borrow().focusable && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    shared.borrow_mut().events.push(OverlayEvent::FocusLost);
+                let mut st = shared.borrow_mut();
+                if st.focusable
+                    && !st.suppress_focus_lost
+                    && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
+                {
+                    st.events.push(OverlayEvent::FocusLost);
                 }
+                drop(st);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONUP => {
@@ -2293,5 +2357,55 @@ mod tests {
                 "dropping interactive popup must not post WM_QUIT"
             );
         }
+    }
+
+    #[test]
+    fn suppress_focus_lost_guards_killfocus_and_deactivate_and_restores_cleanly() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let popup = OverlayWindow::new_interactive_popup(
+            "Kanso Suppress Focus Test",
+            -32_000,
+            -32_000,
+            320,
+            240,
+            1.0,
+            true,
+        )
+        .expect("create interactive popup");
+        let _ = popup.take_events();
+
+        popup.set_suppress_focus_lost(true);
+        // SAFETY: Sending synthetic deactivation/focus messages to our own test popup HWND.
+        unsafe {
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(popup.hwnd(), WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(
+            !popup
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, OverlayEvent::FocusLost)),
+            "FocusLost must be suppressed while suppress_focus_lost is true"
+        );
+
+        popup.focus();
+        popup.set_suppress_focus_lost(false);
+        popup.clear_pending_focus_lost();
+        // SAFETY: Confirming FocusLost fires again once suppression is lifted.
+        unsafe {
+            let _ = SendMessageW(popup.hwnd(), WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(
+            popup
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, OverlayEvent::FocusLost)),
+            "FocusLost must resume after suppress_focus_lost(false)"
+        );
     }
 }

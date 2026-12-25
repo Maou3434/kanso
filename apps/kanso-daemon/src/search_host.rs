@@ -252,6 +252,7 @@ impl SearchHost {
         let scale = monitor.scale.max(1.0);
         let (x_px, y_px, w_px, h_px) = Self::compute_bounds_px(monitor);
         if !cfg.hide_in_screenshots {
+            self.window.set_suppress_focus_lost(true);
             self.window.set_visible(false);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -274,6 +275,8 @@ impl SearchHost {
         let _ = self.renderer.resize(w_px as u32, h_px as u32, scale);
         if !cfg.hide_in_screenshots {
             self.window.focus();
+            self.window.clear_pending_focus_lost();
+            self.window.set_suppress_focus_lost(false);
         }
         self.scale = scale;
         let _ = self.scale;
@@ -1215,6 +1218,32 @@ mod tests {
         assert!(!host.dirty);
         assert!(!host.last_layout.interactive_rects.is_empty());
         drop(host);
+    }
+
+    #[test]
+    fn search_host_reposition_without_capture_exclusion_does_not_emit_focus_lost() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        cfg.hide_in_screenshots = false;
+        let offscreen_mon = MonitorGeometry {
+            left_px: -32_000,
+            top_px: -32_000,
+            width_pt: 1280.0,
+            height_pt: 720.0,
+            scale: 1.0,
+            width_px: 1280,
+            height_px: 720,
+        };
+        let mut host = SearchHost::open(&cfg, offscreen_mon, QuickSearchStatus::Warming)
+            .expect("open SearchHost");
+        let _ = host.window.take_events();
+        host.reposition(&cfg, offscreen_mon);
+        let events = host.window.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, kanso_ui::window::OverlayEvent::FocusLost)),
+            "reposition must suppress FocusLost when hide_in_screenshots is false, got {events:?}"
+        );
     }
 
     #[test]
