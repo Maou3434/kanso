@@ -26,6 +26,7 @@ fn mk_win(hwnd: isize, title: &str, stem: &str, focused: bool, minimized: bool) 
         title: title.to_owned(),
         exe_path: format!("C:\\Apps\\{stem}.exe"),
         exe_stem: stem.to_owned(),
+        app_id: None,
         is_focused: focused,
         is_minimized: minimized,
     }
@@ -214,21 +215,25 @@ fn merge_taskbar_entries_edge_cases() {
             name: "File Explorer".to_owned(),
             lnk_path: "C:\\Pins\\File Explorer.lnk".to_owned(),
             target_exe_stem: None,
+            app_id: None,
         },
         PinnedShortcut {
             name: "Windows Terminal".to_owned(),
             lnk_path: "C:\\Pins\\Terminal.lnk".to_owned(),
             target_exe_stem: None,
+            app_id: None,
         },
         PinnedShortcut {
             name: "Custom App".to_owned(),
             lnk_path: "C:\\Pins\\Custom1.lnk".to_owned(),
             target_exe_stem: Some("custom1".to_owned()),
+            app_id: None,
         },
         PinnedShortcut {
             name: "Custom App".to_owned(),
             lnk_path: "C:\\Pins\\Custom2.lnk".to_owned(),
             target_exe_stem: Some("custom2".to_owned()),
+            app_id: None,
         },
     ];
 
@@ -242,6 +247,7 @@ fn merge_taskbar_entries_edge_cases() {
             title: "Nameless Tool".to_owned(),
             exe_path: String::new(),
             exe_stem: String::new(),
+            app_id: None,
             is_focused: false,
             is_minimized: false,
         },
@@ -438,6 +444,7 @@ fn issue66_merge_taskbar_entries_is_invariant_to_z_order_and_cycles_all_windows(
         name: "Notepad".to_owned(),
         lnk_path: "C:\\Pins\\Notepad.lnk".to_owned(),
         target_exe_stem: Some("notepad".to_owned()),
+        app_id: None,
     }];
 
     // 1. All 6 permutations of 3 windows yield identical ordered `windows` vecs for both

@@ -1953,6 +1953,7 @@ mod tests {
                     title: "Old Window".to_owned(),
                     exe_path: "C:\\Code.exe".to_owned(),
                     exe_stem: "code".to_owned(),
+                    app_id: None,
                     is_focused: false,
                     is_minimized: false,
                 },
@@ -1962,6 +1963,7 @@ mod tests {
                     title: "Active Window".to_owned(),
                     exe_path: "C:\\Code.exe".to_owned(),
                     exe_stem: "code".to_owned(),
+                    app_id: None,
                     is_focused: true,
                     is_minimized: false,
                 },
@@ -2413,6 +2415,7 @@ mod tests {
                 title: "PowerShell".to_owned(),
                 exe_path: "C:\\pwsh.exe".to_owned(),
                 exe_stem: "pwsh".to_owned(),
+                app_id: None,
                 is_focused,
                 is_minimized,
             };

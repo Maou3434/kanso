@@ -8,23 +8,27 @@ use std::path::Path;
 pub const ICON_EXPORT_SIZE: u32 = 64;
 
 /// A live top-level desktop window eligible to appear in the Windows taskbar.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopWindow {
     pub hwnd: isize,
     pub pid: u32,
     pub title: String,
     pub exe_path: String,
     pub exe_stem: String,
+    /// Optional Windows `AppUserModelID` (`PKEY_AppUserModel_ID`) queried from the window property store.
+    pub app_id: Option<String>,
     pub is_focused: bool,
     pub is_minimized: bool,
 }
 
 /// A pinned Windows 11 taskbar shortcut discovered from the user's Quick Launch folder.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinnedShortcut {
     pub name: String,
     pub lnk_path: String,
     pub target_exe_stem: Option<String>,
+    /// Optional Windows `AppUserModelID` (`PKEY_AppUserModel_ID`) read from the `.lnk` property store.
+    pub app_id: Option<String>,
 }
 
 /// Premultiplied-alpha-aware area/box downsample from `src_w × src_h` straight RGBA to `dst_w × dst_h`.
@@ -103,11 +107,56 @@ pub fn downsample_rgba_box(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h
     dst
 }
 
-/// Extracts the lowercase `.exe` file stem (e.g. `"zen"`, `"explorer"`) referenced inside
+/// Returns `true` when `stem` looks like a Windows 8.3 DOS short filename alias
+/// (e.g. `"antigr~1"`, `"progra~1"`, `"notepa~12"`).
+#[must_use]
+pub fn is_dos_short_stem(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if let Some((_, tail)) = trimmed.rsplit_once('~') {
+        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && trimmed.len() <= 8
+    } else {
+        false
+    }
+}
+
+fn is_stub_exe_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "rundll32" | "cmd" | "conhost" | "unins000" | "uninstall" | "update" | "squirrel"
+    )
+}
+
+/// Extracts a launched executable stem from Squirrel/Electron-style `--processStart <app.exe>` arguments.
+#[must_use]
+pub fn extract_process_start_stem(args: &str) -> Option<String> {
+    let lower = args.to_ascii_lowercase();
+    let idx = lower.find("--processstart")?;
+    let rest = args[idx + "--processstart".len()..].trim_start_matches([' ', '\t', '=']);
+    let token = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or_default().trim()
+    } else {
+        rest.split([' ', '\t']).next().unwrap_or_default().trim()
+    };
+    take_exe_stem(token)
+}
+
+/// Extracts the lowercase `.exe` file stem (e.g. `"zen"`, `"antigravity ide"`) referenced inside
 /// raw `.lnk` binary bytes by scanning both ASCII and UTF-16LE paths.
+///
+/// Skips DOS 8.3 short aliases (e.g. `ANTIGR~1.EXE`) and launcher stubs (`Update.exe`, `cmd.exe`)
+/// whenever a full long executable stem is present anywhere in the `.lnk` payload.
 #[must_use]
 pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
+
+    let push_candidate = |s: &str, out: &mut Vec<String>| {
+        if let Some(ps) = extract_process_start_stem(s) {
+            out.push(ps);
+        }
+        if let Some(stem) = take_exe_stem(s) {
+            out.push(stem);
+        }
+    };
 
     // 1. Scan ASCII substrings ending with ".exe"
     let mut cur = String::new();
@@ -115,15 +164,11 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
         if (0x20..=0x7E).contains(&b) {
             cur.push(b as char);
         } else if !cur.is_empty() {
-            if let Some(stem) = take_exe_stem(&cur) {
-                candidates.push(stem);
-            }
+            push_candidate(&cur, &mut candidates);
             cur.clear();
         }
     }
-    if let Some(stem) = take_exe_stem(&cur) {
-        candidates.push(stem);
-    }
+    push_candidate(&cur, &mut candidates);
 
     // 2. Scan UTF-16LE sequences (both 2-byte alignments)
     for offset in [0usize, 1usize] {
@@ -141,42 +186,64 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
                 // Shortest valid `*.exe` path is 5 characters (e.g. `a.exe`).
                 if units.len() >= 5 {
                     let s = String::from_utf16_lossy(&units);
-                    if let Some(stem) = take_exe_stem(&s) {
-                        candidates.push(stem);
-                    }
+                    push_candidate(&s, &mut candidates);
                 }
                 units.clear();
             }
         }
         if units.len() >= 5 {
             let s = String::from_utf16_lossy(&units);
-            if let Some(stem) = take_exe_stem(&s) {
-                candidates.push(stem);
-            }
+            push_candidate(&s, &mut candidates);
         }
     }
 
+    // Priority 1: Non-stub AND non-DOS-8.3-short long executable name (fixes `ANTIGR~1.EXE`).
     candidates
         .iter()
-        .find(|s| {
-            !matches!(
-                s.as_str(),
-                "rundll32" | "cmd" | "conhost" | "unins000" | "uninstall"
-            )
-        })
+        .find(|s| !is_stub_exe_stem(s.as_str()) && !is_dos_short_stem(s.as_str()))
         .cloned()
+        // Priority 2: Non-stub DOS 8.3 short stem (only if no long name exists anywhere).
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|s| !is_stub_exe_stem(s.as_str()))
+                .cloned()
+        })
+        // Priority 3: First candidate (even if stub).
         .or_else(|| candidates.into_iter().next())
 }
 
 fn take_exe_stem(raw: &str) -> Option<String> {
     let lower = raw.to_lowercase();
-    let idx = lower.rfind(".exe")?;
-    let before = &lower[..idx + 4];
-    let file_part = before.rsplit(['\\', '/']).next().unwrap_or(before);
+    let mut search_from = 0usize;
+    let exe_end = loop {
+        let rel = lower[search_from..].find(".exe")?;
+        let end = search_from + rel + 4;
+        // Require a real extension boundary so strings like `foo.exe_helper.exe` or
+        // `C:\App\foo.exe --arg bar.exe` resolve cleanly to `foo`.
+        let next_ch = lower[end..].chars().next();
+        let is_boundary = match next_ch {
+            None => true,
+            Some(c) => c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '\0'),
+        };
+        if is_boundary {
+            break end;
+        }
+        search_from += rel + 4;
+    };
+    let before = &lower[..exe_end];
+    // Strip any leading switch/description prefix before a drive letter or relative path if present.
+    let path_slice = if let Some(drv) = before.find(":\\") {
+        if drv >= 1 { &before[drv - 1..] } else { before }
+    } else {
+        before
+    };
+    let file_part = path_slice.rsplit(['\\', '/']).next().unwrap_or(path_slice);
     let stem = Path::new(file_part)
         .file_stem()?
         .to_str()?
         .trim()
+        .trim_matches('"')
         .to_lowercase();
     if stem.is_empty() || stem.chars().count() > 64 {
         None
@@ -265,22 +332,45 @@ pub fn discover_pinned_shortcuts() -> Vec<PinnedShortcut> {
             if name.is_empty() {
                 return None;
             }
-            // Cap `.lnk` shortcut reads to 1 MiB to guard against hostile/oversized files.
-            const MAX_LNK_BYTES: u64 = 1024 * 1024;
-            let bytes = std::fs::File::open(&path)
-                .ok()
-                .and_then(|f| {
-                    use std::io::Read;
-                    let mut buf = Vec::new();
-                    f.take(MAX_LNK_BYTES).read_to_end(&mut buf).ok()?;
-                    Some(buf)
-                })
-                .unwrap_or_default();
-            let target_exe_stem = extract_exe_stem_from_lnk_bytes(&bytes);
+            let lnk_path = path.to_string_lossy().into_owned();
+            #[cfg(target_os = "windows")]
+            let (com_target, com_args, com_app_id) = win_imp::resolve_lnk_metadata(&lnk_path);
+            #[cfg(not(target_os = "windows"))]
+            let (com_target, com_args, com_app_id): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = (None, None, None);
+
+            let com_stem = com_target.as_deref().and_then(|t| {
+                let s = take_exe_stem(t)?;
+                if is_stub_exe_stem(&s) || is_dos_short_stem(&s) {
+                    com_args.as_deref().and_then(extract_process_start_stem)
+                } else {
+                    Some(s)
+                }
+            });
+
+            let target_exe_stem = com_stem.or_else(|| {
+                // Cap `.lnk` shortcut reads to 1 MiB to guard against hostile/oversized files.
+                const MAX_LNK_BYTES: u64 = 1024 * 1024;
+                let bytes = std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|f| {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        f.take(MAX_LNK_BYTES).read_to_end(&mut buf).ok()?;
+                        Some(buf)
+                    })
+                    .unwrap_or_default();
+                extract_exe_stem_from_lnk_bytes(&bytes)
+            });
+
             Some(PinnedShortcut {
                 name,
-                lnk_path: path.to_string_lossy().into_owned(),
+                lnk_path,
                 target_exe_stem,
+                app_id: com_app_id,
             })
         })
         .collect();
@@ -351,6 +441,117 @@ mod win_imp {
     use windows_sys::core::GUID;
 
     const EXTRACT_SRC_SIZE: i32 = 128;
+
+    const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY =
+        windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3),
+            pid: 5,
+        };
+
+    fn read_app_id_from_store(
+        store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+    ) -> Option<String> {
+        use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+        use windows::Win32::System::Variant::VT_LPWSTR;
+        // SAFETY: `store` is a valid COM `IPropertyStore`; `pv` is cleared deterministically via
+        // `PropVariantClear` before returning.
+        unsafe {
+            let mut pv = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+            let result = if pv.Anonymous.Anonymous.vt == VT_LPWSTR {
+                let pwsz = pv.Anonymous.Anonymous.Anonymous.pwszVal;
+                if !pwsz.is_null() {
+                    let s = pwsz.to_string().ok()?;
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = PropVariantClear(&mut pv);
+            result
+        }
+    }
+
+    /// Queries a live window's `PKEY_AppUserModel_ID` from its shell property store (registry-free).
+    fn query_window_app_id(hwnd: HWND) -> Option<String> {
+        use windows::Win32::UI::Shell::PropertiesSystem::{
+            IPropertyStore, SHGetPropertyStoreForWindow,
+        };
+        let win_hwnd = windows::Win32::Foundation::HWND(hwnd);
+        // SAFETY: Read-only property store query on a live enumerated top-level HWND.
+        let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(win_hwnd).ok()? };
+        read_app_id_from_store(&store)
+    }
+
+    /// Resolves a `.lnk` file's target path, arguments, and `AppUserModelID` via COM `IShellLinkW`.
+    pub(super) fn resolve_lnk_metadata(
+        lnk_path: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+
+        let wide_path: Vec<u16> = lnk_path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Read-only COM instantiation and loading of an existing `.lnk` shortcut file.
+        let link: IShellLinkW =
+            match unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) } {
+                Ok(l) => l,
+                Err(_) => return (None, None, None),
+            };
+        let persist: IPersistFile = match link.cast() {
+            Ok(p) => p,
+            Err(_) => return (None, None, None),
+        };
+        // SAFETY: `wide_path` is null-terminated UTF-16 and opened read-only (`STGM_READ`).
+        if unsafe { persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ) }.is_err() {
+            return (None, None, None);
+        }
+
+        let mut path_buf = [0u16; 1024];
+        let target = unsafe {
+            if link
+                .GetPath(&mut path_buf, null_mut(), SLGP_RAWPATH.0 as u32)
+                .is_ok()
+            {
+                let end = path_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(path_buf.len());
+                let s = String::from_utf16_lossy(&path_buf[..end]);
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            } else {
+                None
+            }
+        };
+
+        let mut args_buf = [0u16; 1024];
+        let args = unsafe {
+            if link.GetArguments(&mut args_buf).is_ok() {
+                let end = args_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(args_buf.len());
+                let s = String::from_utf16_lossy(&args_buf[..end]);
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            } else {
+                None
+            }
+        };
+
+        let app_id = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| read_app_id_from_store(&store));
+
+        (target, args, app_id)
+    }
 
     pub fn init_com_apartment() {
         // SAFETY: One-time COM apartment init on the calling thread for `SHCreateItemFromParsingName` / `SHGetFileInfoW`.
@@ -530,6 +731,7 @@ mod win_imp {
         if crate::shell::is_shell_flyout_exe_stem(&exe_stem) {
             return 1;
         }
+        let app_id = query_window_app_id(hwnd);
 
         // SAFETY: Standard Win32 state query.
         let is_minimized = unsafe { IsIconic(hwnd) != 0 };
@@ -539,6 +741,7 @@ mod win_imp {
             title,
             exe_path,
             exe_stem,
+            app_id,
             is_focused: hwnd == state.foreground,
             is_minimized,
         });
@@ -1074,6 +1277,55 @@ mod tests {
         assert_eq!(
             extract_exe_stem_from_lnk_bytes(&unicode_lnk).as_deref(),
             Some("übertool")
+        );
+    }
+
+    #[test]
+    fn skips_dos_83_short_stem_and_prefers_first_exe_boundary() {
+        // Real-world Antigravity IDE.lnk layout: ASCII 8.3 short alias appears BEFORE long path!
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"hdr\0ANTIGR~1.EXE\0");
+        payload.extend_from_slice(
+            b"C:\\Users\\Demo\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe\0",
+        );
+        for u in "Antigravity IDE.exe".encode_utf16() {
+            payload.extend_from_slice(&u.to_le_bytes());
+        }
+        payload.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            extract_exe_stem_from_lnk_bytes(&payload).as_deref(),
+            Some("antigravity ide")
+        );
+
+        assert!(is_dos_short_stem("antigr~1"));
+        assert!(is_dos_short_stem("progra~2"));
+        assert!(!is_dos_short_stem("my~app"));
+        assert!(!is_dos_short_stem("antigravity ide"));
+
+        // First .exe boundary beats trailing CLI argument .exe.
+        assert_eq!(
+            take_exe_stem(r"C:\App\foo.exe --helper bar.exe").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            extract_process_start_stem("--processStart Discord.exe").as_deref(),
+            Some("discord")
+        );
+        assert_eq!(
+            extract_process_start_stem("--processStart \"My App.exe\"").as_deref(),
+            Some("my app")
+        );
+
+        // Squirrel Update.exe stub falls back to real app stem when present in bytes.
+        let mut discord = Vec::new();
+        discord.extend_from_slice(b"C:\\Users\\Demo\\AppData\\Local\\Discord\\Update.exe\0");
+        for u in "--processStart Discord.exe".encode_utf16() {
+            discord.extend_from_slice(&u.to_le_bytes());
+        }
+        discord.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            extract_exe_stem_from_lnk_bytes(&discord).as_deref(),
+            Some("discord")
         );
     }
 

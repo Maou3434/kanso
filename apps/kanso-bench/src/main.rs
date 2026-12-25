@@ -688,6 +688,7 @@ fn main() {
             name: format!("PinnedApp{i}"),
             lnk_path: format!("C:\\Pins\\app_{i}.lnk"),
             target_exe_stem: Some(format!("app_{i}")),
+            app_id: None,
         })
         .collect();
     let bench_wins: Vec<DesktopWindow> = (0..50)
@@ -697,6 +698,7 @@ fn main() {
             title: format!("Window {i}"),
             exe_path: format!("C:\\Apps\\app_{}.exe", i % 30),
             exe_stem: format!("app_{}", i % 30),
+            app_id: None,
             is_focused: i == 0,
             is_minimized: i % 4 == 0,
         })

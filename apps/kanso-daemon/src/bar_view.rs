@@ -1295,6 +1295,7 @@ mod tests {
                 title: format!("Project File {i}"),
                 exe_path: "C:\\Apps\\editor.exe".to_owned(),
                 exe_stem: "editor".to_owned(),
+                app_id: None,
                 is_focused: i == 0,
                 is_minimized: i % 2 == 1,
             })

@@ -1111,6 +1111,7 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
             title: title.to_owned(),
             exe_path: String::new(),
             exe_stem: stem.to_owned(),
+            app_id: None,
             is_focused: focused,
             is_minimized: minimized,
         };
@@ -1194,11 +1195,13 @@ mod tests {
                 name: "File Explorer".into(),
                 lnk_path: "Explorer.lnk".into(),
                 target_exe_stem: Some("explorer".into()),
+                app_id: None,
             },
             PinnedShortcut {
                 name: "Terminal".into(),
                 lnk_path: "Terminal.lnk".into(),
                 target_exe_stem: Some("wt".into()),
+                app_id: None,
             },
         ];
         let windows = vec![
@@ -1208,6 +1211,7 @@ mod tests {
                 title: "Documents".into(),
                 exe_path: "C:\\Windows\\explorer.exe".into(),
                 exe_stem: "explorer".into(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
@@ -1217,6 +1221,7 @@ mod tests {
                 title: "Zen Browser".into(),
                 exe_path: "C:\\Program Files\\Zen\\zen.exe".into(),
                 exe_stem: "zen".into(),
+                app_id: None,
                 is_focused: true,
                 is_minimized: false,
             },
@@ -1616,6 +1621,7 @@ mod tests {
             title: "Kanso Studio".into(),
             exe_path: "C:\\Program Files\\Kanso\\kanso-daemon.exe".into(),
             exe_stem: "kanso-daemon".into(),
+            app_id: None,
             is_focused: false,
             is_minimized: false,
         }];
@@ -1652,6 +1658,7 @@ mod tests {
             name: "Obsidian".to_owned(),
             lnk_path: "C:\\Obsidian.lnk".to_owned(),
             target_exe_stem: Some("Obsidian".to_owned()),
+            app_id: None,
         };
         let obs_win = DesktopWindow {
             hwnd: 1,
@@ -1659,6 +1666,7 @@ mod tests {
             title: "OBS Studio".to_owned(),
             exe_path: "C:\\obs.exe".to_owned(),
             exe_stem: "obs".to_owned(),
+            app_id: None,
             is_focused: false,
             is_minimized: false,
         };
@@ -1668,6 +1676,7 @@ mod tests {
             name: "Google Chrome".to_owned(),
             lnk_path: "C:\\Chrome.lnk".to_owned(),
             target_exe_stem: None,
+            app_id: None,
         };
         let go_win = DesktopWindow {
             hwnd: 2,
@@ -1675,6 +1684,7 @@ mod tests {
             title: "Go Tool".to_owned(),
             exe_path: "C:\\go.exe".to_owned(),
             exe_stem: "go".to_owned(),
+            app_id: None,
             is_focused: false,
             is_minimized: false,
         };
@@ -1687,6 +1697,7 @@ mod tests {
             title: "Vault - Obsidian".to_owned(),
             exe_path: "C:\\Obsidian.exe".to_owned(),
             exe_stem: "obsidian".to_owned(),
+            app_id: None,
             is_focused: false,
             is_minimized: false,
         };
@@ -1802,6 +1813,7 @@ mod tests {
             name: "Browser".to_owned(),
             lnk_path: "C:\\Users\\Alice\\Desktop\\PrivateBrowser.lnk".to_owned(),
             target_exe_stem: Some("browser".to_owned()),
+            app_id: None,
         }];
         let wins = vec![DesktopWindow {
             hwnd: 42,
@@ -1809,6 +1821,7 @@ mod tests {
             title: "TOP_SECRET_BANK_STATEMENT.pdf - Browser".to_owned(),
             exe_path: "C:\\Users\\Alice\\Apps\\browser.exe".to_owned(),
             exe_stem: "browser".to_owned(),
+            app_id: None,
             is_focused: true,
             is_minimized: false,
         }];
@@ -1836,6 +1849,7 @@ mod tests {
                 title: "Window A".to_owned(),
                 exe_path: "C:\\Apps\\Antigravity.exe".to_owned(),
                 exe_stem: "Antigravity".to_owned(),
+                app_id: None,
                 is_focused: true,
                 is_minimized: false,
             },
@@ -1845,6 +1859,7 @@ mod tests {
                 title: "Window B".to_owned(),
                 exe_path: "C:\\Apps\\antigravity.exe".to_owned(),
                 exe_stem: "antigravity".to_owned(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
@@ -1854,6 +1869,7 @@ mod tests {
                 title: "Window C".to_owned(),
                 exe_path: "C:\\Apps\\Antigravity.exe".to_owned(),
                 exe_stem: " ANTIGRAVITY.EXE ".to_owned(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: true,
             },
@@ -1870,6 +1886,7 @@ mod tests {
             name: "Antigravity".to_owned(),
             lnk_path: "C:\\Pins\\Antigravity.lnk".to_owned(),
             target_exe_stem: Some("Update".to_owned()),
+            app_id: None,
         }];
         let pinned_merged = merge_taskbar_entries(&stub_pin, &mixed_case, true);
         assert_eq!(pinned_merged.len(), 1);
@@ -1884,6 +1901,7 @@ mod tests {
                 title: "First".to_owned(),
                 exe_path: "C:\\Apps\\MyTool.exe".to_owned(),
                 exe_stem: String::new(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
@@ -1893,6 +1911,7 @@ mod tests {
                 title: "Second".to_owned(),
                 exe_path: "C:\\Apps\\mytool.exe".to_owned(),
                 exe_stem: String::new(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
@@ -1902,6 +1921,7 @@ mod tests {
                 title: "Protected A".to_owned(),
                 exe_path: String::new(),
                 exe_stem: String::new(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
@@ -1911,6 +1931,7 @@ mod tests {
                 title: "Protected B".to_owned(),
                 exe_path: String::new(),
                 exe_stem: String::new(),
+                app_id: None,
                 is_focused: false,
                 is_minimized: false,
             },
