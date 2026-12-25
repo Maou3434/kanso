@@ -125,7 +125,7 @@ cargo build --workspace
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets
 ```
 
-(On CI and machines with Clippy installed, `scripts/verify.ps1` also runs `cargo clippy --workspace --all-targets`.)
+(CI and `scripts/verify.ps1` also enforce `cargo clippy --workspace --all-targets -- -D warnings` as a required merge gate covering `correctness`, `suspicious`, and `perf` lints; `style` and `complexity` are explicitly allowed in `[workspace.lints.clippy]`.)
 
 ### Testing Requirements for Future Features
 

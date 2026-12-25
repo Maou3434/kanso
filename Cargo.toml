@@ -71,3 +71,10 @@ strip = "symbols"
 warnings = { level = "deny", priority = -1 }
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Required CI gate denies all correctness, suspicious, and perf lints (plus all rustc
+# warnings). Style/complexity churn (e.g., too_many_arguments at clippy.toml threshold 5
+# and Rust 1.88+ as_chunks/collapsible_if) is explicitly allowed so Clippy stays zero-noise.
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }

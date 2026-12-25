@@ -65,7 +65,6 @@ fn indexer_soa_ram_and_snapshot_storage_stay_within_budget() {
 
     let view = MmapSnapshotView::open(&snap).expect("MmapSnapshotView::open");
     assert_eq!(view.entry_count, 25_000);
-    drop(view);
 }
 
 #[test]

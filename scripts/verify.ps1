@@ -59,7 +59,7 @@ try {
         $clippyOk = $false
     }
     if ($clippyOk) {
-        cargo clippy --workspace --all-targets
+        cargo clippy --workspace --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         Write-Host "  Info: cargo-clippy is not installed locally; Clippy runs in GitHub Actions CI." -ForegroundColor Yellow

@@ -48,8 +48,8 @@ jobs:
       - name: Workspace Check (warnings denied via workspace.lints)
         run: cargo check --workspace --all-targets
 
-      - name: Workspace Clippy (advisory)
-        run: cargo clippy --workspace --all-targets
+      - name: Workspace Clippy (required)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Workspace Tests & Coverage Gate (cargo-llvm-cov)
         shell: pwsh

@@ -19,7 +19,7 @@ This guide defines the mandatory standards for both human contributors and AI co
   powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
   ```
   This configures repo-local `core.hooksPath = .githooks`, activating:
-  - `.githooks/pre-commit`: runs `check-registry-guard.ps1`, `check-architecture-guard.ps1`, and `RUSTFLAGS="-D warnings" cargo check --workspace --all-targets`.
+  - `.githooks/pre-commit`: runs `check-registry-guard.ps1`, `check-architecture-guard.ps1`, and `cargo check --workspace --all-targets` (warnings denied via `[workspace.lints.rust]`).
   - `.githooks/commit-msg`: enforces Conventional Commits (`<= 72` chars, lowercase summary, no trailing period).
 
 ---
@@ -62,7 +62,8 @@ Never introduce circular dependencies or leak `unsafe`, `windows_sys`, or `windo
    - Shell mutations (`ShowWindow`, `SPI_SETWORKAREA` + `SPIF_SENDCHANGE`) must remain strictly in memory and restore cleanly on exit/panic/Ctrl+C.
    - User-space state belongs under `%LOCALAPPDATA%\Kanso\` (e.g. `taskbar_order.txt`, `file_index.bin`).
 2. **Workspace Compiler Lints & Safety Comments**:
-   - `unsafe_op_in_unsafe_fn = "deny"` and `unused_must_use = "deny"` are enabled workspace-wide in `Cargo.toml`.
+   - `unsafe_op_in_unsafe_fn = "deny"`, `unused_must_use = "deny"`, and `warnings = { level = "deny", priority = -1 }` are enabled workspace-wide in `Cargo.toml`.
+   - `cargo clippy --workspace --all-targets -- -D warnings` is a **required** CI merge gate enforcing all `correctness`, `suspicious`, and `perf` lints (`style` and `complexity` are explicitly allowed in `[workspace.lints.clippy]`).
    - Every new or modified `unsafe` block MUST carry a concise `// SAFETY:` comment explaining why the invariants hold.
 3. **Runtime & Win32 Invariants** (detailed in [AGENTS.md](AGENTS.md)):
    - Initialize Per-Monitor V2 DPI awareness (`init_dpi_awareness()`) before monitor/cursor queries.

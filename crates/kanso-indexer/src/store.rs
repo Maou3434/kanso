@@ -1123,11 +1123,14 @@ impl FileIndex {
                     return Err(e);
                 }
             };
-            if id_map.contains_key(&rec.file_id) {
-                // Additional NTFS hard link sharing `rec.file_id`: track without overwriting primary.
-                extra_map.entry(rec.file_id).or_default().push(slot);
-            } else {
-                id_map.insert(rec.file_id, slot);
+            match id_map.entry(rec.file_id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(slot);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    // Additional NTFS hard link sharing `rec.file_id`: track without overwriting primary.
+                    extra_map.entry(rec.file_id).or_default().push(slot);
+                }
             }
             inserted_slots.push((slot, rec.parent_id));
         }
@@ -1886,13 +1889,16 @@ impl FileIndex {
                                     meta.mtime_unix_secs,
                                     new_flags,
                                 )?;
-                                if self.mft_to_slot[volume_idx].contains_key(&ev.file_id) {
-                                    self.mft_extra_slots[volume_idx]
-                                        .entry(ev.file_id)
-                                        .or_default()
-                                        .push(new_slot);
-                                } else {
-                                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                                match self.mft_to_slot[volume_idx].entry(ev.file_id) {
+                                    std::collections::hash_map::Entry::Vacant(e) => {
+                                        e.insert(new_slot);
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(_) => {
+                                        self.mft_extra_slots[volume_idx]
+                                            .entry(ev.file_id)
+                                            .or_default()
+                                            .push(new_slot);
+                                    }
                                 }
                                 report.metadata_refreshed += 1;
                             }
@@ -2291,9 +2297,9 @@ impl FileIndex {
                 if live_extra.is_empty() {
                     continue;
                 }
-                if !map.contains_key(&fid) {
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(fid) {
                     let promoted = live_extra.remove(0);
-                    map.insert(fid, promoted);
+                    e.insert(promoted);
                 }
                 if !live_extra.is_empty() {
                     extra_map.insert(fid, live_extra);

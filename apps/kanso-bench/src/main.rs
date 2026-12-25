@@ -794,7 +794,6 @@ fn main() {
     let view = MmapSnapshotView::open(&snap_path).expect("MmapSnapshotView::open");
     assert_eq!(view.entry_count, index.len());
     let open_m = open_t.finish();
-    drop(view);
 
     let hydrate_t = ResourceTimer::start();
     let hydrated = load_snapshot_mmap(&snap_path).expect("load_snapshot_mmap");

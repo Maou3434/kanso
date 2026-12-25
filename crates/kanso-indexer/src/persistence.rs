@@ -908,7 +908,6 @@ mod tests {
         assert_eq!(view.entry_count, clean.len());
         assert_eq!(view.volume_count, 1);
         assert_eq!(view.mft_mapping_count, 4); // root + 3 entries
-        drop(view);
 
         let mut warm = load_snapshot_mmap(&path).expect("hydrate should succeed");
         assert!(warm.has_mft_mappings(0));
@@ -1147,7 +1146,6 @@ mod tests {
         assert_eq!(view.entry_count, 40);
         save_snapshot(&idx2, &path).expect("overwrite while MmapSnapshotView is live must succeed");
         assert_eq!(view.entry_count, 40);
-        drop(view);
 
         let loaded = load_snapshot_checked(&path).expect("load updated snapshot");
         assert_eq!(loaded.len(), 80);

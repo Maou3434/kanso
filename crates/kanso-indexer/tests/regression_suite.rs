@@ -94,7 +94,6 @@ fn end_to_end_crawl_query_sort_and_mmap_roundtrip() {
 
     let view = MmapSnapshotView::open(&snap_path).expect("MmapSnapshotView::open");
     assert_eq!(view.entry_count, index.len());
-    drop(view);
 
     let loaded = load_persisted_index(&snap_path).expect("load_persisted_index");
     assert_eq!(loaded.len(), index.len());

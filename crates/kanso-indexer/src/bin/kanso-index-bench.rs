@@ -271,7 +271,6 @@ fn run_persistence_bench(index: &FileIndex, path: &Path) {
     let view_m = view_t.finish();
     assert_eq!(view.entry_count, index.len());
     print_cpu_mem("snapshot verified open", view_m, None);
-    drop(view);
 
     let load_t = ResourceTimer::start();
     let loaded = load_snapshot_mmap(path).expect("load_snapshot_mmap failed");
