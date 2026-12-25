@@ -997,6 +997,59 @@ pub fn scan_volume_usn_enum(drive_letter: char) -> Result<MftScanResult, MftErro
     }
 }
 
+/// Borrowed record emitted by [`scan_volume_raw_mft_streaming`] (zero per-file heap `String`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MftStreamRecord<'a> {
+    pub file_id: u64,
+    pub parent_id: u64,
+    pub name: &'a str,
+    pub size: u64,
+    pub mtime_unix_secs: u32,
+    pub flags: u16,
+}
+
+/// Metadata returned when [`scan_volume_raw_mft_streaming`] finishes scanning a volume.
+#[derive(Clone, Debug)]
+pub struct MftStreamMeta {
+    pub start_checkpoint: Option<UsnJournalCheckpoint>,
+    pub end_checkpoint: Option<UsnJournalCheckpoint>,
+    pub diagnostics: MftScanDiagnostics,
+}
+
+impl MftStreamMeta {
+    #[must_use]
+    pub fn handoff_checkpoint(&self) -> Option<UsnJournalCheckpoint> {
+        self.start_checkpoint.or(self.end_checkpoint)
+    }
+
+    #[must_use]
+    pub fn journal_invalidated_during_scan(&self) -> bool {
+        match (self.start_checkpoint, self.end_checkpoint) {
+            (Some(start), Some(end)) => {
+                start.journal_id != end.journal_id || start.next_usn < end.first_usn
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Streams raw `$MFT` records (falling back to `FSCTL_ENUM_USN_DATA` if recoverable) into
+/// `on_record` without buffering a 100+ MB `Vec<RawFileRecord>` in RAM.
+pub fn scan_volume_raw_mft_streaming(
+    drive_letter: char,
+    on_record: &mut dyn FnMut(MftStreamRecord<'_>),
+) -> Result<MftStreamMeta, MftError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::scan_volume_raw_mft_streaming(drive_letter, on_record)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (drive_letter, on_record);
+        Err(MftError::UnsupportedPlatform)
+    }
+}
+
 /// Default maximum number of USN journal records returned by a single bounded poll.
 pub const DEFAULT_MAX_USN_POLL_EVENTS: usize = 65_536;
 
@@ -1255,6 +1308,147 @@ mod win_imp {
             }
             Err(raw_err) => Err(raw_err),
         }
+    }
+
+    pub fn scan_volume_raw_mft_streaming(
+        drive_letter: char,
+        on_record: &mut dyn FnMut(MftStreamRecord<'_>),
+    ) -> Result<MftStreamMeta, MftError> {
+        let drive = drive_letter.to_ascii_uppercase();
+        let start_checkpoint = query_usn_journal(drive).ok();
+
+        match run_ntfs_reader_mft_scan_streaming(drive, start_checkpoint, on_record) {
+            Ok(meta) => Ok(meta),
+            Err(raw_err) if raw_err.is_recoverable() => {
+                if matches!(raw_err, MftError::AccessDenied { .. }) {
+                    return Err(raw_err);
+                }
+                let mut fallback = scan_volume_usn_enum(drive)?;
+                for rec in &fallback.records {
+                    on_record(MftStreamRecord {
+                        file_id: rec.file_id,
+                        parent_id: rec.parent_id,
+                        name: &rec.name,
+                        size: rec.size,
+                        mtime_unix_secs: rec.mtime_unix_secs,
+                        flags: rec.flags,
+                    });
+                }
+                fallback.diagnostics.backend = MftScanBackend::RawMftFallbackToUsnEnum;
+                fallback.diagnostics.completeness = ScanCompleteness::Partial;
+                fallback.diagnostics.fallback_reason = Some(raw_err.to_string());
+                fallback.diagnostics.warnings.push(format!(
+                    "raw $MFT scan fell back to FSCTL_ENUM_USN_DATA: {raw_err}"
+                ));
+                Ok(MftStreamMeta {
+                    start_checkpoint: fallback.start_checkpoint,
+                    end_checkpoint: fallback.end_checkpoint,
+                    diagnostics: fallback.diagnostics,
+                })
+            }
+            Err(raw_err) => Err(raw_err),
+        }
+    }
+
+    fn run_ntfs_reader_mft_scan_streaming(
+        drive: char,
+        start_checkpoint: Option<UsnJournalCheckpoint>,
+        on_record: &mut dyn FnMut(MftStreamRecord<'_>),
+    ) -> Result<MftStreamMeta, MftError> {
+        let vol_path = format!(r"\\.\{drive}:");
+        let volume = NtfsVolume::new(&vol_path).map_err(|e| map_ntfs_reader_err(drive, e))?;
+        let record_size = volume.file_record_size();
+        let mut scan = MftScan::new(volume).map_err(|e| map_ntfs_reader_err(drive, e))?;
+
+        let record_count = scan.record_count();
+        let mut chunks_processed = 0u64;
+        let mut skipped_records = 0u64;
+        let mut name_buf = String::with_capacity(64);
+
+        while let Some(chunk) = scan
+            .next_chunk()
+            .map_err(|e| map_ntfs_reader_err(drive, e))?
+        {
+            chunks_processed += 1;
+            for file in chunk.files() {
+                let is_dir = file.is_directory();
+                let file_id = file.number();
+                let std_info = file.standard_information();
+                let std_mtime = std_info
+                    .as_ref()
+                    .map(|si| offset_dt_to_unix_u32(si.modified().unix_timestamp()))
+                    .unwrap_or(0);
+                let std_attrs = std_info.as_ref().map_or(0, |si| si.file_attributes());
+                let size = if is_dir {
+                    0
+                } else {
+                    file.data_streams()
+                        .find(|s| s.name.is_none())
+                        .map_or(0, |s| s.size)
+                };
+                let flags = dos_attrs_to_record_flags(std_attrs, is_dir);
+
+                let mut emitted_any = false;
+                for link in file.hard_links() {
+                    let os = link.to_os_string();
+                    name_buf.clear();
+                    name_buf.push_str(&os.to_string_lossy());
+                    if name_buf.is_empty() {
+                        continue;
+                    }
+                    on_record(MftStreamRecord {
+                        file_id,
+                        parent_id: link.parent_number(),
+                        name: &name_buf,
+                        size,
+                        mtime_unix_secs: std_mtime,
+                        flags,
+                    });
+                    emitted_any = true;
+                }
+                if !emitted_any {
+                    skipped_records += 1;
+                }
+            }
+        }
+
+        let malformed_records = scan.corrupt_records();
+        let end_checkpoint = query_usn_journal(drive).ok();
+        let mut warnings = Vec::new();
+        if malformed_records > 0 {
+            warnings.push(format!(
+                "ntfs-reader skipped {malformed_records} corrupt MFT record(s) during scan"
+            ));
+        }
+        if let (Some(start), Some(end)) = (start_checkpoint, end_checkpoint)
+            && (start.journal_id != end.journal_id || start.next_usn < end.first_usn)
+        {
+            warnings.push(
+                "USN journal wrapped or was recreated while raw $MFT scan was running".to_owned(),
+            );
+        }
+
+        let completeness = if malformed_records == 0 && warnings.is_empty() {
+            ScanCompleteness::Complete
+        } else {
+            ScanCompleteness::Partial
+        };
+
+        Ok(MftStreamMeta {
+            start_checkpoint,
+            end_checkpoint,
+            diagnostics: MftScanDiagnostics {
+                backend: MftScanBackend::RawMftNtfsReader,
+                completeness,
+                records_scanned: record_count,
+                malformed_records,
+                skipped_records,
+                extents_processed: chunks_processed,
+                bytes_processed: record_count.saturating_mul(record_size),
+                fallback_reason: None,
+                warnings,
+            },
+        })
     }
 
     fn run_ntfs_reader_mft_scan(

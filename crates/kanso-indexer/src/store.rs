@@ -10,11 +10,13 @@
 use crate::error::{IndexerError, PathResolveError};
 use crate::signature::compute_signature;
 use kanso_win32::{
-    CrawledTree, MftScanBackend, MftScanResult, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN,
-    RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness,
-    UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
+    CompactCrawledTree, CrawledTree, MftScanBackend, MftScanResult, MftStreamMeta,
+    MftStreamRecord, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,
+    RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent,
+    UsnChangeKind, UsnJournalCheckpoint,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -363,27 +365,157 @@ pub fn extract_extension_lower(lower_name: &str, is_dir: bool) -> &str {
     }
 }
 
+/// Sentinel stored in `sizes_u32` when the entry's full 64-bit size lives in `large_sizes`.
+pub(crate) const LARGE_SIZE_SENTINEL: u32 = u32::MAX;
+
+/// Compact sorted-array + delta-map replacement for `FxHashMap<u64, u32>`.
+///
+/// Stores bulk NTFS `file_id -> slot` mappings at **12 bytes/entry** (vs ~24–32 B/entry for a
+/// power-of-two SwissTable) while preserving O(1) incremental USN mutations in `delta`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MftSlotTable {
+    sorted_fids: Vec<u64>,
+    sorted_slots: Vec<u32>,
+    delta: FxHashMap<u64, Option<u32>>,
+    live_len: usize,
+}
+
+impl MftSlotTable {
+    pub(crate) fn from_sorted_vecs(sorted_fids: Vec<u64>, sorted_slots: Vec<u32>) -> Self {
+        let len = sorted_fids.len();
+        debug_assert_eq!(len, sorted_slots.len());
+        Self {
+            sorted_fids,
+            sorted_slots,
+            delta: FxHashMap::default(),
+            live_len: len,
+        }
+    }
+
+    pub(crate) fn from_pairs(mut pairs: Vec<(u64, u32)>) -> Self {
+        pairs.sort_unstable_by_key(|&(fid, _)| fid);
+        pairs.dedup_by_key(|p| p.0);
+        let mut sorted_fids = Vec::with_capacity(pairs.len());
+        let mut sorted_slots = Vec::with_capacity(pairs.len());
+        for (fid, slot) in pairs {
+            sorted_fids.push(fid);
+            sorted_slots.push(slot);
+        }
+        Self::from_sorted_vecs(sorted_fids, sorted_slots)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, fid: &u64) -> Option<&u32> {
+        if !self.delta.is_empty()
+            && let Some(entry) = self.delta.get(fid)
+        {
+            return entry.as_ref();
+        }
+        self.sorted_fids
+            .binary_search(fid)
+            .ok()
+            .map(|idx| &self.sorted_slots[idx])
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, fid: &u64) -> bool {
+        self.get(fid).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.live_len == 0
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.live_len
+    }
+
+    pub(crate) fn insert(&mut self, fid: u64, slot: u32) -> Option<u32> {
+        let prev = self.get(&fid).copied();
+        if prev.is_none() {
+            self.live_len += 1;
+        }
+        if let Ok(idx) = self.sorted_fids.binary_search(&fid) {
+            self.sorted_slots[idx] = slot;
+            self.delta.remove(&fid);
+        } else {
+            self.delta.insert(fid, Some(slot));
+        }
+        prev
+    }
+
+    pub(crate) fn remove(&mut self, fid: &u64) -> Option<u32> {
+        let prev = self.get(fid).copied()?;
+        self.live_len = self.live_len.saturating_sub(1);
+        if self.sorted_fids.binary_search(fid).is_ok() {
+            self.delta.insert(*fid, None);
+        } else {
+            self.delta.remove(fid);
+        }
+        Some(prev)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        let base = self
+            .sorted_fids
+            .iter()
+            .copied()
+            .zip(self.sorted_slots.iter().copied())
+            .filter(move |(fid, _)| !self.delta.contains_key(fid));
+        let added = self
+            .delta
+            .iter()
+            .filter_map(|(&fid, &opt)| opt.map(|slot| (fid, slot)));
+        base.chain(added)
+    }
+
+    pub(crate) fn for_each_slot(&self, mut f: impl FnMut(u64, u32)) {
+        for (fid, slot) in self.iter() {
+            f(fid, slot);
+        }
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.sorted_fids.shrink_to_fit();
+        self.sorted_slots.shrink_to_fit();
+        self.delta.shrink_to_fit();
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.sorted_fids.capacity() * size_of::<u64>()
+            + self.sorted_slots.capacity() * size_of::<u32>()
+            + self.delta.capacity() * (size_of::<u64>() + size_of::<Option<u32>>() + 8)
+    }
+}
+
 /// Cache-friendly Structure-of-Arrays (SoA) file index with encapsulated invariants.
 #[derive(Debug)]
 pub struct FileIndex {
-    // Hot search arrays (36 B + variable name bytes per file)
+    // Hot search arrays (16 B + variable name bytes per file, no trailing NUL byte)
     pub(crate) name_lower_slab: Vec<u8>,
     pub(crate) name_spans: Vec<NameSpan>,
     pub(crate) sig_masks: Vec<u64>,
 
-    // Tree & cold metadata arrays
+    // Tree & cold metadata arrays (13 B/entry + sparse >=4 GiB overflow)
     pub(crate) parents: Vec<u32>,
-    pub(crate) sizes: Vec<u64>,
+    pub(crate) sizes_u32: Vec<u32>,
+    pub(crate) large_sizes: FxHashMap<u32, u64>,
     pub(crate) mtimes: Vec<u32>,
-    pub(crate) flags: Vec<u16>,
+    pub(crate) flags: Vec<u8>,
 
-    // Sparse original-case strings (only for entries containing uppercase ASCII)
+    // Inline ASCII case bitmasks (for mixed-case ASCII names <= 64 bytes; zero orig-slab bytes!)
+    pub(crate) ascii_case_slots: Vec<u32>,
+    pub(crate) ascii_case_masks: Vec<u64>,
+
+    // Sparse original-case strings (only for non-ASCII or >64-byte mixed-case entries)
     pub(crate) orig_refs: Vec<OrigNameRef>,
     pub(crate) name_orig_slab: Vec<u8>,
 
     pub(crate) ext_table: ExtensionInterner,
     pub(crate) volumes: Vec<IndexedVolumeMeta>,
-    pub(crate) mft_to_slot: Vec<FxHashMap<u64, u32>>,
+    pub(crate) mft_to_slot: Vec<MftSlotTable>,
     /// Sparse overflow table tracking additional slots for multi-hard-link NTFS `file_id`s
     /// (zero extra memory spent on single-link files).
     pub(crate) mft_extra_slots: Vec<FxHashMap<u64, Vec<u32>>>,
@@ -405,9 +537,12 @@ impl Clone for FileIndex {
             name_spans: self.name_spans.clone(),
             sig_masks: self.sig_masks.clone(),
             parents: self.parents.clone(),
-            sizes: self.sizes.clone(),
+            sizes_u32: self.sizes_u32.clone(),
+            large_sizes: self.large_sizes.clone(),
             mtimes: self.mtimes.clone(),
             flags: self.flags.clone(),
+            ascii_case_slots: self.ascii_case_slots.clone(),
+            ascii_case_masks: self.ascii_case_masks.clone(),
             orig_refs: self.orig_refs.clone(),
             name_orig_slab: self.name_orig_slab.clone(),
             ext_table: self.ext_table.clone(),
@@ -439,9 +574,12 @@ impl FileIndex {
             name_spans: Vec::new(),
             sig_masks: Vec::new(),
             parents: Vec::new(),
-            sizes: Vec::new(),
+            sizes_u32: Vec::new(),
+            large_sizes: FxHashMap::default(),
             mtimes: Vec::new(),
             flags: Vec::new(),
+            ascii_case_slots: Vec::new(),
+            ascii_case_masks: Vec::new(),
             orig_refs: Vec::new(),
             name_orig_slab: Vec::new(),
             ext_table: ExtensionInterner::default(),
@@ -465,11 +603,14 @@ impl FileIndex {
             name_spans: Vec::with_capacity(entries),
             sig_masks: Vec::with_capacity(entries),
             parents: Vec::with_capacity(entries),
-            sizes: Vec::with_capacity(entries),
+            sizes_u32: Vec::with_capacity(entries),
+            large_sizes: FxHashMap::default(),
             mtimes: Vec::with_capacity(entries),
             flags: Vec::with_capacity(entries),
-            orig_refs: Vec::with_capacity(entries / 4),
-            name_orig_slab: Vec::with_capacity((entries / 4).saturating_mul(avg_name_len)),
+            ascii_case_slots: Vec::with_capacity(entries / 5),
+            ascii_case_masks: Vec::with_capacity(entries / 5),
+            orig_refs: Vec::new(),
+            name_orig_slab: Vec::new(),
             ext_table: ExtensionInterner::default(),
             volumes: Vec::new(),
             mft_to_slot: Vec::new(),
@@ -481,6 +622,105 @@ impl FileIndex {
             version: 1,
             tombstone_count: 0,
             stale_metadata_count: 0,
+        }
+    }
+
+    /// Reclaims unused geometric `Vec` spare capacity across all SoA slabs and lookup tables.
+    pub fn shrink_to_fit(&mut self) {
+        self.name_lower_slab.shrink_to_fit();
+        self.name_spans.shrink_to_fit();
+        self.sig_masks.shrink_to_fit();
+        self.parents.shrink_to_fit();
+        self.sizes_u32.shrink_to_fit();
+        self.large_sizes.shrink_to_fit();
+        self.mtimes.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.ascii_case_slots.shrink_to_fit();
+        self.ascii_case_masks.shrink_to_fit();
+        self.orig_refs.shrink_to_fit();
+        self.name_orig_slab.shrink_to_fit();
+        self.ext_table.names.shrink_to_fit();
+        self.ext_table.map.shrink_to_fit();
+        self.volumes.shrink_to_fit();
+        for t in &mut self.mft_to_slot {
+            t.shrink_to_fit();
+        }
+        self.mft_to_slot.shrink_to_fit();
+        for m in &mut self.mft_extra_slots {
+            m.shrink_to_fit();
+        }
+        self.mft_extra_slots.shrink_to_fit();
+        self.pending_renames.shrink_to_fit();
+        self.pending_orphans.shrink_to_fit();
+        self.pre_orphan_sync_state.shrink_to_fit();
+    }
+
+    /// Returns the ratio of allocated column/slab capacity to used bytes (`1.0` = zero waste).
+    #[must_use]
+    pub fn spare_capacity_ratio(&self) -> f64 {
+        let cap = self.name_lower_slab.capacity()
+            + self.name_spans.capacity() * size_of::<NameSpan>()
+            + self.sig_masks.capacity() * size_of::<u64>()
+            + self.parents.capacity() * size_of::<u32>()
+            + self.sizes_u32.capacity() * size_of::<u32>()
+            + self.mtimes.capacity() * size_of::<u32>()
+            + self.flags.capacity() * size_of::<u8>()
+            + self.ascii_case_slots.capacity() * size_of::<u32>()
+            + self.ascii_case_masks.capacity() * size_of::<u64>()
+            + self.orig_refs.capacity() * size_of::<OrigNameRef>()
+            + self.name_orig_slab.capacity();
+        let used = self.name_lower_slab.len()
+            + self.name_spans.len() * size_of::<NameSpan>()
+            + self.sig_masks.len() * size_of::<u64>()
+            + self.parents.len() * size_of::<u32>()
+            + self.sizes_u32.len() * size_of::<u32>()
+            + self.mtimes.len() * size_of::<u32>()
+            + self.flags.len() * size_of::<u8>()
+            + self.ascii_case_slots.len() * size_of::<u32>()
+            + self.ascii_case_masks.len() * size_of::<u64>()
+            + self.orig_refs.len() * size_of::<OrigNameRef>()
+            + self.name_orig_slab.len();
+        if used == 0 {
+            1.0
+        } else {
+            cap as f64 / used as f64
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn size_at(&self, idx: usize) -> u64 {
+        let raw = self.sizes_u32[idx];
+        if raw == LARGE_SIZE_SENTINEL {
+            self.large_sizes
+                .get(&(idx as u32))
+                .copied()
+                .unwrap_or(u64::from(raw))
+        } else {
+            u64::from(raw)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_size_at(&mut self, idx: usize, size: u64) {
+        if size >= u64::from(LARGE_SIZE_SENTINEL) {
+            self.sizes_u32[idx] = LARGE_SIZE_SENTINEL;
+            self.large_sizes.insert(idx as u32, size);
+        } else {
+            if self.sizes_u32[idx] == LARGE_SIZE_SENTINEL {
+                self.large_sizes.remove(&(idx as u32));
+            }
+            self.sizes_u32[idx] = size as u32;
+        }
+    }
+
+    #[inline]
+    fn push_size(&mut self, slot: u32, size: u64) {
+        if size >= u64::from(LARGE_SIZE_SENTINEL) {
+            self.sizes_u32.push(LARGE_SIZE_SENTINEL);
+            self.large_sizes.insert(slot, size);
+        } else {
+            self.sizes_u32.push(size as u32);
         }
     }
 
@@ -584,13 +824,17 @@ impl FileIndex {
     #[inline]
     #[must_use]
     pub fn entry_flags(&self, slot: u32) -> Option<u16> {
-        self.flags.get(slot as usize).copied()
+        self.flags.get(slot as usize).copied().map(u16::from)
     }
 
     #[inline]
     #[must_use]
     pub fn entry_size(&self, slot: u32) -> Option<u64> {
-        self.sizes.get(slot as usize).copied()
+        let idx = slot as usize;
+        if idx >= self.sizes_u32.len() {
+            return None;
+        }
+        Some(self.size_at(idx))
     }
 
     #[inline]
@@ -611,11 +855,27 @@ impl FileIndex {
         let n = self.name_spans.len();
         if self.sig_masks.len() != n
             || self.parents.len() != n
-            || self.sizes.len() != n
+            || self.sizes_u32.len() != n
             || self.mtimes.len() != n
             || self.flags.len() != n
         {
             return Err("parallel SoA column lengths diverge".to_owned());
+        }
+        if self.ascii_case_slots.len() != self.ascii_case_masks.len() {
+            return Err("ascii_case_slots and ascii_case_masks lengths diverge".to_owned());
+        }
+        for (&slot, &sz) in &self.large_sizes {
+            if (slot as usize) >= n {
+                return Err(format!("large_sizes slot {slot} out of bounds"));
+            }
+            if self.sizes_u32[slot as usize] != LARGE_SIZE_SENTINEL {
+                return Err(format!(
+                    "large_sizes slot {slot} missing LARGE_SIZE_SENTINEL"
+                ));
+            }
+            if sz < u64::from(LARGE_SIZE_SENTINEL) {
+                return Err(format!("large_sizes slot {slot} value {sz} < sentinel"));
+            }
         }
 
         let ext_len = self.ext_table.names.len();
@@ -626,7 +886,7 @@ impl FileIndex {
         let mut tombstones = 0usize;
         let mut stale = 0usize;
         for i in 0..n {
-            let f = self.flags[i];
+            let f = u16::from(self.flags[i]);
             if (f & !ALL_KNOWN_FLAGS) != 0 {
                 return Err(format!("slot {i} has unknown flag bits {f:#x}"));
             }
@@ -703,6 +963,35 @@ impl FileIndex {
             ));
         }
 
+        let mut prev_ascii_slot: Option<u32> = None;
+        for (&s, &mask) in self
+            .ascii_case_slots
+            .iter()
+            .zip(self.ascii_case_masks.iter())
+        {
+            if (s as usize) >= n {
+                return Err(format!("ascii_case slot {s} out of bounds"));
+            }
+            if let Some(prev) = prev_ascii_slot
+                && s <= prev
+            {
+                return Err("ascii_case_slots is not strictly sorted".to_owned());
+            }
+            prev_ascii_slot = Some(s);
+            let len = self.name_spans[s as usize].len as usize;
+            if len > 64 {
+                return Err(format!("ascii_case slot {s} length {len} exceeds 64"));
+            }
+            let valid_mask = if len == 64 {
+                u64::MAX
+            } else {
+                (1u64 << len) - 1
+            };
+            if (mask & !valid_mask) != 0 {
+                return Err(format!("ascii_case slot {s} mask has out-of-range bits"));
+            }
+        }
+
         let mut prev_orig_slot: Option<u32> = None;
         for r in &self.orig_refs {
             if (r.slot as usize) >= n {
@@ -760,7 +1049,10 @@ impl FileIndex {
                     vol.root_slot
                 ));
             }
-            for (&_fid, &slot) in &self.mft_to_slot[vi] {
+            self.mft_to_slot[vi].for_each_slot(|_fid, slot| {
+                let _ = (vi, slot);
+            });
+            for (_fid, slot) in self.mft_to_slot[vi].iter() {
                 if (slot as usize) >= n {
                     return Err(format!(
                         "volume {vi} mft_to_slot entry {slot} out of bounds"
@@ -816,12 +1108,24 @@ impl FileIndex {
         };
         let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
         let name_len = checked_name_len(lower_byte_len)?;
-        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len)?;
         let differs_from_lower = match lower_unicode {
             Some(ref l) => l.as_bytes() != name_bytes,
             None => name_bytes.iter().any(u8::is_ascii_uppercase),
         };
-        let orig_offset = if differs_from_lower {
+        let inline_ascii_mask: Option<u64> =
+            if differs_from_lower && lower_unicode.is_none() && name_bytes.len() <= 64 {
+                let mut mask = 0u64;
+                for (i, &b) in name_bytes.iter().enumerate() {
+                    if b.is_ascii_uppercase() {
+                        mask |= 1u64 << i;
+                    }
+                }
+                Some(mask)
+            } else {
+                None
+            };
+        let orig_offset = if differs_from_lower && inline_ascii_mask.is_none() {
             Some(checked_slab_offset(
                 self.name_orig_slab.len(),
                 name_bytes.len(),
@@ -832,7 +1136,7 @@ impl FileIndex {
 
         let is_dir = (base_flags & FLAG_IS_DIR) != 0;
 
-        self.name_lower_slab.reserve(lower_byte_len + 1);
+        self.name_lower_slab.reserve(lower_byte_len);
         if let Some(ref lower_str) = lower_unicode {
             self.name_lower_slab.extend_from_slice(lower_str.as_bytes());
         } else {
@@ -851,10 +1155,13 @@ impl FileIndex {
             let ext = extract_extension_lower(lower_str, is_dir);
             self.ext_table.intern(ext)
         };
-        self.name_lower_slab.push(0);
 
         let mut flags = base_flags & ALL_KNOWN_FLAGS;
-        if let Some(orig_off) = orig_offset {
+        if let Some(mask) = inline_ascii_mask {
+            flags |= FLAG_MIXED_CASE;
+            self.ascii_case_slots.push(slot);
+            self.ascii_case_masks.push(mask);
+        } else if let Some(orig_off) = orig_offset {
             flags |= FLAG_MIXED_CASE;
             self.name_orig_slab.extend_from_slice(name_bytes);
             self.orig_refs.push(OrigNameRef {
@@ -880,9 +1187,9 @@ impl FileIndex {
         });
         self.sig_masks.push(sig);
         self.parents.push(parent);
-        self.sizes.push(size);
+        self.push_size(slot, size);
         self.mtimes.push(mtime_unix_secs);
-        self.flags.push(flags);
+        self.flags.push(flags as u8);
 
         Ok(slot)
     }
@@ -896,22 +1203,71 @@ impl FileIndex {
         &self.name_lower_slab[start..start + span.len as usize]
     }
 
-    /// Returns the original-case display name for `slot` (falling back to lowercased slice when all-lowercase).
-    #[must_use]
-    pub fn display_name(&self, slot: u32) -> &str {
+    /// Writes the original-case display name for `slot` directly into `out` (zero allocation).
+    pub fn write_display_name(&self, slot: u32, out: &mut String) {
         let idx = slot as usize;
-        if (self.flags[idx] & FLAG_MIXED_CASE) != 0 {
+        if (u16::from(self.flags[idx]) & FLAG_MIXED_CASE) != 0 {
+            if let Ok(pos) = self.ascii_case_slots.binary_search(&slot) {
+                let mask = self.ascii_case_masks[pos];
+                let lower = self.lower_name_bytes(slot);
+                out.reserve(lower.len());
+                for (i, &b) in lower.iter().enumerate() {
+                    let ch = if i < 64 && (mask & (1u64 << i)) != 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    };
+                    out.push(ch as char);
+                }
+                return;
+            }
             if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
                 let r = self.orig_refs[pos];
                 let start = r.offset as usize;
                 if let Ok(s) =
                     std::str::from_utf8(&self.name_orig_slab[start..start + r.len as usize])
                 {
-                    return s;
+                    out.push_str(s);
+                    return;
                 }
             }
         }
-        std::str::from_utf8(self.lower_name_bytes(slot)).unwrap_or("")
+        if let Ok(s) = std::str::from_utf8(self.lower_name_bytes(slot)) {
+            out.push_str(s);
+        }
+    }
+
+    /// Returns the original-case display name for `slot` (borrowed for all-lowercase and
+    /// `orig_refs` entries; reconstructed for inline ASCII case-bitmask entries).
+    #[must_use]
+    pub fn display_name(&self, slot: u32) -> Cow<'_, str> {
+        let idx = slot as usize;
+        if (u16::from(self.flags[idx]) & FLAG_MIXED_CASE) != 0 {
+            if let Ok(pos) = self.ascii_case_slots.binary_search(&slot) {
+                let mask = self.ascii_case_masks[pos];
+                let lower = self.lower_name_bytes(slot);
+                let mut s = String::with_capacity(lower.len());
+                for (i, &b) in lower.iter().enumerate() {
+                    let ch = if i < 64 && (mask & (1u64 << i)) != 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    };
+                    s.push(ch as char);
+                }
+                return Cow::Owned(s);
+            }
+            if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
+                let r = self.orig_refs[pos];
+                let start = r.offset as usize;
+                if let Ok(s) =
+                    std::str::from_utf8(&self.name_orig_slab[start..start + r.len as usize])
+                {
+                    return Cow::Borrowed(s);
+                }
+            }
+        }
+        Cow::Borrowed(std::str::from_utf8(self.lower_name_bytes(slot)).unwrap_or(""))
     }
 
     /// Lazily reconstructs the complete Windows path for `slot` into `out` with **no silent
@@ -942,7 +1298,7 @@ impl FileIndex {
                     if i + 1 < depth {
                         out.push('\\');
                     }
-                    out.push_str(self.display_name(stack_chain[i]));
+                    self.write_display_name(stack_chain[i], out);
                 }
                 return Ok(());
             }
@@ -989,7 +1345,7 @@ impl FileIndex {
             if i + 1 < dyn_chain.len() {
                 out.push('\\');
             }
-            out.push_str(self.display_name(dyn_chain[i]));
+            self.write_display_name(dyn_chain[i], out);
         }
         Ok(())
     }
@@ -1045,8 +1401,340 @@ impl FileIndex {
                 )?;
             }
         }
+        index.shrink_to_fit();
         debug_assert!(index.validate_invariants().is_ok());
         Ok(index)
+    }
+
+    /// Appends a slab-backed [`CompactCrawledTree`] directly into this index with zero per-entry
+    /// heap `String` allocation and checked parent remapping.
+    pub fn try_append_compact_tree(
+        &mut self,
+        tree: CompactCrawledTree,
+    ) -> Result<(), IndexerError> {
+        let base = checked_slot_index(self.len())?;
+        let tree_len = tree.entries.len();
+        self.name_spans.reserve(tree_len);
+        self.sig_masks.reserve(tree_len);
+        self.parents.reserve(tree_len);
+        self.sizes_u32.reserve(tree_len);
+        self.mtimes.reserve(tree_len);
+        self.flags.reserve(tree_len);
+        self.name_lower_slab.reserve(tree.name_slab.len());
+
+        for entry in &tree.entries {
+            let remapped_parent = if entry.parent_slot == ROOT_PARENT {
+                ROOT_PARENT
+            } else {
+                if (entry.parent_slot as usize) >= tree_len {
+                    return Err(IndexerError::InvalidParent {
+                        slot: base.saturating_add(entry.parent_slot),
+                        parent: entry.parent_slot,
+                    });
+                }
+                base.checked_add(entry.parent_slot)
+                    .ok_or(IndexerError::CapacityExceeded {
+                        field: "slot_index",
+                        value: usize::MAX,
+                        max: (ROOT_PARENT - 1) as usize,
+                    })?
+            };
+            let name = tree.name_at(entry);
+            self.try_push_entry_raw(
+                remapped_parent,
+                name,
+                entry.size,
+                entry.mtime_unix_secs,
+                entry.flags,
+            )?;
+        }
+        self.version = self.version.wrapping_add(1);
+        debug_assert!(self.validate_invariants().is_ok());
+        Ok(())
+    }
+
+    /// Ingests an NTFS volume via streaming callback (zero intermediate `Vec<RawFileRecord>`).
+    pub fn try_add_mft_volume_streaming<F>(
+        &mut self,
+        drive_letter: char,
+        mut stream_fn: F,
+    ) -> Result<(usize, MftStreamMeta), IndexerError>
+    where
+        F: FnMut(&mut dyn FnMut(MftStreamRecord<'_>)) -> Result<MftStreamMeta, kanso_win32::MftError>,
+    {
+        let orig_len = self.name_spans.len();
+        let orig_lower_len = self.name_lower_slab.len();
+        let orig_orig_len = self.name_orig_slab.len();
+        let orig_orig_refs_len = self.orig_refs.len();
+        let orig_ascii_len = self.ascii_case_slots.len();
+        let orig_tombstones = self.tombstone_count;
+        let orig_stale = self.stale_metadata_count;
+
+        let drive = drive_letter.to_ascii_uppercase();
+        let root_name = format!("{drive}:");
+        let root_slot = self.try_push_entry_raw(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR)?;
+
+        let mut pairs: Vec<(u64, u32)> = Vec::new();
+        let mut extra_map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        let mut inserted_slots: Vec<(u32, u64)> = Vec::new();
+        let mut seen_fids: FxHashSet<u64> = FxHashSet::default();
+        let mut push_err: Option<IndexerError> = None;
+
+        pairs.push((NTFS_ROOT_RECORD_ID, root_slot));
+        seen_fids.insert(NTFS_ROOT_RECORD_ID);
+
+        let meta_res = stream_fn(&mut |rec| {
+            if push_err.is_some() || rec.file_id == NTFS_ROOT_RECORD_ID {
+                return;
+            }
+            match self.try_push_entry_raw(
+                root_slot,
+                rec.name,
+                rec.size,
+                rec.mtime_unix_secs,
+                rec.flags,
+            ) {
+                Ok(slot) => {
+                    if seen_fids.insert(rec.file_id) {
+                        pairs.push((rec.file_id, slot));
+                    } else {
+                        extra_map.entry(rec.file_id).or_default().push(slot);
+                    }
+                    inserted_slots.push((slot, rec.parent_id));
+                }
+                Err(e) => {
+                    push_err = Some(e);
+                }
+            }
+        });
+        drop(seen_fids);
+
+        let meta = match (meta_res, push_err) {
+            (Ok(m), None) => m,
+            (Err(e), _) => {
+                self.rollback_volume(
+                    orig_len,
+                    orig_lower_len,
+                    orig_orig_len,
+                    orig_orig_refs_len,
+                    orig_ascii_len,
+                    orig_tombstones,
+                    orig_stale,
+                );
+                return Err(e.into());
+            }
+            (_, Some(e)) => {
+                self.rollback_volume(
+                    orig_len,
+                    orig_lower_len,
+                    orig_orig_len,
+                    orig_orig_refs_len,
+                    orig_ascii_len,
+                    orig_tombstones,
+                    orig_stale,
+                );
+                return Err(e);
+            }
+        };
+
+        let invalidated = meta.journal_invalidated_during_scan();
+        let checkpoint = meta.handoff_checkpoint();
+        let sync_state = if invalidated {
+            VolumeSyncState::NeedsRescan
+        } else if checkpoint.is_none() {
+            if meta.diagnostics.completeness == ScanCompleteness::Complete {
+                VolumeSyncState::Offline
+            } else {
+                VolumeSyncState::Partial
+            }
+        } else if meta.diagnostics.completeness == ScanCompleteness::Complete {
+            VolumeSyncState::InSync
+        } else {
+            VolumeSyncState::Partial
+        };
+
+        if matches!(
+            meta.diagnostics.backend,
+            MftScanBackend::UsnEnum | MftScanBackend::RawMftFallbackToUsnEnum
+        ) {
+            for s in (orig_len + 1)..self.len() {
+                self.mark_stale_slot(s as u32);
+            }
+        }
+
+        let mut id_table = MftSlotTable::from_pairs(pairs);
+        let vol_idx = self.finalize_mft_volume(
+            drive,
+            root_slot,
+            orig_len,
+            inserted_slots,
+            &mut id_table,
+            &mut extra_map,
+            checkpoint,
+            sync_state,
+        );
+        self.mft_to_slot.push(id_table);
+        self.mft_extra_slots.push(extra_map);
+        self.pending_renames.push(FxHashMap::default());
+        self.pending_orphans.push(Vec::new());
+        self.pre_orphan_sync_state.push(None);
+        self.version = self.version.wrapping_add(1);
+        self.shrink_to_fit();
+        debug_assert!(self.validate_invariants().is_ok());
+        Ok((vol_idx, meta))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_volume(
+        &mut self,
+        orig_len: usize,
+        orig_lower_len: usize,
+        orig_orig_len: usize,
+        orig_orig_refs_len: usize,
+        orig_ascii_len: usize,
+        orig_tombstones: usize,
+        orig_stale: usize,
+    ) {
+        self.name_spans.truncate(orig_len);
+        self.sig_masks.truncate(orig_len);
+        self.parents.truncate(orig_len);
+        self.sizes_u32.truncate(orig_len);
+        self.large_sizes.retain(|&k, _| (k as usize) < orig_len);
+        self.mtimes.truncate(orig_len);
+        self.flags.truncate(orig_len);
+        self.name_lower_slab.truncate(orig_lower_len);
+        self.name_orig_slab.truncate(orig_orig_len);
+        self.orig_refs.truncate(orig_orig_refs_len);
+        self.ascii_case_slots.truncate(orig_ascii_len);
+        self.ascii_case_masks.truncate(orig_ascii_len);
+        self.tombstone_count = orig_tombstones;
+        self.stale_metadata_count = orig_stale;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_mft_volume(
+        &mut self,
+        drive: char,
+        root_slot: u32,
+        orig_len: usize,
+        inserted_slots: Vec<(u32, u64)>,
+        id_table: &mut MftSlotTable,
+        extra_map: &mut FxHashMap<u64, Vec<u32>>,
+        checkpoint: Option<UsnJournalCheckpoint>,
+        sync_state: VolumeSyncState,
+    ) -> usize {
+        let mut had_graph_anomaly = false;
+        for (slot, parent_fid) in inserted_slots {
+            if let Some(&parent_slot) = id_table.get(&parent_fid) {
+                if parent_slot == slot {
+                    had_graph_anomaly = true;
+                    self.parents[slot as usize] = root_slot;
+                    self.mark_tombstone_slot(slot);
+                } else {
+                    self.parents[slot as usize] = parent_slot;
+                }
+            } else if parent_fid == NTFS_ROOT_RECORD_ID {
+                self.parents[slot as usize] = root_slot;
+            } else {
+                had_graph_anomaly = true;
+                self.parents[slot as usize] = root_slot;
+                self.mark_tombstone_slot(slot);
+            }
+        }
+
+        let vol_len = self.len() - orig_len;
+        let mut state = vec![0u8; vol_len];
+        state[(root_slot as usize) - orig_len] = 2;
+        for offset in 0..vol_len {
+            let slot = orig_len + offset;
+            if (u16::from(self.flags[slot]) & FLAG_TOMBSTONE) != 0 {
+                state[offset] = 3;
+            }
+        }
+        let mut trail: Vec<usize> = Vec::with_capacity(64);
+        for start_off in 0..vol_len {
+            if state[start_off] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur_off = start_off;
+            let outcome = loop {
+                if state[cur_off] == 2 {
+                    break 2u8;
+                }
+                if state[cur_off] == 1 || state[cur_off] == 3 {
+                    break 3u8;
+                }
+                state[cur_off] = 1;
+                trail.push(cur_off);
+                let p = self.parents[orig_len + cur_off];
+                if p == ROOT_PARENT || (p as usize) < orig_len || (p as usize) >= self.len() {
+                    break 3u8;
+                }
+                cur_off = (p as usize) - orig_len;
+            };
+            for &off in &trail {
+                state[off] = outcome;
+            }
+        }
+        for (off, &st) in state.iter().enumerate() {
+            let slot = orig_len + off;
+            if st == 3 && slot != root_slot as usize {
+                had_graph_anomaly = true;
+                self.parents[slot] = root_slot;
+                self.mark_tombstone_slot(slot as u32);
+            }
+        }
+
+        if had_graph_anomaly {
+            let dead_fids: Vec<u64> = id_table
+                .iter()
+                .filter_map(|(fid, s)| {
+                    ((u16::from(self.flags[s as usize]) & FLAG_TOMBSTONE) != 0).then_some(fid)
+                })
+                .collect();
+            for fid in dead_fids {
+                id_table.remove(&fid);
+            }
+            let mut promote: Vec<(u64, u32)> = Vec::new();
+            extra_map.retain(|&fid, slots| {
+                slots.retain(|&s| (u16::from(self.flags[s as usize]) & FLAG_TOMBSTONE) == 0);
+                if slots.is_empty() {
+                    return false;
+                }
+                if !id_table.contains_key(&fid) {
+                    let first = slots.remove(0);
+                    promote.push((fid, first));
+                }
+                !slots.is_empty()
+            });
+            for (fid, s) in promote {
+                id_table.insert(fid, s);
+            }
+        }
+
+        let final_state = if had_graph_anomaly
+            && matches!(
+                sync_state,
+                VolumeSyncState::InSync | VolumeSyncState::Offline
+            ) {
+            VolumeSyncState::Partial
+        } else {
+            sync_state
+        };
+
+        let (journal_id, first_usn, last_usn) =
+            checkpoint.map_or((0, 0, 0), |c| (c.journal_id, c.first_usn, c.next_usn));
+        let vol_idx = self.volumes.len();
+        self.volumes.push(IndexedVolumeMeta {
+            drive_letter: drive,
+            root_slot,
+            journal_id,
+            first_usn,
+            last_usn,
+            sync_state: final_state,
+        });
+        vol_idx
     }
 
     /// Builds a [`FileIndex`] from a [`CrawledTree`].
@@ -1111,43 +1799,37 @@ impl FileIndex {
         let orig_lower_len = self.name_lower_slab.len();
         let orig_orig_len = self.name_orig_slab.len();
         let orig_orig_refs_len = self.orig_refs.len();
+        let orig_ascii_len = self.ascii_case_slots.len();
         let orig_tombstones = self.tombstone_count;
         let orig_stale = self.stale_metadata_count;
-
-        let rollback = |this: &mut Self| {
-            this.name_spans.truncate(orig_len);
-            this.sig_masks.truncate(orig_len);
-            this.parents.truncate(orig_len);
-            this.sizes.truncate(orig_len);
-            this.mtimes.truncate(orig_len);
-            this.flags.truncate(orig_len);
-            this.name_lower_slab.truncate(orig_lower_len);
-            this.name_orig_slab.truncate(orig_orig_len);
-            this.orig_refs.truncate(orig_orig_refs_len);
-            this.tombstone_count = orig_tombstones;
-            this.stale_metadata_count = orig_stale;
-        };
 
         let drive = drive_letter.to_ascii_uppercase();
         let root_name = format!("{drive}:");
         let root_slot = match self.try_push_entry_raw(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR) {
             Ok(s) => s,
             Err(e) => {
-                rollback(self);
+                self.rollback_volume(
+                    orig_len,
+                    orig_lower_len,
+                    orig_orig_len,
+                    orig_orig_refs_len,
+                    orig_ascii_len,
+                    orig_tombstones,
+                    orig_stale,
+                );
                 return Err(e);
             }
         };
 
-        let mut id_map: FxHashMap<u64, u32> = FxHashMap::default();
-        id_map.reserve(records.len() + 1);
-        id_map.insert(NTFS_ROOT_RECORD_ID, root_slot);
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(records.len() + 1);
+        let mut seen_fids: FxHashSet<u64> = FxHashSet::default();
+        seen_fids.reserve(records.len() + 1);
+        pairs.push((NTFS_ROOT_RECORD_ID, root_slot));
+        seen_fids.insert(NTFS_ROOT_RECORD_ID);
         let mut extra_map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
-
         let mut inserted_slots: Vec<(u32, u64)> = Vec::with_capacity(records.len());
 
         for rec in &records {
-            // Never allow any MFT record with `file_id == NTFS_ROOT_RECORD_ID` (5) to overwrite
-            // the synthetic volume root slot or create a self-parent cycle.
             if rec.file_id == NTFS_ROOT_RECORD_ID {
                 continue;
             }
@@ -1160,139 +1842,45 @@ impl FileIndex {
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    rollback(self);
+                    self.rollback_volume(
+                        orig_len,
+                        orig_lower_len,
+                        orig_orig_len,
+                        orig_orig_refs_len,
+                        orig_ascii_len,
+                        orig_tombstones,
+                        orig_stale,
+                    );
                     return Err(e);
                 }
             };
-            match id_map.entry(rec.file_id) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(slot);
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    // Additional NTFS hard link sharing `rec.file_id`: track without overwriting primary.
-                    extra_map.entry(rec.file_id).or_default().push(slot);
-                }
+            if seen_fids.insert(rec.file_id) {
+                pairs.push((rec.file_id, slot));
+            } else {
+                extra_map.entry(rec.file_id).or_default().push(slot);
             }
             inserted_slots.push((slot, rec.parent_id));
         }
+        drop(seen_fids);
 
-        // Second pass resolves dense `u32` parent links now that all directories exist in `id_map`.
-        // Reject self-parent loops and missing parents by tombstoning them (never attaching orphans
-        // to the volume root), then propagate tombstones across cycles and descendants of missing
-        // parents in O(vol_len) time.
-        let mut had_graph_anomaly = false;
-        for (slot, parent_fid) in inserted_slots {
-            if let Some(&parent_slot) = id_map.get(&parent_fid) {
-                if parent_slot == slot {
-                    had_graph_anomaly = true;
-                    self.parents[slot as usize] = root_slot;
-                    self.mark_tombstone_slot(slot);
-                } else {
-                    self.parents[slot as usize] = parent_slot;
-                }
-            } else if parent_fid == NTFS_ROOT_RECORD_ID {
-                self.parents[slot as usize] = root_slot;
-            } else {
-                had_graph_anomaly = true;
-                self.parents[slot as usize] = root_slot;
-                self.mark_tombstone_slot(slot);
-            }
-        }
-
-        // 3-color reachability pass over `orig_len..self.len()`:
-        // 0 = unknown, 1 = visiting (cycle), 2 = valid reaching `root_slot`, 3 = dead/cyclic/orphan.
-        let vol_len = self.len() - orig_len;
-        let mut state = vec![0u8; vol_len];
-        state[(root_slot as usize) - orig_len] = 2;
-        for offset in 0..vol_len {
-            let slot = orig_len + offset;
-            if (self.flags[slot] & FLAG_TOMBSTONE) != 0 {
-                state[offset] = 3;
-            }
-        }
-        let mut trail: Vec<usize> = Vec::with_capacity(64);
-        for start_off in 0..vol_len {
-            if state[start_off] != 0 {
-                continue;
-            }
-            trail.clear();
-            let mut cur_off = start_off;
-            let outcome = loop {
-                if state[cur_off] == 2 {
-                    break 2u8;
-                }
-                if state[cur_off] == 1 || state[cur_off] == 3 {
-                    break 3u8;
-                }
-                state[cur_off] = 1;
-                trail.push(cur_off);
-                let p = self.parents[orig_len + cur_off];
-                if p == ROOT_PARENT || (p as usize) < orig_len || (p as usize) >= self.len() {
-                    break 3u8;
-                }
-                cur_off = (p as usize) - orig_len;
-            };
-            for &off in &trail {
-                state[off] = outcome;
-            }
-        }
-        for (off, &st) in state.iter().enumerate() {
-            let slot = orig_len + off;
-            if st == 3 && slot != root_slot as usize {
-                had_graph_anomaly = true;
-                self.parents[slot] = root_slot;
-                self.mark_tombstone_slot(slot as u32);
-            }
-        }
-
-        if had_graph_anomaly {
-            // Strip tombstoned slots from `id_map` / `extra_map` so future children or lookups
-            // never attach to missing-parent or cyclic directories (promoting live extra links).
-            id_map.retain(|_, &mut s| (self.flags[s as usize] & FLAG_TOMBSTONE) == 0);
-            let mut promote: Vec<(u64, u32)> = Vec::new();
-            extra_map.retain(|&fid, slots| {
-                slots.retain(|&s| (self.flags[s as usize] & FLAG_TOMBSTONE) == 0);
-                if slots.is_empty() {
-                    return false;
-                }
-                if !id_map.contains_key(&fid) {
-                    let first = slots.remove(0);
-                    promote.push((fid, first));
-                }
-                !slots.is_empty()
-            });
-            for (fid, s) in promote {
-                id_map.insert(fid, s);
-            }
-        }
-
-        let final_state = if had_graph_anomaly
-            && matches!(
-                sync_state,
-                VolumeSyncState::InSync | VolumeSyncState::Offline
-            ) {
-            VolumeSyncState::Partial
-        } else {
-            sync_state
-        };
-
-        let (journal_id, first_usn, last_usn) =
-            checkpoint.map_or((0, 0, 0), |c| (c.journal_id, c.first_usn, c.next_usn));
-        let vol_idx = self.volumes.len();
-        self.volumes.push(IndexedVolumeMeta {
-            drive_letter: drive,
+        let mut id_table = MftSlotTable::from_pairs(pairs);
+        let vol_idx = self.finalize_mft_volume(
+            drive,
             root_slot,
-            journal_id,
-            first_usn,
-            last_usn,
-            sync_state: final_state,
-        });
-        self.mft_to_slot.push(id_map);
+            orig_len,
+            inserted_slots,
+            &mut id_table,
+            &mut extra_map,
+            checkpoint,
+            sync_state,
+        );
+        self.mft_to_slot.push(id_table);
         self.mft_extra_slots.push(extra_map);
         self.pending_renames.push(FxHashMap::default());
         self.pending_orphans.push(Vec::new());
         self.pre_orphan_sync_state.push(None);
         self.version = self.version.wrapping_add(1);
+        self.shrink_to_fit();
         debug_assert!(self.validate_invariants().is_ok());
         Ok(vol_idx)
     }
@@ -1318,28 +1906,30 @@ impl FileIndex {
 
     fn mark_tombstone_slot(&mut self, slot: u32) {
         let idx = slot as usize;
-        if (self.flags[idx] & FLAG_TOMBSTONE) == 0 {
-            if (self.flags[idx] & FLAG_METADATA_STALE) != 0 {
-                self.flags[idx] &= !FLAG_METADATA_STALE;
+        let f = u16::from(self.flags[idx]);
+        if (f & FLAG_TOMBSTONE) == 0 {
+            if (f & FLAG_METADATA_STALE) != 0 {
+                self.flags[idx] &= !(FLAG_METADATA_STALE as u8);
                 self.stale_metadata_count = self.stale_metadata_count.saturating_sub(1);
             }
-            self.flags[idx] |= FLAG_TOMBSTONE;
+            self.flags[idx] |= FLAG_TOMBSTONE as u8;
             self.tombstone_count += 1;
         }
     }
 
     fn mark_stale_slot(&mut self, slot: u32) {
         let idx = slot as usize;
-        if (self.flags[idx] & FLAG_TOMBSTONE) == 0 && (self.flags[idx] & FLAG_METADATA_STALE) == 0 {
-            self.flags[idx] |= FLAG_METADATA_STALE;
+        let f = u16::from(self.flags[idx]);
+        if (f & FLAG_TOMBSTONE) == 0 && (f & FLAG_METADATA_STALE) == 0 {
+            self.flags[idx] |= FLAG_METADATA_STALE as u8;
             self.stale_metadata_count += 1;
         }
     }
 
     fn clear_stale_slot(&mut self, slot: u32) {
         let idx = slot as usize;
-        if (self.flags[idx] & FLAG_METADATA_STALE) != 0 {
-            self.flags[idx] &= !FLAG_METADATA_STALE;
+        if (u16::from(self.flags[idx]) & FLAG_METADATA_STALE) != 0 {
+            self.flags[idx] &= !(FLAG_METADATA_STALE as u8);
             self.stale_metadata_count = self.stale_metadata_count.saturating_sub(1);
         }
     }
@@ -1361,14 +1951,15 @@ impl FileIndex {
         match prov.fetch_metadata(path_buf) {
             Ok(meta) => {
                 let idx = slot as usize;
-                self.sizes[idx] = meta.size;
+                self.set_size_at(idx, meta.size);
                 self.mtimes[idx] = meta.mtime_unix_secs;
                 self.clear_stale_slot(slot);
                 if let Some(attr_flags) = meta.flags {
-                    let preserved = self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+                    let preserved =
+                        u16::from(self.flags[idx]) & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
                     let safe_attrs =
                         attr_flags & (FLAG_IS_DIR | FLAG_HIDDEN | FLAG_SYSTEM | FLAG_REPARSE);
-                    self.flags[idx] = preserved | safe_attrs;
+                    self.flags[idx] = (preserved | safe_attrs) as u8;
                 }
                 true
             }
@@ -1412,12 +2003,24 @@ impl FileIndex {
         };
         let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
         let name_len = checked_name_len(lower_byte_len)?;
-        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let lower_offset = checked_slab_offset(self.name_lower_slab.len(), lower_byte_len)?;
         let differs_from_lower = match lower_unicode {
             Some(ref l) => l.as_bytes() != name_bytes,
             None => name_bytes.iter().any(u8::is_ascii_uppercase),
         };
-        let orig_offset = if differs_from_lower {
+        let inline_ascii_mask: Option<u64> =
+            if differs_from_lower && lower_unicode.is_none() && name_bytes.len() <= 64 {
+                let mut mask = 0u64;
+                for (i, &b) in name_bytes.iter().enumerate() {
+                    if b.is_ascii_uppercase() {
+                        mask |= 1u64 << i;
+                    }
+                }
+                Some(mask)
+            } else {
+                None
+            };
+        let orig_offset = if differs_from_lower && inline_ascii_mask.is_none() {
             Some(checked_slab_offset(
                 self.name_orig_slab.len(),
                 name_bytes.len(),
@@ -1428,7 +2031,7 @@ impl FileIndex {
 
         let is_dir = (base_flags & FLAG_IS_DIR) != 0;
 
-        self.name_lower_slab.reserve(lower_byte_len + 1);
+        self.name_lower_slab.reserve(lower_byte_len);
         if let Some(ref lower_str) = lower_unicode {
             self.name_lower_slab.extend_from_slice(lower_str.as_bytes());
         } else {
@@ -1447,11 +2050,26 @@ impl FileIndex {
             let ext = extract_extension_lower(lower_str, is_dir);
             self.ext_table.intern(ext)
         };
-        self.name_lower_slab.push(0);
 
         let mut flags = base_flags & ALL_KNOWN_FLAGS;
-        if let Some(orig_off) = orig_offset {
+        if let Some(mask) = inline_ascii_mask {
             flags |= FLAG_MIXED_CASE;
+            match self.ascii_case_slots.binary_search(&slot) {
+                Ok(pos) => self.ascii_case_masks[pos] = mask,
+                Err(pos) => {
+                    self.ascii_case_slots.insert(pos, slot);
+                    self.ascii_case_masks.insert(pos, mask);
+                }
+            }
+            if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
+                self.orig_refs.remove(pos);
+            }
+        } else if let Some(orig_off) = orig_offset {
+            flags |= FLAG_MIXED_CASE;
+            if let Ok(pos) = self.ascii_case_slots.binary_search(&slot) {
+                self.ascii_case_slots.remove(pos);
+                self.ascii_case_masks.remove(pos);
+            }
             self.name_orig_slab.extend_from_slice(name_bytes);
             let new_ref = OrigNameRef {
                 slot,
@@ -1465,13 +2083,17 @@ impl FileIndex {
             }
         } else {
             flags &= !FLAG_MIXED_CASE;
+            if let Ok(pos) = self.ascii_case_slots.binary_search(&slot) {
+                self.ascii_case_slots.remove(pos);
+                self.ascii_case_masks.remove(pos);
+            }
             if let Ok(pos) = self.orig_refs.binary_search_by_key(&slot, |r| r.slot) {
                 self.orig_refs.remove(pos);
             }
         }
 
         let idx = slot as usize;
-        let old_flags = self.flags[idx];
+        let old_flags = u16::from(self.flags[idx]);
         if (old_flags & FLAG_TOMBSTONE) != 0 {
             self.tombstone_count = self.tombstone_count.saturating_sub(1);
         } else if (old_flags & FLAG_METADATA_STALE) != 0 {
@@ -1490,9 +2112,9 @@ impl FileIndex {
         };
         self.sig_masks[idx] = sig;
         self.parents[idx] = parent;
-        self.sizes[idx] = size;
+        self.set_size_at(idx, size);
         self.mtimes[idx] = mtime_unix_secs;
-        self.flags[idx] = flags;
+        self.flags[idx] = flags as u8;
         Ok(())
     }
 
@@ -1521,7 +2143,7 @@ impl FileIndex {
         let needle = Self::lower_name_for_match(name);
         if let Some(&slot) = self.mft_to_slot[volume_idx].get(&file_id) {
             let idx = slot as usize;
-            if (self.flags[idx] & FLAG_TOMBSTONE) == 0
+            if (u16::from(self.flags[idx]) & FLAG_TOMBSTONE) == 0
                 && self.parents[idx] == p_slot
                 && self.lower_name_bytes(slot) == needle.as_ref()
             {
@@ -1531,7 +2153,7 @@ impl FileIndex {
         if let Some(extras) = self.mft_extra_slots[volume_idx].get(&file_id) {
             for &slot in extras {
                 let idx = slot as usize;
-                if (self.flags[idx] & FLAG_TOMBSTONE) == 0
+                if (u16::from(self.flags[idx]) & FLAG_TOMBSTONE) == 0
                     && self.parents[idx] == p_slot
                     && self.lower_name_bytes(slot) == needle.as_ref()
                 {
@@ -1574,7 +2196,7 @@ impl FileIndex {
             if let Some(extras) = self.mft_extra_slots[volume_idx].get_mut(&file_id) {
                 while let Some(cand) = extras.first().copied() {
                     extras.remove(0);
-                    if (self.flags[cand as usize] & FLAG_TOMBSTONE) == 0 {
+                    if (u16::from(self.flags[cand as usize]) & FLAG_TOMBSTONE) == 0 {
                         promoted = Some(cand);
                         break;
                     }
@@ -1659,12 +2281,13 @@ impl FileIndex {
                 if let Some((old_slot, is_primary)) = matched {
                     if old_slot != root_slot {
                         let idx = old_slot as usize;
+                        let f = u16::from(self.flags[idx]);
                         let saved = PendingRename {
                             old_slot,
-                            size: self.sizes[idx],
+                            size: self.size_at(idx),
                             mtime: self.mtimes[idx],
-                            was_stale: (self.flags[idx] & FLAG_METADATA_STALE) != 0,
-                            is_dir: (self.flags[idx] & FLAG_IS_DIR) != 0,
+                            was_stale: (f & FLAG_METADATA_STALE) != 0,
+                            is_dir: (f & FLAG_IS_DIR) != 0,
                             is_primary,
                         };
                         self.pending_renames[volume_idx].insert(ev.file_id, saved);
@@ -1726,10 +2349,11 @@ impl FileIndex {
                         // Replay/in-place update of an existing primary or secondary hard link
                         // matching exact `(parent_slot, Unicode-lowercased name)`.
                         let idx = matched_slot as usize;
-                        let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
-                        let sz = self.sizes[idx];
+                        let mf = u16::from(self.flags[idx]);
+                        let is_dir = (mf & FLAG_IS_DIR) != 0;
+                        let sz = self.size_at(idx);
                         let mt = self.mtimes[idx];
-                        let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
+                        let stale = (mf & FLAG_METADATA_STALE) != 0;
                         if matched_slot != root_slot {
                             self.mark_tombstone_slot(matched_slot);
                         }
@@ -1748,14 +2372,15 @@ impl FileIndex {
                         self.mft_to_slot[volume_idx].get(&ev.file_id).copied()
                     {
                         let idx = old_slot as usize;
-                        let is_dir = (self.flags[idx] & FLAG_IS_DIR) != 0;
-                        let sz = self.sizes[idx];
+                        let of = u16::from(self.flags[idx]);
+                        let is_dir = (of & FLAG_IS_DIR) != 0;
+                        let sz = self.size_at(idx);
                         let mt = self.mtimes[idx];
-                        let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
+                        let stale = (of & FLAG_METADATA_STALE) != 0;
                         if ev.kind == UsnChangeKind::Create
                             && !is_dir
                             && !ev.is_dir
-                            && (self.flags[idx] & FLAG_TOMBSTONE) == 0
+                            && (of & FLAG_TOMBSTONE) == 0
                         {
                             // New NTFS hard link at a distinct path for an existing live file_id.
                             let f = if stale {
@@ -1845,7 +2470,7 @@ impl FileIndex {
                 };
 
                 // Refresh metadata immediately if stale or Create (when a MetadataProvider is present).
-                if (self.flags[new_slot as usize] & FLAG_METADATA_STALE) != 0 {
+                if (u16::from(self.flags[new_slot as usize]) & FLAG_METADATA_STALE) != 0 {
                     if self.refresh_slot_metadata(new_slot, provider, path_buf) {
                         report.metadata_refreshed += 1;
                     } else {
@@ -1858,7 +2483,7 @@ impl FileIndex {
             UsnChangeKind::DataModified | UsnChangeKind::BasicInfoChange => {
                 let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
                 for slot in all_slots {
-                    if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
+                    if (u16::from(self.flags[slot as usize]) & FLAG_TOMBSTONE) == 0 {
                         if self.refresh_slot_metadata(slot, provider, path_buf) {
                             report.metadata_refreshed += 1;
                         } else {
@@ -1874,7 +2499,7 @@ impl FileIndex {
                     // unlinked paths returning `NotFound` (promoting an extra slot if primary died).
                     let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
                     for slot in all_slots {
-                        if (self.flags[slot as usize] & FLAG_TOMBSTONE) != 0 {
+                        if (u16::from(self.flags[slot as usize]) & FLAG_TOMBSTONE) != 0 {
                             continue;
                         }
                         if let Some(prov) = provider
@@ -1883,18 +2508,18 @@ impl FileIndex {
                             match prov.fetch_metadata(path_buf) {
                                 Ok(meta) => {
                                     let idx = slot as usize;
-                                    self.sizes[idx] = meta.size;
+                                    self.set_size_at(idx, meta.size);
                                     self.mtimes[idx] = meta.mtime_unix_secs;
                                     self.clear_stale_slot(slot);
                                     if let Some(attr_flags) = meta.flags {
-                                        let preserved =
-                                            self.flags[idx] & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+                                        let preserved = u16::from(self.flags[idx])
+                                            & (FLAG_TOMBSTONE | FLAG_MIXED_CASE);
                                         let safe_attrs = attr_flags
                                             & (FLAG_IS_DIR
                                                 | FLAG_HIDDEN
                                                 | FLAG_SYSTEM
                                                 | FLAG_REPARSE);
-                                        self.flags[idx] = preserved | safe_attrs;
+                                        self.flags[idx] = (preserved | safe_attrs) as u8;
                                     }
                                     report.metadata_refreshed += 1;
                                 }
@@ -1944,16 +2569,13 @@ impl FileIndex {
                                     meta.mtime_unix_secs,
                                     new_flags,
                                 )?;
-                                match self.mft_to_slot[volume_idx].entry(ev.file_id) {
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        e.insert(new_slot);
-                                    }
-                                    std::collections::hash_map::Entry::Occupied(_) => {
-                                        self.mft_extra_slots[volume_idx]
-                                            .entry(ev.file_id)
-                                            .or_default()
-                                            .push(new_slot);
-                                    }
+                                if !self.mft_to_slot[volume_idx].contains_key(&ev.file_id) {
+                                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                                } else {
+                                    self.mft_extra_slots[volume_idx]
+                                        .entry(ev.file_id)
+                                        .or_default()
+                                        .push(new_slot);
                                 }
                                 report.metadata_refreshed += 1;
                             }
@@ -1972,7 +2594,7 @@ impl FileIndex {
                 if invalidates_meta {
                     let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
                     for slot in all_slots {
-                        if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
+                        if (u16::from(self.flags[slot as usize]) & FLAG_TOMBSTONE) == 0 {
                             if self.refresh_slot_metadata(slot, provider, path_buf) {
                                 report.metadata_refreshed += 1;
                             } else {
@@ -2194,7 +2816,7 @@ impl FileIndex {
         let mut report = MetadataRefreshReport::default();
         let mut path_buf = String::with_capacity(256);
         for slot in 0..self.len() {
-            let f = self.flags[slot];
+            let f = u16::from(self.flags[slot]);
             if (f & FLAG_TOMBSTONE) == 0 && (f & FLAG_METADATA_STALE) != 0 {
                 if self.refresh_slot_metadata(slot as u32, Some(provider), &mut path_buf) {
                     report.refreshed += 1;
@@ -2236,7 +2858,7 @@ impl FileIndex {
         // State: 0 = unknown, 1 = visiting (cycle guard), 2 = alive, 3 = dead.
         let mut state = vec![0u8; n];
         for i in 0..n {
-            if (self.flags[i] & FLAG_TOMBSTONE) != 0 && !pinned_pending[i] {
+            if (u16::from(self.flags[i]) & FLAG_TOMBSTONE) != 0 && !pinned_pending[i] {
                 state[i] = 3;
             }
         }
@@ -2278,23 +2900,26 @@ impl FileIndex {
         }
         let mut rebuilt = Self::with_capacity(live_count, 22);
         let mut remap = vec![ROOT_PARENT; n];
+        let mut name_buf = String::with_capacity(64);
 
         for old_slot in 0..n {
             if state[old_slot] != 2 {
                 continue;
             }
-            let name = self.display_name(old_slot as u32).to_owned();
-            let base_flags = self.flags[old_slot] & !(FLAG_TOMBSTONE | FLAG_MIXED_CASE);
+            name_buf.clear();
+            self.write_display_name(old_slot as u32, &mut name_buf);
+            let old_flags = u16::from(self.flags[old_slot]);
+            let base_flags = old_flags & !(FLAG_TOMBSTONE | FLAG_MIXED_CASE);
             let new_slot = rebuilt
                 .try_push_entry_raw(
                     self.parents[old_slot],
-                    &name,
-                    self.sizes[old_slot],
+                    &name_buf,
+                    self.size_at(old_slot),
                     self.mtimes[old_slot],
                     base_flags,
                 )
                 .expect("compaction shrinks index and cannot exceed capacity");
-            if pinned_pending[old_slot] && (self.flags[old_slot] & FLAG_TOMBSTONE) != 0 {
+            if pinned_pending[old_slot] && (old_flags & FLAG_TOMBSTONE) != 0 {
                 rebuilt.mark_tombstone_slot(new_slot);
             }
             remap[old_slot] = new_slot;
@@ -2330,9 +2955,9 @@ impl FileIndex {
             v.root_slot = remapped_root;
             new_volumes.push(v);
 
-            let mut map: FxHashMap<u64, u32> = self.mft_to_slot[vi]
+            let mut pairs: Vec<(u64, u32)> = self.mft_to_slot[vi]
                 .iter()
-                .filter_map(|(&fid, &old_slot)| {
+                .filter_map(|(fid, old_slot)| {
                     let ns = *remap.get(old_slot as usize)?;
                     (ns != ROOT_PARENT).then_some((fid, ns))
                 })
@@ -2350,16 +2975,16 @@ impl FileIndex {
                 if live_extra.is_empty() {
                     continue;
                 }
-                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(fid) {
+                if !pairs.iter().any(|&(pfid, _)| pfid == fid) {
                     let promoted = live_extra.remove(0);
-                    e.insert(promoted);
+                    pairs.push((fid, promoted));
                 }
                 if !live_extra.is_empty() {
                     extra_map.insert(fid, live_extra);
                 }
             }
 
-            new_mft_maps.push(map);
+            new_mft_maps.push(MftSlotTable::from_pairs(pairs));
             new_extra_maps.push(extra_map);
 
             let renames = self.pending_renames[vi]
@@ -2380,7 +3005,9 @@ impl FileIndex {
         rebuilt.pending_renames = new_pending_renames;
         rebuilt.pending_orphans = new_pending_orphans;
         rebuilt.pre_orphan_sync_state = new_pre_orphan_sync_state;
+        rebuilt.index_id = self.index_id;
         rebuilt.version = self.version.wrapping_add(1);
+        rebuilt.shrink_to_fit();
         debug_assert!(rebuilt.validate_invariants().is_ok());
         *self = rebuilt;
     }
@@ -2392,24 +3019,48 @@ impl FileIndex {
         let dir_count = self
             .flags
             .iter()
-            .filter(|&&f| (f & FLAG_IS_DIR) != 0 && (f & FLAG_TOMBSTONE) == 0)
+            .filter(|&&f| {
+                let fu = u16::from(f);
+                (fu & FLAG_IS_DIR) != 0 && (fu & FLAG_TOMBSTONE) == 0
+            })
             .count();
 
         let hot_bytes = self.name_lower_slab.capacity()
             + self.name_spans.capacity() * size_of::<NameSpan>()
             + self.sig_masks.capacity() * size_of::<u64>();
         let cold_bytes = self.parents.capacity() * size_of::<u32>()
-            + self.sizes.capacity() * size_of::<u64>()
+            + self.sizes_u32.capacity() * size_of::<u32>()
+            + self.large_sizes.capacity() * (size_of::<u32>() + size_of::<u64>() + 8)
             + self.mtimes.capacity() * size_of::<u32>()
-            + self.flags.capacity() * size_of::<u16>();
-        let orig_bytes =
-            self.orig_refs.capacity() * size_of::<OrigNameRef>() + self.name_orig_slab.capacity();
-        let mft_map_bytes: usize = self
-            .mft_to_slot
+            + self.flags.capacity() * size_of::<u8>();
+        let orig_bytes = self.ascii_case_slots.capacity() * size_of::<u32>()
+            + self.ascii_case_masks.capacity() * size_of::<u64>()
+            + self.orig_refs.capacity() * size_of::<OrigNameRef>()
+            + self.name_orig_slab.capacity();
+        let mft_map_bytes: usize = self.mft_to_slot.iter().map(MftSlotTable::heap_bytes).sum();
+        let extra_map_bytes: usize = self
+            .mft_extra_slots
             .iter()
-            .map(|m| m.capacity() * (size_of::<u64>() + size_of::<u32>() + 8))
+            .map(|m| {
+                m.capacity() * (size_of::<u64>() + size_of::<Vec<u32>>() + 8)
+                    + m.values()
+                        .map(|v| v.capacity() * size_of::<u32>())
+                        .sum::<usize>()
+            })
             .sum();
-        let lookup_bytes = self.ext_table.heap_bytes() + mft_map_bytes;
+        let pending_bytes: usize = self
+            .pending_renames
+            .iter()
+            .map(|m| m.capacity() * (size_of::<u64>() + size_of::<PendingRename>() + 8))
+            .sum::<usize>()
+            + self
+                .pending_orphans
+                .iter()
+                .map(|v| v.capacity() * size_of::<UsnChangeEvent>())
+                .sum::<usize>()
+            + self.volumes.capacity() * size_of::<IndexedVolumeMeta>();
+        let lookup_bytes =
+            self.ext_table.heap_bytes() + mft_map_bytes + extra_map_bytes + pending_bytes;
         let total_bytes = hot_bytes + cold_bytes + orig_bytes + lookup_bytes;
 
         IndexMemoryBreakdown {
@@ -2527,6 +3178,7 @@ impl FileIndex {
             file_seq += 1;
         }
 
+        index.shrink_to_fit();
         index
     }
 }
@@ -3028,7 +3680,7 @@ mod tests {
         let mut idx = FileIndex::from_mft_scan_result('C', scan).expect("build UsnEnum index");
         assert_eq!(idx.stale_metadata_count(), 1);
         let slot = idx.slot_for_file_id(0, 42).unwrap();
-        assert_ne!(idx.flags[slot as usize] & FLAG_METADATA_STALE, 0);
+        assert_ne!(u16::from(idx.flags[slot as usize]) & FLAG_METADATA_STALE, 0);
 
         struct MockProvider;
         impl MetadataProvider for MockProvider {
@@ -3375,7 +4027,7 @@ mod tests {
         let file_slot = (0..real_idx.len() as u32)
             .find(|&s| real_idx.display_name(s) == "real_payload.txt")
             .expect("real_payload.txt slot");
-        real_idx.sizes[file_slot as usize] = 0;
+        real_idx.set_size_at(file_slot as usize, 0);
         real_idx.mark_stale_slot(file_slot);
         assert_eq!(real_idx.stale_metadata_count(), 1);
 

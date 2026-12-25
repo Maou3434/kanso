@@ -199,16 +199,16 @@ fn snapshot_rejects_corrupt_magic_version_checksum_and_truncation() {
     fs::write(&p_ver, &bad_ver).unwrap();
     assert!(load_snapshot_mmap(&p_ver).is_err());
 
-    // 3a. Header digest corruption (bytes 64..96 hold the stored blake3 digest)
+    // 3a. Header digest corruption (bytes 80..112 hold the stored blake3 digest)
     let mut bad_digest = raw.clone();
-    bad_digest[80] ^= 0xFF;
+    bad_digest[96] ^= 0xFF;
     let p_digest = dir.join("bad_digest.bin");
     fs::write(&p_digest, &bad_digest).unwrap();
     assert!(load_snapshot_mmap(&p_digest).is_err());
 
-    // 3b. Payload start corruption (payload starts at byte 96 in KIDX v2)
+    // 3b. Payload start corruption (payload starts at byte 112 in KIDX v3)
     let mut bad_payload_head = raw.clone();
-    bad_payload_head[96] ^= 0xFF;
+    bad_payload_head[112] ^= 0xFF;
     let p_payload_head = dir.join("bad_payload_head.bin");
     fs::write(&p_payload_head, &bad_payload_head).unwrap();
     assert!(load_snapshot_mmap(&p_payload_head).is_err());

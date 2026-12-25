@@ -188,6 +188,53 @@ impl CrawledTree {
     }
 }
 
+/// Compact 24-byte directory entry referencing UTF-8 name bytes inside [`CompactCrawledTree::name_slab`]
+/// (zero per-entry heap `String` allocation).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactCrawledEntry {
+    pub parent_slot: u32,
+    pub name_offset: u32,
+    pub name_len: u16,
+    pub flags: u16,
+    pub mtime_unix_secs: u32,
+    pub size: u64,
+}
+
+/// Flat slab-backed directory tree emitted by [`crawl_directory_compact_cancellable`].
+#[derive(Clone, Debug)]
+pub struct CompactCrawledTree {
+    pub root: PathBuf,
+    pub name_slab: Vec<u8>,
+    pub entries: Vec<CompactCrawledEntry>,
+    pub skipped_dirs: usize,
+    pub diagnostics: CrawlDiagnostics,
+}
+
+impl CompactCrawledTree {
+    /// Returns the UTF-8 filename slice referenced by `entry`.
+    #[inline]
+    #[must_use]
+    pub fn name_at(&self, entry: &CompactCrawledEntry) -> &str {
+        let start = entry.name_offset as usize;
+        let end = start.saturating_add(entry.name_len as usize);
+        std::str::from_utf8(&self.name_slab[start..end]).unwrap_or("")
+    }
+
+    /// Returns total heap bytes owned by `entries` and `name_slab` (excluding allocator overhead).
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<CompactCrawledEntry>()
+            + self.name_slab.capacity()
+    }
+
+    /// Returns whether this crawl completed without unexpected skips or enumeration errors.
+    #[must_use]
+    pub const fn completeness(&self) -> CrawlCompleteness {
+        self.diagnostics.completeness()
+    }
+}
+
 /// Live filesystem watch event kind from `ReadDirectoryChangesW`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchEventKind {
@@ -462,6 +509,328 @@ pub fn crawl_directory_parallel_cancellable(
         skipped_dirs,
         diagnostics,
     })
+}
+
+/// Crawls `root` in parallel using a flat UTF-8 `name_slab` and 24-byte [`CompactCrawledEntry`]
+/// records (avoiding per-entry heap `String` allocations across 1M+ file trees).
+pub fn crawl_directory_compact_cancellable(
+    root: &Path,
+    num_threads: usize,
+    cancel: &AtomicBool,
+    skip_dir_names: &[&str],
+) -> Result<CompactCrawledTree, CrawlError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CrawlError::Cancelled);
+    }
+    if !root.exists() {
+        return Err(CrawlError::RootNotFound);
+    }
+    let worker_count = num_threads.clamp(1, 32);
+    let skip_set: Arc<Vec<String>> = Arc::new(
+        skip_dir_names
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
+
+    struct PendingDir {
+        parent_slot: u32,
+        path: PathBuf,
+    }
+
+    struct SharedState {
+        queue: Vec<PendingDir>,
+        name_slab: Vec<u8>,
+        entries: Vec<CompactCrawledEntry>,
+        diagnostics: CrawlDiagnostics,
+        capacity_exceeded: bool,
+        cancelled: bool,
+        done: bool,
+    }
+
+    let root_name = root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    let root_bytes = root_name.as_bytes();
+    let root_name_len = u16::try_from(root_bytes.len()).map_err(|_| CrawlError::SlotCapacityExceeded)?;
+
+    let state = Arc::new((
+        Mutex::new(SharedState {
+            queue: vec![PendingDir {
+                parent_slot: 0,
+                path: root.to_path_buf(),
+            }],
+            name_slab: root_bytes.to_vec(),
+            entries: vec![CompactCrawledEntry {
+                parent_slot: u32::MAX,
+                name_offset: 0,
+                name_len: root_name_len,
+                flags: RECORD_FLAG_IS_DIR,
+                mtime_unix_secs: 0,
+                size: 0,
+            }],
+            diagnostics: CrawlDiagnostics::default(),
+            capacity_exceeded: false,
+            cancelled: false,
+            done: false,
+        }),
+        Condvar::new(),
+    ));
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let panicked_workers = Arc::new(AtomicUsize::new(0));
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let state = Arc::clone(&state);
+            let active = Arc::clone(&active_workers);
+            let panicked = Arc::clone(&panicked_workers);
+            let skip_set = Arc::clone(&skip_set);
+            let spawn_res = thread::Builder::new()
+                .name("kanso-fs-crawl".to_owned())
+                .spawn_scoped(scope, move || {
+                    let mut local_entries: Vec<CompactCrawledEntry> = Vec::with_capacity(256);
+                    let mut local_slab: Vec<u8> = Vec::with_capacity(4096);
+                    let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
+                    let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
+                    let mut holding_active = false;
+
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        loop {
+                            let task = {
+                                let (lock, cvar) = &*state;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if cancel.load(Ordering::Acquire) {
+                                        guard.cancelled = true;
+                                        guard.done = true;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    if guard.capacity_exceeded || guard.cancelled {
+                                        guard.done = true;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    if let Some(dir) = guard.queue.pop() {
+                                        active.fetch_add(1, Ordering::AcqRel);
+                                        holding_active = true;
+                                        break Some(dir);
+                                    }
+                                    if guard.done || active.load(Ordering::Acquire) == 0 {
+                                        guard.done = true;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+
+                            let Some(dir) = task else {
+                                break;
+                            };
+
+                            local_entries.clear();
+                            local_slab.clear();
+                            local_subdirs.clear();
+                            local_reparse_skips.clear();
+                            let read_res = read_dir_compact(
+                                &dir.path,
+                                dir.parent_slot,
+                                cancel,
+                                &skip_set,
+                                &mut local_entries,
+                                &mut local_slab,
+                                &mut local_subdirs,
+                                &mut local_reparse_skips,
+                            );
+
+                            {
+                                let (lock, cvar) = &*state;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if cancel.load(Ordering::Acquire) {
+                                    guard.cancelled = true;
+                                    guard.done = true;
+                                    active.fetch_sub(1, Ordering::AcqRel);
+                                    holding_active = false;
+                                    cvar.notify_all();
+                                    break;
+                                }
+                                for rp in local_reparse_skips.drain(..) {
+                                    guard
+                                        .diagnostics
+                                        .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
+                                }
+                                let mut pushed_subdirs = 0usize;
+                                match read_res {
+                                    Ok(false) => {
+                                        guard.cancelled = true;
+                                        guard.done = true;
+                                    }
+                                    Ok(true) => {
+                                        let base_slot = guard.entries.len();
+                                        let new_total =
+                                            base_slot.saturating_add(local_entries.len());
+                                        let slab_base = guard.name_slab.len();
+                                        let new_slab = slab_base.saturating_add(local_slab.len());
+                                        if u32::try_from(new_total).is_err()
+                                            || new_total >= u32::MAX as usize
+                                            || u32::try_from(new_slab).is_err()
+                                        {
+                                            guard.capacity_exceeded = true;
+                                            guard.done = true;
+                                        } else {
+                                            let base_off = slab_base as u32;
+                                            guard.name_slab.extend_from_slice(&local_slab);
+                                            guard.entries.reserve(local_entries.len());
+                                            for mut e in local_entries.drain(..) {
+                                                e.name_offset += base_off;
+                                                guard.entries.push(e);
+                                            }
+                                            pushed_subdirs = local_subdirs.len();
+                                            for (rel_idx, subpath) in local_subdirs.drain(..) {
+                                                let slot_u32 = (base_slot + rel_idx) as u32;
+                                                guard.queue.push(PendingDir {
+                                                    parent_slot: slot_u32,
+                                                    path: subpath,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        guard.diagnostics.record_skip(reason, &dir.path);
+                                    }
+                                }
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                holding_active = false;
+                                if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
+                                    guard.done = true;
+                                }
+                                if guard.done
+                                    || guard.capacity_exceeded
+                                    || guard.cancelled
+                                    || pushed_subdirs > 1
+                                {
+                                    cvar.notify_all();
+                                } else if pushed_subdirs == 1 {
+                                    cvar.notify_one();
+                                }
+                            }
+                        }
+                    }));
+
+                    if outcome.is_err() {
+                        panicked.fetch_add(1, Ordering::AcqRel);
+                        if holding_active {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        let (lock, cvar) = &*state;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.done = true;
+                        cvar.notify_all();
+                    }
+                });
+            match spawn_res {
+                Ok(h) => handles.push(h),
+                Err(e) if handles.is_empty() => return Err(CrawlError::Io(e.to_string())),
+                Err(_) => break,
+            }
+        }
+
+        for h in handles {
+            if h.join().is_err() {
+                panicked_workers.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Ok(())
+    })?;
+
+    let panic_count = panicked_workers.load(Ordering::Acquire);
+    if panic_count > 0 {
+        return Err(CrawlError::WorkerPanicked { count: panic_count });
+    }
+
+    let (lock, _) = &*state;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.cancelled || cancel.load(Ordering::Acquire) {
+        return Err(CrawlError::Cancelled);
+    }
+    if guard.capacity_exceeded {
+        return Err(CrawlError::SlotCapacityExceeded);
+    }
+    let diagnostics = std::mem::take(&mut guard.diagnostics);
+    let skipped_dirs = diagnostics.unexpected_skip_count();
+    let mut name_slab = std::mem::take(&mut guard.name_slab);
+    let mut entries = std::mem::take(&mut guard.entries);
+    name_slab.shrink_to_fit();
+    entries.shrink_to_fit();
+    Ok(CompactCrawledTree {
+        root: root.to_path_buf(),
+        name_slab,
+        entries,
+        skipped_dirs,
+        diagnostics,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_dir_compact(
+    dir: &Path,
+    parent_slot: u32,
+    cancel: &AtomicBool,
+    skip_dir_names: &[String],
+    out_entries: &mut Vec<CompactCrawledEntry>,
+    out_slab: &mut Vec<u8>,
+    out_subdirs: &mut Vec<(usize, PathBuf)>,
+    out_reparse_skips: &mut Vec<PathBuf>,
+) -> Result<bool, CrawlSkipReason> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::read_dir_win32_compact(
+            dir,
+            parent_slot,
+            cancel,
+            skip_dir_names,
+            out_entries,
+            out_slab,
+            out_subdirs,
+            out_reparse_skips,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut temp = Vec::new();
+        let res = read_dir_fast(
+            dir,
+            parent_slot,
+            cancel,
+            skip_dir_names,
+            &mut temp,
+            out_subdirs,
+            out_reparse_skips,
+        )?;
+        for e in temp {
+            let bytes = e.name.as_bytes();
+            let Ok(name_len) = u16::try_from(bytes.len()) else {
+                continue;
+            };
+            let Ok(name_offset) = u32::try_from(out_slab.len()) else {
+                continue;
+            };
+            out_slab.extend_from_slice(bytes);
+            out_entries.push(CompactCrawledEntry {
+                parent_slot: e.parent_slot,
+                name_offset,
+                name_len,
+                flags: e.flags,
+                mtime_unix_secs: e.mtime_unix_secs,
+                size: e.size,
+            });
+        }
+        Ok(res)
+    }
 }
 
 fn should_skip_dir_name(name: &str, skip_dir_names: &[String]) -> bool {
@@ -845,6 +1214,138 @@ mod win_imp {
             // SAFETY: `handle` is an open `FindFirstFileExW` search handle.
             if unsafe { FindNextFileW(handle, &raw mut find_data) } == 0 {
                 // SAFETY: Reads thread-local Win32 error code immediately after failed call.
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NO_MORE_FILES {
+                    enum_err = Some(err);
+                }
+                break;
+            }
+        }
+
+        // SAFETY: Closes search handle opened by `FindFirstFileExW`.
+        unsafe {
+            let _ = FindClose(handle);
+        }
+
+        if cancelled {
+            Ok(false)
+        } else if let Some(err) = enum_err {
+            Err(map_win32_skip_reason(err))
+        } else {
+            Ok(true)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_dir_win32_compact(
+        dir: &Path,
+        parent_slot: u32,
+        cancel: &AtomicBool,
+        skip_dir_names: &[String],
+        out_entries: &mut Vec<CompactCrawledEntry>,
+        out_slab: &mut Vec<u8>,
+        out_subdirs: &mut Vec<(usize, PathBuf)>,
+        out_reparse_skips: &mut Vec<PathBuf>,
+    ) -> Result<bool, CrawlSkipReason> {
+        let pattern = to_extended_pattern(dir);
+        // SAFETY: `WIN32_FIND_DATAW` is a POD Win32 struct valid when zero-initialized.
+        let mut find_data: WIN32_FIND_DATAW = unsafe { MaybeUninit::zeroed().assume_init() };
+        // SAFETY: `pattern` is NUL-terminated UTF-16 and `find_data` is valid writable memory.
+        let handle = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FindExInfoBasic,
+                (&raw mut find_data).cast(),
+                FindExSearchNameMatch,
+                ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: Thread-local Win32 error code immediately after failed call.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_FILES {
+                return Ok(true);
+            }
+            return Err(map_win32_skip_reason(err));
+        }
+
+        let mut enum_err: Option<u32> = None;
+        let mut cancelled = false;
+        let mut seen = 0usize;
+        let mut name_scratch = String::with_capacity(64);
+        loop {
+            if (seen & 255) == 0 && cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            seen += 1;
+
+            let name_len_u16 = find_data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(find_data.cFileName.len());
+            let slice = &find_data.cFileName[..name_len_u16];
+            let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
+            if !is_dot && name_len_u16 > 0 {
+                name_scratch.clear();
+                for ch in std::char::decode_utf16(slice.iter().copied()) {
+                    name_scratch.push(ch.unwrap_or(std::char::REPLACEMENT_CHARACTER));
+                }
+                let bytes = name_scratch.as_bytes();
+                if let (Ok(name_offset), Ok(name_len)) =
+                    (u32::try_from(out_slab.len()), u16::try_from(bytes.len()))
+                {
+                    let attrs = find_data.dwFileAttributes;
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                    let mut flags = if is_dir { RECORD_FLAG_IS_DIR } else { 0 };
+                    if (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 {
+                        flags |= RECORD_FLAG_HIDDEN;
+                    }
+                    if (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 {
+                        flags |= RECORD_FLAG_SYSTEM;
+                    }
+                    if is_reparse {
+                        flags |= RECORD_FLAG_REPARSE;
+                    }
+
+                    let size = if is_dir {
+                        0
+                    } else {
+                        ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64)
+                    };
+                    let ft = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                        | (find_data.ftLastWriteTime.dwLowDateTime as u64);
+                    let mtime_unix_secs = ntfs_filetime_to_unix_secs(ft);
+
+                    let rel_idx = out_entries.len();
+                    out_slab.extend_from_slice(bytes);
+                    out_entries.push(CompactCrawledEntry {
+                        parent_slot,
+                        name_offset,
+                        name_len,
+                        flags,
+                        mtime_unix_secs,
+                        size,
+                    });
+
+                    if is_dir {
+                        let os_name = OsString::from_wide(slice);
+                        if is_reparse {
+                            out_reparse_skips.push(dir.join(&os_name));
+                        } else if !should_skip_dir_name(&name_scratch, skip_dir_names) {
+                            out_subdirs.push((rel_idx, dir.join(&os_name)));
+                        }
+                    }
+                }
+            }
+
+            // SAFETY: `handle` is an open `FindFirstFileExW` search handle.
+            if unsafe { FindNextFileW(handle, &raw mut find_data) } == 0 {
+                // SAFETY: Thread-local Win32 error code immediately after failed call.
                 let err = unsafe { GetLastError() };
                 if err != ERROR_NO_MORE_FILES {
                     enum_err = Some(err);

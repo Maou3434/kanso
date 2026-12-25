@@ -7,8 +7,8 @@ use crate::persistence::{load_snapshot_mmap, save_snapshot};
 use crate::store::{FileIndex, VolumeSyncState};
 use kanso_win32::{
     CrawlCompleteness, CrawlDiagnostics, MftScanDiagnostics, ScanCompleteness,
-    crawl_directory_parallel, crawl_directory_parallel_cancellable, is_process_elevated,
-    logical_cpu_count, scan_volume_raw_mft, scan_volume_usn_enum,
+    crawl_directory_compact_cancellable, crawl_directory_parallel, is_process_elevated,
+    logical_cpu_count, scan_volume_raw_mft, scan_volume_raw_mft_streaming, scan_volume_usn_enum,
 };
 use std::path::{Path, PathBuf};
 
@@ -61,13 +61,14 @@ pub fn index_directories_cancellable(
         return Err(IndexerError::Crawl(kanso_win32::CrawlError::RootNotFound));
     }
     let n = threads.unwrap_or_else(|| logical_cpu_count().clamp(2, 16));
-    let mut trees = Vec::with_capacity(roots.len());
+    let mut index = FileIndex::new();
     let mut merged_diag = CrawlDiagnostics::default();
     let mut skipped_dirs = 0usize;
     let mut is_complete = true;
+    let mut indexed_any = false;
 
     for root in roots {
-        match crawl_directory_parallel_cancellable(root, n, cancel, skip_dir_names) {
+        match crawl_directory_compact_cancellable(root, n, cancel, skip_dir_names) {
             Ok(tree) => {
                 skipped_dirs = skipped_dirs.saturating_add(tree.skipped_dirs);
                 merged_diag.skipped_access_denied += tree.diagnostics.skipped_access_denied;
@@ -85,23 +86,24 @@ pub fn index_directories_cancellable(
                 if tree.diagnostics.completeness() != CrawlCompleteness::Complete {
                     is_complete = false;
                 }
-                trees.push(tree);
+                index.try_append_compact_tree(tree)?;
+                indexed_any = true;
             }
             Err(kanso_win32::CrawlError::Cancelled) => {
                 return Err(IndexerError::Crawl(kanso_win32::CrawlError::Cancelled));
             }
-            Err(err) if trees.is_empty() && roots.len() == 1 => return Err(err.into()),
+            Err(err) if !indexed_any && roots.len() == 1 => return Err(err.into()),
             Err(_) => {
                 is_complete = false;
             }
         }
     }
 
-    if trees.is_empty() {
+    if !indexed_any {
         return Err(IndexerError::Crawl(kanso_win32::CrawlError::RootNotFound));
     }
 
-    let index = FileIndex::try_from_crawled_trees(trees)?;
+    index.shrink_to_fit();
     let info = IndexBuildInfo {
         backend_used: "parallel-findfirstex-large-fetch",
         elevated: is_process_elevated(),
@@ -137,60 +139,75 @@ pub fn index_all_ntfs_volumes(
     let mut indexed_any = false;
 
     for &drive in drives {
-        let scan_res = match mode {
-            IndexerMode::UsnEnum => scan_volume_usn_enum(drive),
-            IndexerMode::RawMft | IndexerMode::Auto => scan_volume_raw_mft(drive),
-            IndexerMode::ParallelCrawl => continue,
-        };
-        match scan_res {
-            Ok(mut scan) => {
-                let diag = scan.diagnostics.clone();
-                let invalidated = scan.journal_invalidated_during_scan();
-                let checkpoint = scan.handoff_checkpoint();
-                let sync_state = if invalidated {
-                    VolumeSyncState::NeedsRescan
-                } else if checkpoint.is_none() {
-                    if diag.completeness == ScanCompleteness::Complete {
-                        VolumeSyncState::Offline
+        match mode {
+            IndexerMode::UsnEnum => match scan_volume_usn_enum(drive) {
+                Ok(mut scan) => {
+                    let diag = scan.diagnostics.clone();
+                    let invalidated = scan.journal_invalidated_during_scan();
+                    let checkpoint = scan.handoff_checkpoint();
+                    let sync_state = if invalidated {
+                        VolumeSyncState::NeedsRescan
+                    } else if checkpoint.is_none() {
+                        if diag.completeness == ScanCompleteness::Complete {
+                            VolumeSyncState::Offline
+                        } else {
+                            VolumeSyncState::Partial
+                        }
+                    } else if diag.completeness == ScanCompleteness::Complete {
+                        VolumeSyncState::InSync
                     } else {
                         VolumeSyncState::Partial
-                    }
-                } else if diag.completeness == ScanCompleteness::Complete {
-                    VolumeSyncState::InSync
-                } else {
-                    VolumeSyncState::Partial
-                };
-                if matches!(
-                    diag.backend,
-                    kanso_win32::MftScanBackend::UsnEnum
-                        | kanso_win32::MftScanBackend::RawMftFallbackToUsnEnum
-                ) {
+                    };
                     for rec in &mut scan.records {
                         if rec.file_id != kanso_win32::NTFS_ROOT_RECORD_ID {
                             rec.flags |= crate::store::FLAG_METADATA_STALE;
                         }
                     }
-                }
-                if let Ok(vol_idx) =
-                    index.try_add_mft_volume(drive, scan.records, checkpoint, sync_state)
-                {
-                    indexed_any = true;
-                    last_backend = diag.backend.as_str();
-                    if !mft_scan_is_complete(
-                        diag.completeness == ScanCompleteness::Complete,
-                        invalidated,
-                        index.volume_sync_state(vol_idx),
-                    ) {
+                    if let Ok(vol_idx) =
+                        index.try_add_mft_volume(drive, scan.records, checkpoint, sync_state)
+                    {
+                        indexed_any = true;
+                        last_backend = diag.backend.as_str();
+                        if !mft_scan_is_complete(
+                            diag.completeness == ScanCompleteness::Complete,
+                            invalidated,
+                            index.volume_sync_state(vol_idx),
+                        ) {
+                            all_complete = false;
+                        }
+                        last_diag = Some(diag);
+                    } else {
                         all_complete = false;
                     }
-                    last_diag = Some(diag);
-                } else {
+                }
+                Err(_) => {
                     all_complete = false;
                 }
+            },
+            IndexerMode::RawMft | IndexerMode::Auto => {
+                match index.try_add_mft_volume_streaming(drive, |cb| {
+                    scan_volume_raw_mft_streaming(drive, cb)
+                }) {
+                    Ok((vol_idx, meta)) => {
+                        indexed_any = true;
+                        let diag = meta.diagnostics.clone();
+                        let invalidated = meta.journal_invalidated_during_scan();
+                        last_backend = diag.backend.as_str();
+                        if !mft_scan_is_complete(
+                            diag.completeness == ScanCompleteness::Complete,
+                            invalidated,
+                            index.volume_sync_state(vol_idx),
+                        ) {
+                            all_complete = false;
+                        }
+                        last_diag = Some(diag);
+                    }
+                    Err(_) => {
+                        all_complete = false;
+                    }
+                }
             }
-            Err(_) => {
-                all_complete = false;
-            }
+            IndexerMode::ParallelCrawl => continue,
         }
     }
 
@@ -289,16 +306,19 @@ pub fn index_volume(
     };
 
     if use_mft {
-        match scan_volume_raw_mft(drive_letter) {
-            Ok(scan) => {
-                let diag = scan.diagnostics.clone();
-                let invalidated = scan.journal_invalidated_during_scan();
+        let mut index = FileIndex::new();
+        match index
+            .try_add_mft_volume_streaming(drive_letter, |cb| {
+                scan_volume_raw_mft_streaming(drive_letter, cb)
+            }) {
+            Ok((vol_idx, meta)) => {
+                let invalidated = meta.journal_invalidated_during_scan();
+                let diag = meta.diagnostics;
                 let backend_used = diag.backend.as_str();
-                let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
                 let is_complete = mft_scan_is_complete(
                     diag.completeness == ScanCompleteness::Complete,
                     invalidated,
-                    index.volume_sync_state(0),
+                    index.volume_sync_state(vol_idx),
                 );
                 let entries = index.len();
                 return Ok((
@@ -316,9 +336,11 @@ pub fn index_volume(
             }
             // In Auto mode, gracefully fall back to unprivileged parallel crawling on non-NTFS
             // volumes, mapped/subst drives, or restricted handles.
-            Err(err) if should_fallback_to_crawl(mode, &err) => {}
-            Err(err) => return Err(err.into()),
+            Err(IndexerError::Mft(err)) if should_fallback_to_crawl(mode, &err) => {}
+            Err(err) => return Err(err),
         }
+        // Keep `scan_volume_raw_mft` referenced only in tests / direct callers.
+        let _ = scan_volume_raw_mft;
     }
 
     if mode == IndexerMode::UsnEnum {

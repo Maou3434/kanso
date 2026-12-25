@@ -29,7 +29,8 @@ use kanso_win32::mft::{
 use kanso_win32::windows::extract_exe_stem_from_lnk_bytes;
 use kanso_win32::{
     DirectoryWatcher, ResourceTimer, SystemMetricsSnapshot, SystemTelemetrySampler, WatchEventKind,
-    bgra_has_non_black, compute_reserved_work_area, crawl_directory_parallel, downsample_rgba_box,
+    bgra_has_non_black, compute_reserved_work_area, crawl_directory_compact_cancellable,
+    crawl_directory_parallel, downsample_rgba_box,
     enumerate_local_volumes, is_shell_flyout_exe_stem, logical_cpu_count, map_vk_to_taskbar_slot,
     primary_monitor_geometry, sample_process_resources,
 };
@@ -376,4 +377,46 @@ fn mft_malformed_filename_attr_non_ascii_lnk_and_forward_slash_crawl() {
     let mut watcher = DirectoryWatcher::start(dir.to_path_buf(), tx).expect("start watcher");
     watcher.stop();
     drop(watcher);
+}
+
+#[test]
+fn issue133_compact_crawler_matches_parallel_and_stays_under_80b_per_entry() {
+    let guard = TempDirGuard::new("kanso_w32_compact_crawl");
+    let root = guard.path();
+    for d in 0..8 {
+        let sub = root.join(format!("dir_{d:02}"));
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        for f in 0..16 {
+            std::fs::write(sub.join(format!("file_{d:02}_{f:02}.rs")), b"fn ok() {}\n")
+                .expect("write file");
+        }
+    }
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let regular = crawl_directory_parallel(root, 2).expect("regular crawl");
+    let compact =
+        crawl_directory_compact_cancellable(root, 2, &cancel, &[]).expect("compact crawl");
+
+    assert_eq!(compact.entries.len(), regular.entries.len());
+    assert_eq!(compact.skipped_dirs, regular.skipped_dirs);
+
+    let mut reg_items: Vec<(String, u64, u16)> = regular
+        .entries
+        .iter()
+        .map(|e| (e.name.clone(), e.size, e.flags))
+        .collect();
+    let mut cmp_items: Vec<(String, u64, u16)> = compact
+        .entries
+        .iter()
+        .map(|e| (compact.name_at(e).to_owned(), e.size, e.flags))
+        .collect();
+    reg_items.sort();
+    cmp_items.sort();
+    assert_eq!(cmp_items, reg_items);
+
+    let bpe = compact.heap_bytes() as f64 / compact.entries.len() as f64;
+    assert!(
+        bpe < 80.0,
+        "compact crawler exceeded 80 B/entry intermediate heap budget: {bpe:.2}"
+    );
 }

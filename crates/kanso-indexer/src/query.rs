@@ -620,7 +620,12 @@ impl SearchSession {
                 }
                 scanned += 1;
                 let idx = slot as usize;
-                let flags = index.flags.get(idx).copied().unwrap_or(FLAG_TOMBSTONE);
+                let flags = index
+                    .flags
+                    .get(idx)
+                    .copied()
+                    .map(u16::from)
+                    .unwrap_or(FLAG_TOMBSTONE);
                 if (flags & FLAG_TOMBSTONE) != 0 {
                     continue;
                 }
@@ -719,7 +724,7 @@ impl SearchSession {
                         }
 
                         let idx = slot as usize;
-                        let flags = index.flags[idx];
+                        let flags = u16::from(index.flags[idx]);
                         if (flags & FLAG_TOMBSTONE) != 0 {
                             continue;
                         }
@@ -741,7 +746,7 @@ impl SearchSession {
                                 stale_skipped += 1;
                                 continue;
                             }
-                            if !eval_cmp_u64(index.sizes[idx], sf.cmp, sf.bytes) {
+                            if !eval_cmp_u64(index.size_at(idx), sf.cmp, sf.bytes) {
                                 continue;
                             }
                         }
@@ -940,8 +945,8 @@ fn finalize_report(
                 .lower_name_bytes(a.0)
                 .cmp(index.lower_name_bytes(b.0))
                 .then_with(|| a.0.cmp(&b.0)),
-            SortOrder::SizeDesc => Reverse(index.sizes[a.0 as usize])
-                .cmp(&Reverse(index.sizes[b.0 as usize]))
+            SortOrder::SizeDesc => Reverse(index.size_at(a.0 as usize))
+                .cmp(&Reverse(index.size_at(b.0 as usize)))
                 .then_with(|| a.0.cmp(&b.0)),
             SortOrder::ModifiedDesc => Reverse(index.mtimes[a.0 as usize])
                 .cmp(&Reverse(index.mtimes[b.0 as usize]))
@@ -965,12 +970,12 @@ fn finalize_report(
         results.push(SearchResult {
             slot,
             score,
-            name: index.display_name(slot).to_owned(),
+            name: index.display_name(slot).into_owned(),
             full_path: path_buf.clone(),
-            size: index.sizes[idx],
+            size: index.size_at(idx),
             mtime_unix_secs: index.mtimes[idx],
-            is_dir: (index.flags[idx] & FLAG_IS_DIR) != 0,
-            metadata_stale: (index.flags[idx] & FLAG_METADATA_STALE) != 0,
+            is_dir: (u16::from(index.flags[idx]) & FLAG_IS_DIR) != 0,
+            metadata_stale: (u16::from(index.flags[idx]) & FLAG_METADATA_STALE) != 0,
         });
     }
 
@@ -1016,7 +1021,7 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
 
     let mut path_buf = String::with_capacity(128);
     for slot in 0..index.len() {
-        let flags = index.flags[slot];
+        let flags = u16::from(index.flags[slot]);
         if (flags & FLAG_IS_DIR) == 0 || (flags & FLAG_TOMBSTONE) != 0 {
             continue;
         }
@@ -1057,7 +1062,7 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
     let mut known_miss = vec![0u64; words];
     let mut trail: Vec<usize> = Vec::with_capacity(32);
     for slot in 0..index.len() {
-        let flags = index.flags[slot];
+        let flags = u16::from(index.flags[slot]);
         if (flags & FLAG_IS_DIR) == 0 || (flags & FLAG_TOMBSTONE) != 0 {
             continue;
         }
