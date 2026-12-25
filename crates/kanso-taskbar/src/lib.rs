@@ -595,16 +595,42 @@ fn deterministic_hue(seed: &str) -> f32 {
     ((hash % 12) as f32 * 30.0 + 195.0) % 360.0
 }
 
+fn normalize_exe_stem(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn is_launcher_stub_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "update" | "squirrel" | "launcher" | "rundll32" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn effective_window_stem(win: &DesktopWindow) -> String {
+    let stem = normalize_exe_stem(&win.exe_stem);
+    if !stem.is_empty() {
+        return stem;
+    }
+    std::path::Path::new(&win.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(normalize_exe_stem)
+        .unwrap_or_default()
+}
+
 fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool {
-    let win_stem = win.exe_stem.trim().to_ascii_lowercase();
+    let win_stem = effective_window_stem(win);
     if win_stem.is_empty() {
         return false;
     }
 
     // When the `.lnk` specifies an explicit target executable stem, trust it instead of falling
     // through to substring heuristics (prevents false merges like `obs.exe` -> "Obsidian").
+    // Exception: generic Squirrel/Electron launcher stubs (`Update.exe`, etc.) fall through to
+    // exact whole-word name matching so pinned apps absorb their real spawned windows.
     if let Some(ref raw_target) = pinned.target_exe_stem {
-        let target_stem = raw_target.trim().to_ascii_lowercase();
+        let target_stem = normalize_exe_stem(raw_target);
         if !target_stem.is_empty() {
             if target_stem == win_stem {
                 return true;
@@ -614,7 +640,9 @@ fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool
             {
                 return true;
             }
-            return false;
+            if !is_launcher_stub_stem(&target_stem) {
+                return false;
+            }
         }
     }
 
@@ -693,6 +721,14 @@ pub fn merge_taskbar_entries(
         }
     }
 
+    let mut empty_stem_pid_counts: std::collections::HashMap<u32, usize> =
+        std::collections::HashMap::new();
+    for (wi, win) in windows.iter().enumerate() {
+        if !used[wi] && win.pid > 0 && effective_window_stem(win).is_empty() {
+            *empty_stem_pid_counts.entry(win.pid).or_insert(0) += 1;
+        }
+    }
+
     let mut group_index: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(windows.len());
     let mut groups: Vec<(String, Vec<DesktopWindow>)> = Vec::new();
@@ -701,8 +737,11 @@ pub fn merge_taskbar_entries(
         if used[wi] {
             continue;
         }
-        let group_key = if !win.exe_stem.is_empty() {
-            format!("exe:{}", win.exe_stem)
+        let stem = effective_window_stem(win);
+        let group_key = if !stem.is_empty() {
+            format!("exe:{stem}")
+        } else if win.pid > 0 && empty_stem_pid_counts.get(&win.pid).copied().unwrap_or(0) > 1 {
+            format!("pid:{}", win.pid)
         } else {
             format!("hwnd:{}", win.hwnd)
         };
@@ -724,14 +763,15 @@ pub fn merge_taskbar_entries(
         let primary = &wins[0];
         let is_focused = wins.iter().any(|w| w.is_focused);
         let is_minimized = wins.iter().all(|w| w.is_minimized);
-        let label = if primary.exe_stem == "kanso-daemon" {
+        let primary_stem = effective_window_stem(primary);
+        let label = if primary_stem == "kanso-daemon" {
             if !primary.title.is_empty() {
                 primary.title.clone()
             } else {
                 "Kanso Studio".to_owned()
             }
-        } else if !primary.exe_stem.is_empty() {
-            let mut chars = primary.exe_stem.chars();
+        } else if !primary_stem.is_empty() {
+            let mut chars = primary_stem.chars();
             match chars.next() {
                 Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
                 None => primary.title.clone(),
@@ -745,7 +785,7 @@ pub fn merge_taskbar_entries(
             .unwrap_or(primary)
             .title
             .clone();
-        let icon_key = if primary.exe_stem == "kanso-daemon" {
+        let icon_key = if primary_stem == "kanso-daemon" {
             "kanso-studio".to_owned()
         } else if !primary.exe_path.is_empty() {
             primary.exe_path.clone()
@@ -1778,5 +1818,102 @@ mod tests {
             load_custom_order_from_paths(&order_path, &none_path),
             vec!["pin:browser".to_owned()]
         );
+    }
+
+    #[test]
+    fn issue95_groups_same_app_windows_across_case_launcher_stubs_and_pid_fallback() {
+        // 1. Mixed-case / whitespace / `.exe`-suffixed stems collapse to one entry.
+        let mixed_case = vec![
+            DesktopWindow {
+                hwnd: 10,
+                pid: 100,
+                title: "Window A".to_owned(),
+                exe_path: "C:\\Apps\\Antigravity.exe".to_owned(),
+                exe_stem: "Antigravity".to_owned(),
+                is_focused: true,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 20,
+                pid: 101,
+                title: "Window B".to_owned(),
+                exe_path: "C:\\Apps\\antigravity.exe".to_owned(),
+                exe_stem: "antigravity".to_owned(),
+                is_focused: false,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 30,
+                pid: 102,
+                title: "Window C".to_owned(),
+                exe_path: "C:\\Apps\\Antigravity.exe".to_owned(),
+                exe_stem: " ANTIGRAVITY.EXE ".to_owned(),
+                is_focused: false,
+                is_minimized: true,
+            },
+        ];
+        let grouped = merge_taskbar_entries(&[], &mixed_case, false);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].id, "exe:antigravity");
+        assert_eq!(grouped[0].windows.len(), 3);
+        assert!(grouped[0].is_focused);
+        assert!(!grouped[0].is_minimized);
+
+        // 2. Squirrel/Electron `Update.exe` launcher pin absorbs real spawned app windows.
+        let stub_pin = vec![PinnedShortcut {
+            name: "Antigravity".to_owned(),
+            lnk_path: "C:\\Pins\\Antigravity.lnk".to_owned(),
+            target_exe_stem: Some("Update".to_owned()),
+        }];
+        let pinned_merged = merge_taskbar_entries(&stub_pin, &mixed_case, true);
+        assert_eq!(pinned_merged.len(), 1);
+        assert_eq!(pinned_merged[0].id, "pin:antigravity");
+        assert_eq!(pinned_merged[0].windows.len(), 3);
+
+        // 3. Empty exe_stem falls back to exe_path stem, then pid, grouping safely.
+        let fallback_wins = vec![
+            DesktopWindow {
+                hwnd: 1,
+                pid: 555,
+                title: "First".to_owned(),
+                exe_path: "C:\\Apps\\MyTool.exe".to_owned(),
+                exe_stem: String::new(),
+                is_focused: false,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 2,
+                pid: 556,
+                title: "Second".to_owned(),
+                exe_path: "C:\\Apps\\mytool.exe".to_owned(),
+                exe_stem: String::new(),
+                is_focused: false,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 3,
+                pid: 999,
+                title: "Protected A".to_owned(),
+                exe_path: String::new(),
+                exe_stem: String::new(),
+                is_focused: false,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 4,
+                pid: 999,
+                title: "Protected B".to_owned(),
+                exe_path: String::new(),
+                exe_stem: String::new(),
+                is_focused: false,
+                is_minimized: false,
+            },
+        ];
+        let fb_grouped = merge_taskbar_entries(&[], &fallback_wins, false);
+        assert_eq!(fb_grouped.len(), 2);
+        assert_eq!(fb_grouped[0].id, "exe:mytool");
+        assert_eq!(fb_grouped[0].windows.len(), 2);
+        assert_eq!(fb_grouped[1].id, "pid:999");
+        assert_eq!(fb_grouped[1].windows.len(), 2);
     }
 }
