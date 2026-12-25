@@ -27,8 +27,9 @@ This document describes the lifecycle, high-resolution icon pipeline, native D3D
 ## 2. High-Resolution `64×64` Icon & Backdrop Pipeline (`crates/kanso-win32`, `crates/kanso-ui`)
 
 - **Apps & Pinned `.lnk` Icons (`windows.rs`)**:
-  - Resolves UWP `ApplicationFrameHost.exe` child window PIDs via `EnumChildWindows`.
-  - Queries `IShellItemImageFactory::GetImage(128×128, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)` first, falling back to `PrivateExtractIconsW(128×128)` and `SHGetFileInfoW`.
+  - Resolves pinned `.lnk` targets and AUMIDs via COM `IShellLinkW` + `IPropertyStore` (`PKEY_AppUserModel_ID`), skipping DOS 8.3 short stems and reading `SHGetPropertyStoreForWindow` on live HWNDs.
+  - Resolves UWP `ApplicationFrameHost.exe` child window PIDs via `EnumChildWindows` and caches resolved identity for minimized/suspended frames.
+  - Queries `shell:AppsFolder\<AUMID>` first for UWP/`WindowsApps`/generic hosts, then `IShellItemImageFactory::GetImage(128×128, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)`, falling back to `PrivateExtractIconsW(128×128)` and `SHGetFileInfoW`.
   - Downsamples via premultiplied-alpha box filtering (`downsample_rgba_box`) to crisp `64×64` straight RGBA, premultiplied and cached once per `icon_key` as GPU `ID2D1Bitmap1` textures in `D2dOverlayRenderer`.
 - **Live Desktop Backdrop Capture (`backdrop.rs`, `apps/kanso-daemon/src/main.rs`)**:
   - Overlay toggles `WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE` live via `OverlayWindow::set_exclude_from_capture` when switching **Hide in Screenshots** (`hide_in_screenshots`, default `true`; CLI flag `--show-in-screenshots`).
@@ -50,8 +51,8 @@ This document describes the lifecycle, high-resolution icon pipeline, native D3D
 ## 4. Drag-to-Reorder, Hover Tooltips & Global `Win + 1..0` Shortcuts
 
 - **Custom Icon Ordering & Legacy Migration (`crates/kanso-taskbar/src/lib.rs`)**:
-  - Pinned apps receive position-independent IDs (`pin:<lowercase_name>`) alongside running group IDs (`exe:<stem>` / `hwnd:<hwnd>`).
-  - Horizontal drags (`>= 6 pt`) dynamically reorder slots while clicks (`< 6 pt`) activate via `resolve_entry_activation`; icon context menus also expose **Move Left** / **Move Right**.
+  - Pinned apps receive position-independent IDs (`pin:<lowercase_name>`) alongside running group IDs (`exe:<stem>` / `aumid:<aumid>` / `pid:<pid>` / `hwnd:<hwnd>`), isolating shared-host processes (`javaw`, `pythonw`, `electron`, etc.) and persisting pinned-only order (`filter_persisted_pin_order`).
+  - Horizontal drags (`>= 6 pt`) dynamically reorder slots while clicks (`< 6 pt`) activate via `resolve_entry_activation`; icon context menus also expose **Move Left** / **Move Right** and **Close All Windows** for multi-window groups.
   - Persists strictly to `%LOCALAPPDATA%\Kanso\taskbar_order.txt` with automatic first-run migration from legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` (**zero Windows Registry edits**).
 - **Hover Tooltips & `Win + 1..0` Hook (`crates/kanso-win32/src/hotkeys.rs`)**:
   - Hovering any dock entry displays a click-through Liquid Glass tooltip pill with its `Win+1..0` shortcut badge (when enabled) and truncated window title.
