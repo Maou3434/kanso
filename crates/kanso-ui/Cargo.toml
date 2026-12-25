@@ -8,6 +8,7 @@ description = "Lightweight native Windows D3D11 + Direct2D + DirectWrite + Direc
 [dependencies]
 kanso-core.workspace = true
 taffy.workspace = true
+thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [

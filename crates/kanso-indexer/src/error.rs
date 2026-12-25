@@ -40,6 +40,18 @@ pub enum PersistenceError {
 }
 
 impl PersistenceError {
+    /// Returns `true` when callers should discard the snapshot and rebuild from scratch.
+    #[must_use]
+    pub const fn requires_rebuild(&self) -> bool {
+        !matches!(self, Self::AtomicReplaceFailed { .. })
+    }
+
+    /// Returns `true` when callers can recover cleanly (rebuild on load failure, keep previous on save failure).
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        true
+    }
+
     /// Converts this persistence error into a `std::io::Error` preserving `InvalidData` vs I/O kind.
     #[must_use]
     pub fn into_io_error(self) -> std::io::Error {
@@ -57,6 +69,14 @@ pub enum PoolError {
     WorkerPanicked { count: usize },
     #[error("search pool synchronization state is poisoned")]
     Poisoned,
+}
+
+impl PoolError {
+    /// Returns `true` when recreating the pool may restore service.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        true
+    }
 }
 
 /// Top-level structured error type for `kanso-indexer`.
@@ -109,5 +129,59 @@ impl IndexerError {
             Self::UsnPoll(e) => e.requires_full_rescan(),
             _ => false,
         }
+    }
+
+    /// Returns `true` when callers can retry, fall back, reconcile, or rebuild without crashing.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Mft(e) => e.is_recoverable(),
+            Self::UsnPoll(e) => e.is_recoverable(),
+            Self::Crawl(e) => e.is_recoverable(),
+            Self::Watcher(e) => e.is_recoverable(),
+            Self::Persistence(e) => e.is_recoverable(),
+            Self::Pool(e) => e.is_recoverable(),
+            Self::IncrementalSyncDisabled { .. }
+            | Self::JournalIdMismatch { .. }
+            | Self::JournalWrapped { .. } => true,
+            Self::CapacityExceeded { .. }
+            | Self::InvalidParent { .. }
+            | Self::InvalidVolumeIndex { .. }
+            | Self::PathResolve(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_errors_distinguish_recoverable_and_fatal_conditions() {
+        let wrapped = IndexerError::JournalWrapped {
+            checkpoint_usn: 10,
+            first_usn: 50,
+        };
+        assert!(wrapped.requires_rescan());
+        assert!(wrapped.is_recoverable());
+
+        let cap = IndexerError::CapacityExceeded {
+            field: "entries",
+            value: 10,
+            max: 5,
+        };
+        assert!(!cap.requires_rescan());
+        assert!(!cap.is_recoverable());
+
+        let p_checksum = PersistenceError::ChecksumMismatch;
+        assert!(p_checksum.requires_rebuild());
+        assert!(p_checksum.is_recoverable());
+
+        let p_replace = PersistenceError::AtomicReplaceFailed {
+            message: "sharing violation".to_owned(),
+        };
+        assert!(!p_replace.requires_rebuild());
+        assert!(p_replace.is_recoverable());
+        assert!(!p_replace.to_string().contains("C:\\"));
     }
 }

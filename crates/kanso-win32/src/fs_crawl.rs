@@ -41,6 +41,14 @@ pub enum CrawlError {
     Io(String),
 }
 
+impl CrawlError {
+    /// Returns `true` when retrying the crawl may succeed cleanly.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::WorkerPanicked { .. })
+    }
+}
+
 /// Structured errors returned by [`DirectoryWatcher`].
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum WatcherError {
@@ -54,6 +62,19 @@ pub enum WatcherError {
     CreateIocpFailed { os_error: Option<u32> },
     #[error("failed to spawn watcher thread: {0}")]
     SpawnThreadFailed(String),
+}
+
+impl WatcherError {
+    /// Returns `true` when retrying watcher startup may succeed cleanly.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenDirectoryFailed { .. }
+                | Self::CreateIocpFailed { .. }
+                | Self::SpawnThreadFailed(_)
+        )
+    }
 }
 
 /// Explicit completeness classification for an unprivileged directory crawl.

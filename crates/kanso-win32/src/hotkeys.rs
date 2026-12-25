@@ -29,6 +29,17 @@ pub enum HotkeyError {
     StartupInterrupted,
 }
 
+impl HotkeyError {
+    /// Returns `true` when callers can retry installing the hook without restarting the process.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::StartupInterrupted | Self::ThreadSpawnFailed(_) | Self::HookInstallFailed { .. }
+        )
+    }
+}
+
 /// Trigger emitted when the user presses `Win + 1..0` (or `Win + Shift + 1..0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinNumberHotkey {

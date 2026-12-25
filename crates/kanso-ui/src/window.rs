@@ -198,6 +198,37 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
+    /// Creates a primary overlay window returning a structured [`crate::UiError`].
+    pub fn try_new_ui(
+        title: &str,
+        x_px: i32,
+        y_px: i32,
+        width_px: i32,
+        height_px: i32,
+        scale: f32,
+        exclude_from_capture: bool,
+    ) -> Result<Self, crate::UiError> {
+        if width_px <= 0 || height_px <= 0 {
+            return Err(crate::UiError::InvalidDimensions {
+                width: width_px.max(0) as u32,
+                height: height_px.max(0) as u32,
+            });
+        }
+        Self::new(
+            title,
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            scale,
+            exclude_from_capture,
+        )
+        .map_err(|err| crate::UiError::WindowCreate {
+            context: "overlay_window",
+            code: Some(err.code().0),
+        })
+    }
+
     /// Creates an always-on-top, non-activating click-through-outside-islands primary overlay window
     /// with a system tray icon and `PostQuitMessage` on destroy.
     pub fn new(

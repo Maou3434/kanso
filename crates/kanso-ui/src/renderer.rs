@@ -368,6 +368,34 @@ impl Drop for D2dOverlayRenderer {
 }
 
 impl D2dOverlayRenderer {
+    /// Creates a renderer returning a structured [`crate::UiError`] classifying invalid
+    /// dimensions, device-lost HRESULTs, and initialization failures.
+    pub fn try_new_ui(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+    ) -> Result<Self, crate::UiError> {
+        if width_px == 0 || height_px == 0 {
+            return Err(crate::UiError::InvalidDimensions {
+                width: width_px,
+                height: height_px,
+            });
+        }
+        Self::new(hwnd, width_px, height_px, scale).map_err(|err| {
+            let code = err.code().0;
+            let mapped = crate::UiError::from_hresult("renderer_init", code);
+            if matches!(mapped, crate::UiError::DeviceLost { .. }) {
+                mapped
+            } else {
+                crate::UiError::GpuDeviceInit {
+                    context: "renderer_init",
+                    code: Some(code),
+                }
+            }
+        })
+    }
+
     /// Creates a new D3D11 + Liquid Glass + Direct2D + DirectComposition pipeline attached to `hwnd`.
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, scale: f32) -> WinResult<Self> {
         let width_px = width_px.max(1);

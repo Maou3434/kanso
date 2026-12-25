@@ -236,6 +236,12 @@ impl UsnPollError {
                 | Self::JournalDeleteInProgress
         )
     }
+
+    /// Returns `true` when callers can recover by retrying or performing a full rescan.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        self.requires_full_rescan() || matches!(self, Self::InvalidRecord(_) | Self::Io(_))
+    }
 }
 
 /// Outcome of parsing a single raw NTFS `FILE` record buffer.

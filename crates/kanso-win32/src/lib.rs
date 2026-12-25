@@ -53,13 +53,15 @@ pub use process_metrics::{
     logical_cpu_count, sample_process_resources,
 };
 pub use shell::{
-    DisplayTopologyChange, MonitorDescriptor, MonitorGeometry, compute_reserved_work_area,
-    compute_taskbar_rect_for_monitor, compute_work_area_for_monitor, cursor_position_px,
-    diff_display_topologies, enumerate_monitors, foreground_window_id, hide_native_taskbar,
-    init_dpi_awareness, install_emergency_restore_hooks, is_shell_flyout_exe_stem,
-    is_windows_shell_flyout_open, keep_native_taskbar_hidden, primary_monitor_geometry,
-    reserve_work_area, resolve_primary_monitor, restore_native_taskbar_if_modified,
-    restore_native_taskbar_now, restore_work_area, restore_work_area_if_modified,
+    DisplayTopologyChange, MonitorDescriptor, MonitorGeometry, ShellError,
+    compute_reserved_work_area, compute_taskbar_rect_for_monitor, compute_work_area_for_monitor,
+    cursor_position_px, diff_display_topologies, enumerate_monitors, foreground_window_id,
+    hide_native_taskbar, init_dpi_awareness, install_emergency_restore_hooks,
+    is_shell_flyout_exe_stem, is_windows_shell_flyout_open, keep_native_taskbar_hidden,
+    primary_monitor_geometry, reserve_work_area, resolve_primary_monitor,
+    restore_native_taskbar_if_modified, restore_native_taskbar_now, restore_work_area,
+    restore_work_area_if_modified, try_expand_work_area_to_full_monitor, try_hide_native_taskbar,
+    try_reserve_work_area,
 };
 pub use telemetry::{SystemMetricsSnapshot, SystemTelemetrySampler};
 pub use windows::{

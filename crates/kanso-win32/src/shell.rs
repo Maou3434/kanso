@@ -15,6 +15,85 @@
 //! `explorer.exe` is unavailable. In those cases, run `kanso-daemon.exe --restore` (or reboot,
 //! since Kanso performs zero Windows Registry writes).
 
+use thiserror::Error;
+
+/// Structured error type for zero-registry Win32 shell visibility and work-area transitions.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ShellError {
+    #[error("shell control requires Windows")]
+    UnsupportedPlatform,
+    #[error("failed to query display monitor geometry")]
+    MonitorQueryFailed,
+    #[error("native Windows taskbar handle was not found")]
+    TaskbarNotFound,
+    #[error("system rejected in-memory work-area update")]
+    WorkAreaUpdateRejected,
+    #[error("failed to restore shell state during {operation}")]
+    RestoreFailed { operation: &'static str },
+}
+
+impl ShellError {
+    /// Returns `true` when callers can retry, fall back, or reconcile without terminating.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::TaskbarNotFound | Self::WorkAreaUpdateRejected | Self::MonitorQueryFailed
+        )
+    }
+}
+
+/// Checked wrapper around [`hide_native_taskbar`] returning [`ShellError`] on failure.
+pub fn try_hide_native_taskbar(include_secondary: bool) -> Result<usize, ShellError> {
+    #[cfg(target_os = "windows")]
+    {
+        let hidden = hide_native_taskbar(include_secondary);
+        if hidden > 0 {
+            Ok(hidden)
+        } else {
+            Err(ShellError::TaskbarNotFound)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = include_secondary;
+        Err(ShellError::UnsupportedPlatform)
+    }
+}
+
+/// Checked wrapper around [`reserve_work_area`] returning [`ShellError`] on failure.
+pub fn try_reserve_work_area(bottom_edge: bool, reserve_pt: f32) -> Result<(), ShellError> {
+    #[cfg(target_os = "windows")]
+    {
+        if reserve_work_area(bottom_edge, reserve_pt) {
+            Ok(())
+        } else {
+            Err(ShellError::WorkAreaUpdateRejected)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (bottom_edge, reserve_pt);
+        Err(ShellError::UnsupportedPlatform)
+    }
+}
+
+/// Checked wrapper around [`expand_work_area_to_full_monitor`] returning [`ShellError`] on failure.
+pub fn try_expand_work_area_to_full_monitor() -> Result<(), ShellError> {
+    #[cfg(target_os = "windows")]
+    {
+        if expand_work_area_to_full_monitor() {
+            Ok(())
+        } else {
+            Err(ShellError::WorkAreaUpdateRejected)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(ShellError::UnsupportedPlatform)
+    }
+}
+
 /// Physical and logical geometry of a single display monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorGeometry {
@@ -1815,5 +1894,32 @@ mod tests {
         let geom = primary_monitor_geometry();
         assert_eq!(prim.geometry().width_px, geom.width_px);
         assert_eq!(prim.geometry().height_px, geom.height_px);
+    }
+
+    #[test]
+    fn issue33_shell_error_classifies_recoverable_vs_fatal_without_sensitive_paths() {
+        assert!(ShellError::TaskbarNotFound.is_recoverable());
+        assert!(ShellError::WorkAreaUpdateRejected.is_recoverable());
+        assert!(ShellError::MonitorQueryFailed.is_recoverable());
+        assert!(!ShellError::UnsupportedPlatform.is_recoverable());
+        assert!(
+            !ShellError::RestoreFailed {
+                operation: "work_area"
+            }
+            .is_recoverable()
+        );
+        for err in [
+            ShellError::UnsupportedPlatform,
+            ShellError::MonitorQueryFailed,
+            ShellError::TaskbarNotFound,
+            ShellError::WorkAreaUpdateRejected,
+            ShellError::RestoreFailed {
+                operation: "work_area",
+            },
+        ] {
+            let msg = err.to_string();
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("C:\\"));
+        }
     }
 }

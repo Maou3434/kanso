@@ -10,6 +10,7 @@
 //!   native Win32 popup menus, and system tray controller.
 
 pub mod anim;
+pub mod error;
 pub mod layout;
 
 #[cfg(target_os = "windows")]
@@ -22,6 +23,7 @@ pub mod renderer;
 pub mod window;
 
 pub use anim::Spring;
+pub use error::UiError;
 pub use layout::{
     Align, Axis, DrawCmd, GlassAppearance, HitRegion, Insets, LayoutResult, Rect, TextAlign,
     TextFont, TextStyle, UiNode, VectorShape,
