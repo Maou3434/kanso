@@ -31,6 +31,7 @@ pub enum TaskbarCommand {
     SyncSharedEntries,
     SaveCustomOrder,
     ActivateEntry(EntryAction),
+    FocusWindow(isize),
     OpenStartMenu,
     OpenSearch,
     OpenTaskView,
@@ -44,6 +45,7 @@ pub enum TaskbarCommand {
 #[derive(Clone, Debug, Default)]
 pub struct TaskbarInteractionState {
     pub hovered_id: Option<String>,
+    pub preview_entry_id: Option<String>,
     pub pressed_button: Option<String>,
     pub dragging: Option<DragState>,
 }
@@ -60,6 +62,11 @@ impl TaskbarInteractionState {
             .as_ref()
             .filter(|d| d.moved)
             .map(|d| d.entry_id.as_str())
+    }
+
+    #[must_use]
+    pub fn active_preview_entry_id(&self) -> Option<&str> {
+        self.preview_entry_id.as_deref()
     }
 
     pub fn handle_mouse_move(
@@ -95,8 +102,19 @@ impl TaskbarInteractionState {
             }
         } else {
             let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
-            if next_hover != self.hovered_id {
+            let next_preview = match next_hover.as_deref() {
+                Some(id) if id.starts_with("preview:") || id == "preview-bar" => {
+                    self.preview_entry_id.clone()
+                }
+                Some(id) => id
+                    .strip_prefix("entry:")
+                    .and_then(|eid| entries.iter().find(|e| e.id == eid && e.windows.len() > 1))
+                    .map(|e| e.id.clone()),
+                None => None,
+            };
+            if next_hover != self.hovered_id || next_preview != self.preview_entry_id {
                 self.hovered_id = next_hover;
+                self.preview_entry_id = next_preview;
                 cmds.push(TaskbarCommand::MarkDirty);
             }
         }
@@ -104,7 +122,9 @@ impl TaskbarInteractionState {
     }
 
     pub fn handle_mouse_leave(&mut self) -> Vec<TaskbarCommand> {
-        if self.hovered_id.take().is_some() {
+        let had_hover = self.hovered_id.take().is_some();
+        let had_preview = self.preview_entry_id.take().is_some();
+        if had_hover || had_preview {
             vec![TaskbarCommand::MarkDirty]
         } else {
             Vec::new()
@@ -134,6 +154,7 @@ impl TaskbarInteractionState {
         if let Some(entry_id) = hit.id.strip_prefix("entry:") {
             if let Some(orig_idx) = entries.iter().position(|e| e.id == entry_id) {
                 self.pressed_button = None;
+                self.preview_entry_id = None;
                 self.dragging = Some(DragState {
                     entry_id: entry_id.to_owned(),
                     start_x: x_pt,
@@ -149,7 +170,7 @@ impl TaskbarInteractionState {
             return cmds;
         }
 
-        if hit.id.starts_with("btn-") {
+        if hit.id.starts_with("btn-") || hit.id.starts_with("preview:") {
             self.pressed_button = Some(hit.id.clone());
         } else {
             self.pressed_button = None;
@@ -184,15 +205,23 @@ impl TaskbarInteractionState {
             && let Some(hit) = layout.hit_test(x_pt, y_pt)
             && hit.id == pressed
         {
-            match hit.id.as_str() {
-                "btn-win-start" => cmds.push(TaskbarCommand::OpenStartMenu),
-                "btn-win-search" => cmds.push(TaskbarCommand::OpenSearch),
-                "btn-win-taskview" => cmds.push(TaskbarCommand::OpenTaskView),
-                "btn-quick-settings" => cmds.push(TaskbarCommand::OpenQuickSettings),
-                "btn-clock-notify" => cmds.push(TaskbarCommand::OpenNotifications),
-                "btn-open-settings" => cmds.push(TaskbarCommand::OpenOrFocusStudio),
-                "btn-show-desktop" => cmds.push(TaskbarCommand::ShowDesktop),
-                _ => {}
+            if let Some(hwnd_str) = hit.id.strip_prefix("preview:")
+                && let Ok(hwnd) = hwnd_str.parse::<isize>()
+            {
+                self.preview_entry_id = None;
+                cmds.push(TaskbarCommand::FocusWindow(hwnd));
+                cmds.push(TaskbarCommand::MarkDirty);
+            } else {
+                match hit.id.as_str() {
+                    "btn-win-start" => cmds.push(TaskbarCommand::OpenStartMenu),
+                    "btn-win-search" => cmds.push(TaskbarCommand::OpenSearch),
+                    "btn-win-taskview" => cmds.push(TaskbarCommand::OpenTaskView),
+                    "btn-quick-settings" => cmds.push(TaskbarCommand::OpenQuickSettings),
+                    "btn-clock-notify" => cmds.push(TaskbarCommand::OpenNotifications),
+                    "btn-open-settings" => cmds.push(TaskbarCommand::OpenOrFocusStudio),
+                    "btn-show-desktop" => cmds.push(TaskbarCommand::ShowDesktop),
+                    _ => {}
+                }
             }
         }
         cmds
@@ -200,6 +229,7 @@ impl TaskbarInteractionState {
 
     pub fn handle_capture_lost(&mut self) -> Vec<TaskbarCommand> {
         self.pressed_button = None;
+        let had_preview = self.preview_entry_id.take().is_some();
         if let Some(drag) = self.dragging.take() {
             let mut cmds = vec![TaskbarCommand::HoldOpenDec];
             if drag.moved {
@@ -207,6 +237,8 @@ impl TaskbarInteractionState {
             }
             cmds.push(TaskbarCommand::MarkDirty);
             cmds
+        } else if had_preview {
+            vec![TaskbarCommand::MarkDirty]
         } else {
             Vec::new()
         }
@@ -1349,5 +1381,115 @@ mod tests {
         );
         assert!(h_noop.is_none());
         assert!(!h_dirty);
+    }
+
+    #[test]
+    fn issue94_hover_preview_is_sticky_focuses_selected_window_and_dismisses_on_leave() {
+        use kanso_win32::DesktopWindow;
+        let cfg = ReplacementTaskbarConfig::default();
+        let entries = vec![TaskbarEntry {
+            id: "exe:demo".to_owned(),
+            label: "Demo".to_owned(),
+            tooltip: "Doc 1".to_owned(),
+            icon_key: "demo.exe".to_owned(),
+            launch_path: None,
+            windows: vec![
+                DesktopWindow {
+                    hwnd: 101,
+                    pid: 1,
+                    title: "Doc 1".to_owned(),
+                    exe_path: "demo.exe".to_owned(),
+                    exe_stem: "demo".to_owned(),
+                    is_focused: true,
+                    is_minimized: false,
+                },
+                DesktopWindow {
+                    hwnd: 202,
+                    pid: 1,
+                    title: "Doc 2".to_owned(),
+                    exe_path: "demo.exe".to_owned(),
+                    exe_stem: "demo".to_owned(),
+                    is_focused: false,
+                    is_minimized: false,
+                },
+            ],
+            is_focused: true,
+            is_minimized: false,
+            accent_hue: 200.0,
+        }];
+        let mut st = TaskbarInteractionState::default();
+        let mut order = Vec::new();
+        let mut entries_mut = entries.clone();
+        let tel = kanso_win32::SystemMetricsSnapshot::deterministic_default();
+        let base_tree = crate::bar_view::build_taskbar_tree(
+            &cfg,
+            &entries,
+            &tel,
+            None,
+            None,
+            true,
+            1920.0,
+            cfg.canvas_height_pt(),
+        );
+        let base_layout =
+            kanso_ui::layout::compute_layout(&base_tree, 1920.0, cfg.canvas_height_pt());
+        let entry_hr = base_layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "entry:exe:demo")
+            .expect("entry hit");
+        let _ = st.handle_mouse_move(
+            entry_hr.rect.x + entry_hr.rect.w * 0.5,
+            entry_hr.rect.y + entry_hr.rect.h * 0.5,
+            &cfg,
+            1920.0,
+            &base_layout,
+            &mut entries_mut,
+            &mut order,
+        );
+        assert_eq!(st.active_preview_entry_id(), Some("exe:demo"));
+
+        // Moving onto preview:202 keeps preview sticky, and clicking emits FocusWindow(202).
+        let prev_tree = crate::bar_view::build_taskbar_tree_with_preview(
+            &cfg,
+            &entries,
+            &tel,
+            st.hovered_id.as_deref(),
+            st.active_preview_entry_id(),
+            None,
+            true,
+            1920.0,
+            cfg.canvas_height_pt(),
+        );
+        let prev_layout =
+            kanso_ui::layout::compute_layout(&prev_tree, 1920.0, cfg.canvas_height_pt());
+        let p202 = prev_layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "preview:202")
+            .expect("preview:202 hit");
+        let px = p202.rect.x + p202.rect.w * 0.5;
+        let py = p202.rect.y + p202.rect.h * 0.5;
+        let _ = st.handle_mouse_move(
+            px,
+            py,
+            &cfg,
+            1920.0,
+            &prev_layout,
+            &mut entries_mut,
+            &mut order,
+        );
+        assert_eq!(st.active_preview_entry_id(), Some("exe:demo"));
+
+        let _ = st.handle_left_down(px, py, &prev_layout, &entries);
+        let up_cmds = st.handle_left_up(px, py, &prev_layout, &entries);
+        assert!(up_cmds.contains(&TaskbarCommand::FocusWindow(202)));
+        assert_eq!(st.active_preview_entry_id(), None);
+
+        // MouseLeave dismisses any active preview.
+        st.preview_entry_id = Some("exe:demo".to_owned());
+        let leave_cmds = st.handle_mouse_leave();
+        assert!(leave_cmds.contains(&TaskbarCommand::MarkDirty));
+        assert_eq!(st.active_preview_entry_id(), None);
     }
 }

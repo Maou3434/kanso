@@ -1164,11 +1164,12 @@ fn main() {
             let layout_rebuilt = dirty;
             if dirty {
                 let drag_id = bar_input.active_drag_entry_id();
-                let tree = bar_view::build_taskbar_tree(
+                let tree = bar_view::build_taskbar_tree_with_preview(
                     &cfg,
                     &entries,
                     &telemetry,
                     bar_input.hovered_id.as_deref(),
+                    bar_input.active_preview_entry_id(),
                     drag_id,
                     visible_for_draw,
                     canvas_w_pt,
@@ -1257,6 +1258,9 @@ fn apply_bar_commands(
             }
             TaskbarCommand::ActivateEntry(action) => {
                 execute_resolved_action(action.clone());
+            }
+            TaskbarCommand::FocusWindow(hwnd) => {
+                actions::focus_window(*hwnd);
             }
             TaskbarCommand::OpenStartMenu => actions::open_start_menu(),
             TaskbarCommand::OpenSearch => actions::open_search(),

@@ -418,6 +418,7 @@ fn build_tooltip_band(
     entries: &[TaskbarEntry],
     max_entries: usize,
     hovered_id: Option<&str>,
+    preview_entry_id: Option<&str>,
     dragging_id: Option<&str>,
     cfg: &ReplacementTaskbarConfig,
     pal: BarThemePalette,
@@ -433,6 +434,13 @@ fn build_tooltip_band(
         return band;
     }
 
+    let preview_entry = preview_entry_id.and_then(|entry_id| {
+        entries
+            .iter()
+            .take(max_entries)
+            .enumerate()
+            .find(|(_, e)| e.id == entry_id && e.windows.len() > 1)
+    });
     let hovered_entry = hovered_id
         .and_then(|id| id.strip_prefix("entry:"))
         .and_then(|entry_id| {
@@ -442,6 +450,120 @@ fn build_tooltip_band(
                 .enumerate()
                 .find(|(_, e)| e.id == entry_id)
         });
+
+    if let Some((idx, entry)) = preview_entry {
+        let mut switcher = UiNode::row()
+            .hit_id("preview-bar")
+            .h(34.0)
+            .pad(Insets::xy(6.0, 0.0))
+            .gap(5.0)
+            .radius(11.0)
+            .align_items(Align::Center)
+            .glass(GlassAppearance {
+                bevel_pt: (glass.bevel_pt * 0.7).clamp(4.0, 12.0),
+                dispersion: glass.dispersion * 0.65,
+                shadow_alpha: glass.shadow_alpha * 0.9,
+                ..glass
+            });
+
+        if cfg.enable_win_number_shortcuts
+            && let Some(badge) = shortcut_label_for_index(idx)
+        {
+            switcher = switcher.child(
+                UiNode::row()
+                    .h(18.0)
+                    .pad(Insets::xy(5.0, 0.0))
+                    .radius(5.0)
+                    .align_items(Align::Center)
+                    .fill(pal.active_chip_bg)
+                    .border(0.6, pal.border.with_alpha(0.75))
+                    .child(UiNode::label(
+                        badge,
+                        TextStyle::new(9.5, 650, pal.text).tabular(),
+                    )),
+            );
+        }
+
+        let max_cards = 5usize;
+        for win in entry.windows.iter().take(max_cards) {
+            let hit_id = format!("preview:{}", win.hwnd);
+            let card_hovered = hovered_id == Some(hit_id.as_str());
+            let fill = if card_hovered {
+                pal.active_chip_bg
+            } else if win.is_focused {
+                pal.active_chip_bg.with_alpha(0.75)
+            } else {
+                pal.chip_bg
+            };
+            let dot_color = if win.is_focused {
+                pal.text.with_alpha(0.95)
+            } else if win.is_minimized {
+                pal.text_muted.with_alpha(0.65)
+            } else {
+                pal.text.with_alpha(0.62)
+            };
+            let fallback_bg = if pal.dark {
+                RgbaColor::rgb(52, 92, 148)
+            } else {
+                RgbaColor::rgb(37, 99, 235)
+            };
+            let letter = entry
+                .label
+                .chars()
+                .next()
+                .unwrap_or('A')
+                .to_uppercase()
+                .to_string();
+            let title = if win.title.trim().is_empty() {
+                entry.label.clone()
+            } else {
+                truncate_chars(&win.title, 20)
+            };
+            let card = UiNode::row()
+                .hit_id(hit_id)
+                .h(26.0)
+                .pad(Insets::xy(8.0, 0.0))
+                .gap(6.0)
+                .radius(7.5)
+                .align_items(Align::Center)
+                .fill(fill)
+                .border(
+                    0.6,
+                    if win.is_focused || card_hovered {
+                        pal.border.with_alpha(0.85)
+                    } else {
+                        pal.border.with_alpha(0.35)
+                    },
+                )
+                .child(UiNode::row().size(5.0, 5.0).radius(2.5).fill(dot_color))
+                .child(
+                    UiNode::icon(entry.icon_key.clone(), 14.0)
+                        .radius(3.5)
+                        .with_fallback_badge(letter, fallback_bg),
+                )
+                .child(UiNode::label(title, TextStyle::new(10.0, 550, pal.text)));
+            switcher = switcher.child(card);
+        }
+
+        if entry.windows.len() > max_cards {
+            let overflow = entry.windows.len() - max_cards;
+            switcher = switcher.child(
+                UiNode::row()
+                    .h(22.0)
+                    .pad(Insets::xy(6.0, 0.0))
+                    .radius(6.0)
+                    .align_items(Align::Center)
+                    .fill(pal.active_chip_bg)
+                    .child(UiNode::label(
+                        format!("+{overflow}"),
+                        TextStyle::new(9.5, 650, pal.text_muted).tabular(),
+                    )),
+            );
+        }
+
+        band = band.child(switcher);
+        return band;
+    }
 
     if let Some((idx, entry)) = hovered_entry {
         let mut pill = UiNode::row()
@@ -498,6 +620,33 @@ pub fn build_taskbar_tree(
     canvas_w_pt: f32,
     canvas_h_pt: f32,
 ) -> UiNode {
+    build_taskbar_tree_with_preview(
+        cfg,
+        entries,
+        telemetry,
+        hovered_id,
+        None,
+        dragging_id,
+        bar_visible,
+        canvas_w_pt,
+        canvas_h_pt,
+    )
+}
+
+/// Builds the taskbar overlay tree with an optional sticky multi-window hover preview switcher.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_taskbar_tree_with_preview(
+    cfg: &ReplacementTaskbarConfig,
+    entries: &[TaskbarEntry],
+    telemetry: &SystemMetricsSnapshot,
+    hovered_id: Option<&str>,
+    preview_entry_id: Option<&str>,
+    dragging_id: Option<&str>,
+    bar_visible: bool,
+    canvas_w_pt: f32,
+    canvas_h_pt: f32,
+) -> UiNode {
     if !bar_visible {
         // Hidden in auto-hide mode: emit empty transparent non-interactive tree (100% click-through).
         return UiNode::row().size(canvas_w_pt, canvas_h_pt);
@@ -514,6 +663,7 @@ pub fn build_taskbar_tree(
         entries,
         max_entries,
         hovered_id,
+        preview_entry_id,
         dragging_id,
         cfg,
         pal,
@@ -1131,5 +1281,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue94_multi_window_hover_renders_interactive_preview_cards_with_overflow() {
+        use kanso_win32::DesktopWindow;
+        let cfg = ReplacementTaskbarConfig::default();
+        let h = cfg.canvas_height_pt();
+        let wins: Vec<DesktopWindow> = (0..7)
+            .map(|i| DesktopWindow {
+                hwnd: 1000 + i as isize,
+                pid: 42,
+                title: format!("Project File {i}"),
+                exe_path: "C:\\Apps\\editor.exe".to_owned(),
+                exe_stem: "editor".to_owned(),
+                is_focused: i == 0,
+                is_minimized: i % 2 == 1,
+            })
+            .collect();
+        let entry = TaskbarEntry {
+            id: "exe:editor".to_owned(),
+            label: "Editor".to_owned(),
+            tooltip: "Project File 0".to_owned(),
+            icon_key: "C:\\Apps\\editor.exe".to_owned(),
+            launch_path: None,
+            windows: wins,
+            is_focused: true,
+            is_minimized: false,
+            accent_hue: 210.0,
+        };
+        let tree = build_taskbar_tree_with_preview(
+            &cfg,
+            &[entry],
+            &SystemMetricsSnapshot::deterministic_default(),
+            Some("entry:exe:editor"),
+            Some("exe:editor"),
+            None,
+            true,
+            1920.0,
+            h,
+        );
+        let res = compute_layout(&tree, 1920.0, h);
+        let regions = compute_window_region_rects(&res, 0.0, 1920.0, h);
+
+        for i in 0..5 {
+            let pid = format!("preview:{}", 1000 + i);
+            let hr = res
+                .hit_regions
+                .iter()
+                .find(|r| r.id == pid)
+                .unwrap_or_else(|| panic!("missing {pid}"));
+            let cx = hr.rect.x + hr.rect.w * 0.5;
+            let cy = hr.rect.y + hr.rect.h * 0.5;
+            assert_eq!(
+                res.hit_test(cx, cy).map(|r| r.id.as_str()),
+                Some(pid.as_str())
+            );
+            assert!(res.is_interactive_point(cx, cy));
+            assert!(regions.iter().any(|rr| rr.contains(cx, cy)));
+        }
+        assert!(res.hit_regions.iter().all(|r| r.id != "preview:1005"));
+        let texts: Vec<&str> = res
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                kanso_ui::DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.contains(&"+2"),
+            "expected overflow badge +2, got {texts:?}"
+        );
     }
 }
