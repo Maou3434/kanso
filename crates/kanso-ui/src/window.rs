@@ -35,8 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx,
     TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP,
-    WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT,
+    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -1086,6 +1086,7 @@ pub enum AppWindowEvent {
     MouseLeave,
     LeftDown { x_pt: f32, y_pt: f32 },
     LeftUp { x_pt: f32, y_pt: f32 },
+    MouseWheel { delta_y: f32 },
     CaptureLost,
     DpiChanged { scale: f32 },
     Resized { width_px: u32, height_px: u32 },
@@ -1395,6 +1396,15 @@ unsafe extern "system" fn app_wnd_proc(
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+                let delta_y = (raw_delta as f32 / 120.0) * 48.0;
+                shared
+                    .borrow_mut()
+                    .events
+                    .push(AppWindowEvent::MouseWheel { delta_y });
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -1953,5 +1963,29 @@ mod tests {
             1,
             "expected single CaptureLost on AppWindow, got {app_events:?}"
         );
+    }
+
+    #[test]
+    fn app_window_wm_mousewheel_emits_signed_scroll_deltas() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Studio Wheel Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let _ = app.take_events();
+        // SAFETY: Exercising `WM_MOUSEWHEEL` on our owned test app HWND with +120 and -120 detents.
+        unsafe {
+            let up = WPARAM((120i16 as u16 as usize) << 16);
+            let down = WPARAM((-120i16 as u16 as usize) << 16);
+            let _ = SendMessageW(app.hwnd(), WM_MOUSEWHEEL, Some(up), Some(LPARAM(0)));
+            let _ = SendMessageW(app.hwnd(), WM_MOUSEWHEEL, Some(down), Some(LPARAM(0)));
+        }
+        let deltas: Vec<f32> = app
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                AppWindowEvent::MouseWheel { delta_y } => Some(delta_y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec![48.0, -48.0]);
     }
 }

@@ -434,6 +434,8 @@ pub struct StudioInteractionState {
     pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
     pub dragging_slider: Option<(String, Rect)>,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
     pub status_line: String,
 }
 
@@ -444,12 +446,26 @@ impl Default for StudioInteractionState {
             hovered_id: None,
             pressed_id: None,
             dragging_slider: None,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             status_line: "Ready · Zero Registry / In-Memory".to_owned(),
         }
     }
 }
 
 impl StudioInteractionState {
+    pub fn handle_mouse_wheel(&mut self, delta_y: f32) -> bool {
+        if !delta_y.is_finite() {
+            return false;
+        }
+        let next = (self.scroll_y - delta_y).clamp(0.0, self.max_scroll_y.max(0.0));
+        if (next - self.scroll_y).abs() > 0.01 {
+            self.scroll_y = next;
+            true
+        } else {
+            false
+        }
+    }
     pub fn handle_mouse_move(
         &mut self,
         x_pt: f32,
@@ -525,7 +541,11 @@ impl StudioInteractionState {
             if let Some(hit) = layout.hit_test(x_pt, y_pt).cloned()
                 && pressed.as_deref() == Some(hit.id.as_str())
             {
+                let prev_tab = self.active_tab;
                 let act = apply_studio_interaction(&hit.id, None, cfg, notch, &mut self.active_tab);
+                if self.active_tab != prev_tab {
+                    self.scroll_y = 0.0;
+                }
                 (Some(act), true)
             } else {
                 (None, false)

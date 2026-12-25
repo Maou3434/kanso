@@ -1014,6 +1014,11 @@ fn main() {
                             st.dirty = true;
                         }
                     }
+                    AppWindowEvent::MouseWheel { delta_y } => {
+                        if st.state.handle_mouse_wheel(delta_y) {
+                            st.dirty = true;
+                        }
+                    }
                     AppWindowEvent::CaptureLost => {
                         let _ = st.state.handle_capture_lost();
                     }

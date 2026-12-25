@@ -20,7 +20,7 @@ use kanso_win32::{MonitorGeometry, shell};
 use crate::interaction::StudioInteractionState;
 use crate::notch_host::NotchHost;
 use crate::reposition_overlay_and_recapture;
-use crate::studio_view::{self, build_studio_tree};
+use crate::studio_view::{self, build_studio_tree_scrolled};
 use crate::workers::{BackdropFrame, ShellSyncWorker, sequence_screenshot_exclusion_toggle};
 
 /// On-demand **Kanso Studio** window state; dropped completely (`0 MB` idle RAM) when closed.
@@ -69,7 +69,7 @@ impl StudioHost {
         if !self.dirty {
             return;
         }
-        let tree = build_studio_tree(
+        let tree = build_studio_tree_scrolled(
             self.state.active_tab,
             cfg,
             notch,
@@ -78,11 +78,14 @@ impl StudioHost {
             monitor_info,
             self.width_pt,
             self.height_pt,
+            self.state.scroll_y,
         );
         self.last_layout =
             compute_layout_with_measure(&tree, self.width_pt, self.height_pt, |s, st| {
                 self.renderer.measure_text(s, st)
             });
+        self.state.max_scroll_y = self.last_layout.scroll_max_y;
+        self.state.scroll_y = self.state.scroll_y.clamp(0.0, self.state.max_scroll_y);
         let _ = self
             .renderer
             .render(&self.last_layout.commands, self.width_pt, self.height_pt);

@@ -24,6 +24,19 @@ impl Rect {
     pub fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    #[must_use]
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 > x0 && y1 > y0 {
+            Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
+    }
 }
 
 /// Logical pixel edge padding.
@@ -192,6 +205,7 @@ pub struct UiNode {
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
     pub grow: f32,
+    pub scroll_y: Option<f32>,
     pub radius: f32,
     pub fill: Option<RgbaColor>,
     pub border: Option<(f32, RgbaColor)>,
@@ -218,6 +232,7 @@ impl Default for UiNode {
             min_width: None,
             max_width: None,
             grow: 0.0,
+            scroll_y: None,
             radius: 0.0,
             fill: None,
             border: None,
@@ -424,6 +439,17 @@ impl UiNode {
         self.children.extend(cs);
         self
     }
+
+    /// Marks this container as vertically scrollable with the given offset in logical points.
+    #[must_use]
+    pub fn scroll_y(mut self, offset: f32) -> Self {
+        self.scroll_y = Some(if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        });
+        self
+    }
 }
 
 /// Interactive hit-test region produced by layout.
@@ -468,6 +494,10 @@ pub enum DrawCmd {
         shape: VectorShape,
         color: RgbaColor,
     },
+    PushClip {
+        rect: Rect,
+    },
+    PopClip,
 }
 
 /// Complete layout pass result: flattened draw list, clickable hit regions, and opaque island bounds.
@@ -477,6 +507,8 @@ pub struct LayoutResult {
     pub hit_regions: Vec<HitRegion>,
     /// Regions that should capture pointer input (gaps outside these rects remain click-through).
     pub interactive_rects: Vec<Rect>,
+    /// Maximum vertical scroll offset across all `scroll_y` containers in this layout.
+    pub scroll_max_y: f32,
 }
 
 impl LayoutResult {
@@ -530,12 +562,14 @@ where
         tree: &mut TaffyTree<usize>,
         flat: &mut Vec<&'a UiNode>,
         node: &'a UiNode,
+        in_scroll: bool,
         measure_text: &mut F,
     ) -> NodeId {
+        let child_in_scroll = node.scroll_y.is_some();
         let child_ids: Vec<NodeId> = node
             .children
             .iter()
-            .map(|c| insert_node(tree, flat, c, measure_text))
+            .map(|c| insert_node(tree, flat, c, child_in_scroll, measure_text))
             .collect();
 
         let idx = flat.len();
@@ -591,6 +625,7 @@ where
                 height: auto(),
             },
             flex_grow: node.grow,
+            flex_shrink: if in_scroll { 0.0 } else { 1.0 },
             ..Style::DEFAULT
         };
 
@@ -601,7 +636,7 @@ where
         id
     }
 
-    let root_id = insert_node(&mut tree, &mut flat_nodes, root, &mut measure_text);
+    let root_id = insert_node(&mut tree, &mut flat_nodes, root, false, &mut measure_text);
     let _ = tree.compute_layout(
         root_id,
         Size {
@@ -618,6 +653,7 @@ where
         id: NodeId,
         origin_x: f32,
         origin_y: f32,
+        clip: Option<Rect>,
         out: &mut LayoutResult,
     ) {
         let Ok(layout) = tree.layout(id) else {
@@ -627,18 +663,24 @@ where
         let y = origin_y + layout.location.y;
         let rect = Rect::new(x, y, layout.size.width, layout.size.height);
 
+        let clipped_rect = match clip {
+            Some(c) => rect.intersect(c),
+            None => (rect.w > 0.0 && rect.h > 0.0).then_some(rect),
+        };
+
         if let Some(&idx) = tree.get_node_context(id) {
             let node = flat[idx];
-            if node.interactive_surface && rect.w > 0.0 && rect.h > 0.0 {
-                out.interactive_rects.push(rect);
+            if node.interactive_surface
+                && let Some(cr) = clipped_rect
+            {
+                out.interactive_rects.push(cr);
             }
             if let Some(ref hit) = node.hit_id
-                && rect.w > 0.0
-                && rect.h > 0.0
+                && let Some(cr) = clipped_rect
             {
                 out.hit_regions.push(HitRegion {
                     id: hit.clone(),
-                    rect,
+                    rect: cr,
                 });
             }
             if let Some(glass) = node.glass {
@@ -689,16 +731,40 @@ where
                 out.commands
                     .push(DrawCmd::VectorShape { rect, shape, color });
             }
+
+            if let Some(raw_scroll) = node.scroll_y {
+                let mut content_bottom = 0.0f32;
+                if let Ok(children) = tree.children(id) {
+                    for &child in &children {
+                        if let Ok(cl) = tree.layout(child) {
+                            content_bottom = content_bottom.max(cl.location.y + cl.size.height);
+                        }
+                    }
+                    let max_scroll = (content_bottom + node.padding.bottom - rect.h).max(0.0);
+                    out.scroll_max_y = out.scroll_max_y.max(max_scroll);
+                    let offset = raw_scroll.clamp(0.0, max_scroll);
+                    let next_clip = match clip {
+                        Some(c) => c.intersect(rect),
+                        None => Some(rect),
+                    };
+                    out.commands.push(DrawCmd::PushClip { rect });
+                    for child in children {
+                        emit(tree, flat, child, x, y - offset, next_clip, out);
+                    }
+                    out.commands.push(DrawCmd::PopClip);
+                    return;
+                }
+            }
         }
 
         if let Ok(children) = tree.children(id) {
             for child in children {
-                emit(tree, flat, child, x, y, out);
+                emit(tree, flat, child, x, y, clip, out);
             }
         }
     }
 
-    emit(&tree, &flat_nodes, root_id, 0.0, 0.0, &mut out);
+    emit(&tree, &flat_nodes, root_id, 0.0, 0.0, None, &mut out);
     out
 }
 
@@ -778,5 +844,40 @@ mod tests {
             .expect("text draw command");
         assert!((text_rect.w - 188.0).abs() < 0.01);
         assert!((text_rect.h - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn scroll_y_clips_hit_regions_shifts_children_and_emits_balanced_clip_cmds() {
+        let mut viewport = UiNode::col().size(300.0, 120.0).scroll_y(100.0);
+        for i in 0..5 {
+            viewport = viewport.child(UiNode::row().size(280.0, 60.0).hit_id(format!("row-{i}")));
+        }
+        let res = compute_layout(&viewport, 300.0, 120.0);
+        assert!((res.scroll_max_y - 180.0).abs() < 0.01);
+
+        let push_count = res
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::PushClip { .. }))
+            .count();
+        let pop_count = res
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::PopClip))
+            .count();
+        assert_eq!(push_count, 1);
+        assert_eq!(pop_count, 1);
+
+        // row-0 (0..60) is scrolled completely above viewport when scroll_y = 100.
+        assert!(res.hit_regions.iter().all(|h| h.id != "row-0"));
+        // row-2 (120..180 shifted to 20..80) is fully visible.
+        let r2 = res
+            .hit_regions
+            .iter()
+            .find(|h| h.id == "row-2")
+            .expect("row-2 visible");
+        assert!((r2.rect.y - 20.0).abs() < 0.01);
+        // row-4 (240..300 shifted to 140..200) is below the 120pt viewport.
+        assert!(res.hit_regions.iter().all(|h| h.id != "row-4"));
     }
 }

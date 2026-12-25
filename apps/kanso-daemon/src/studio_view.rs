@@ -375,6 +375,15 @@ pub fn apply_studio_interaction(
             notch.auto_hide_fullscreen = !notch.auto_hide_fullscreen;
             act.notch_changed = true;
         }
+        "toggle-notch-sys" => {
+            notch.show_system_strip = !notch.show_system_strip;
+            act.notch_changed = true;
+            act.status_message = Some(if notch.show_system_strip {
+                "Notch system telemetry strip shown".to_owned()
+            } else {
+                "Notch system telemetry strip hidden".to_owned()
+            });
+        }
         "btn-reset-defaults" => {
             *cfg = ReplacementTaskbarConfig::default();
             *notch = NotchConfig::default();
@@ -1177,6 +1186,12 @@ fn build_tab_body(
                         "Collapse automatically during borderless fullscreen games and videos",
                         toggle_switch(p, "toggle-notch-fullscreen", notch.auto_hide_fullscreen),
                     ),
+                    setting_row(
+                        p,
+                        "System Telemetry Strip",
+                        "Show CPU, RAM, battery, audio mute, and Studio chips in expanded Notch",
+                        toggle_switch(p, "toggle-notch-sys", notch.show_system_strip),
+                    ),
                 ],
             ),
         ],
@@ -1326,6 +1341,7 @@ fn build_tab_body(
 }
 
 /// Builds the complete declarative `UiNode` tree for the dedicated two-pane **Kanso Studio** window.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_studio_tree(
@@ -1337,6 +1353,33 @@ pub fn build_studio_tree(
     monitor_info: &str,
     width_pt: f32,
     height_pt: f32,
+) -> UiNode {
+    build_studio_tree_scrolled(
+        tab,
+        cfg,
+        notch,
+        hovered_id,
+        status_line,
+        monitor_info,
+        width_pt,
+        height_pt,
+        0.0,
+    )
+}
+
+/// Builds the **Kanso Studio** tree with a vertically scrollable detail body pane.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_studio_tree_scrolled(
+    tab: StudioTab,
+    cfg: &ReplacementTaskbarConfig,
+    notch: &NotchConfig,
+    hovered_id: Option<&str>,
+    status_line: &str,
+    monitor_info: &str,
+    width_pt: f32,
+    height_pt: f32,
+    scroll_y: f32,
 ) -> UiNode {
     let p = studio_palette(cfg.theme);
 
@@ -1516,12 +1559,17 @@ pub fn build_studio_tree(
         );
 
     let body_cards = build_tab_body(tab, cfg, notch, p, hovered_id, monitor_info);
-    let body = UiNode::col()
-        .grow(1.0)
+    let body_h = (height_pt - 94.0).max(160.0);
+    let body_content = UiNode::col()
         .pad(Insets::xy(22.0, 14.0))
         .gap(12.0)
         .align_items(Align::Stretch)
         .children(body_cards);
+    let body = UiNode::col()
+        .h(body_h)
+        .align_items(Align::Stretch)
+        .scroll_y(scroll_y)
+        .child(body_content);
 
     let footer = UiNode::row()
         .h(30.0)
@@ -1739,5 +1787,61 @@ mod tests {
                 "{id} max mismatch: {v1} != {max_ok}"
             );
         }
+    }
+
+    #[test]
+    fn issue5_notch_tab_scrolls_and_exposes_system_strip_toggle() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let mut notch = NotchConfig::default();
+        assert!(notch.show_system_strip);
+
+        let top_tree = build_studio_tree_scrolled(
+            StudioTab::Notch,
+            &cfg,
+            &notch,
+            None,
+            "Ready",
+            "1920x1080",
+            940.0,
+            640.0,
+            0.0,
+        );
+        let top_layout = compute_layout(&top_tree, 940.0, 640.0);
+        assert!(
+            top_layout.scroll_max_y > 0.0,
+            "expected StudioTab::Notch to overflow at 940x640, got scroll_max_y={}",
+            top_layout.scroll_max_y
+        );
+
+        let scrolled_tree = build_studio_tree_scrolled(
+            StudioTab::Notch,
+            &cfg,
+            &notch,
+            None,
+            "Ready",
+            "1920x1080",
+            940.0,
+            640.0,
+            top_layout.scroll_max_y,
+        );
+        let scrolled_layout = compute_layout(&scrolled_tree, 940.0, 640.0);
+        let hr = scrolled_layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "toggle-notch-sys")
+            .expect("toggle-notch-sys must be visible after scrolling to bottom");
+        assert_eq!(
+            scrolled_layout
+                .hit_test(hr.rect.x + hr.rect.w * 0.5, hr.rect.y + hr.rect.h * 0.5)
+                .map(|r| r.id.as_str()),
+            Some("toggle-notch-sys")
+        );
+
+        let mut tab = StudioTab::Notch;
+        let mut cfg_mut = cfg;
+        let act =
+            apply_studio_interaction("toggle-notch-sys", None, &mut cfg_mut, &mut notch, &mut tab);
+        assert!(act.notch_changed);
+        assert!(!notch.show_system_strip);
     }
 }
