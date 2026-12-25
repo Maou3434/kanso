@@ -28,7 +28,7 @@ pub use fs_crawl::{
     CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,
     CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent, DirectoryWatcher,
     MAX_WATCHER_BUFFER_BYTES, MIN_WATCHER_BUFFER_BYTES, WatchEventKind, WatcherError,
-    crawl_directory_parallel,
+    crawl_directory_parallel, crawl_directory_parallel_cancellable,
 };
 pub use hotkeys::{
     HotkeyError, VK_NOTCH_TOGGLE, VK_SEARCH_TOGGLE, WinNumberHotkey, is_hook_active,

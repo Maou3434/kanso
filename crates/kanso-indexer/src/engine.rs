@@ -7,8 +7,8 @@ use crate::persistence::{load_snapshot_mmap, save_snapshot};
 use crate::store::{FileIndex, VolumeSyncState};
 use kanso_win32::{
     CrawlCompleteness, CrawlDiagnostics, MftScanDiagnostics, ScanCompleteness,
-    crawl_directory_parallel, is_process_elevated, logical_cpu_count, scan_volume_raw_mft,
-    scan_volume_usn_enum,
+    crawl_directory_parallel, crawl_directory_parallel_cancellable, is_process_elevated,
+    logical_cpu_count, scan_volume_raw_mft, scan_volume_usn_enum,
 };
 use std::path::{Path, PathBuf};
 
@@ -47,6 +47,32 @@ pub fn default_snapshot_path() -> PathBuf {
     } else {
         std::env::temp_dir().join("Kanso").join("file_index.bin")
     }
+}
+
+/// Builds a [`FileIndex`] for a directory `root` with cooperative cancellation and optional
+/// lowercase leaf directory names skipped from recursion.
+pub fn index_directory_cancellable(
+    root: &Path,
+    threads: Option<usize>,
+    cancel: &std::sync::atomic::AtomicBool,
+    skip_dir_names: &[&str],
+) -> Result<(FileIndex, IndexBuildInfo), IndexerError> {
+    let n = threads.unwrap_or_else(|| logical_cpu_count().clamp(2, 16));
+    let tree = crawl_directory_parallel_cancellable(root, n, cancel, skip_dir_names)?;
+    let skipped = tree.skipped_dirs;
+    let crawl_diag = tree.diagnostics.clone();
+    let is_complete = crawl_diag.completeness() == CrawlCompleteness::Complete;
+    let index = FileIndex::try_from_crawled_tree(tree)?;
+    let info = IndexBuildInfo {
+        backend_used: "parallel-findfirstex-large-fetch",
+        elevated: is_process_elevated(),
+        entries: index.len(),
+        skipped_dirs: skipped,
+        is_complete,
+        mft_diagnostics: None,
+        crawl_diagnostics: Some(crawl_diag),
+    };
+    Ok((index, info))
 }
 
 /// Builds a [`FileIndex`] for a directory `root` using the parallel unprivileged crawler,

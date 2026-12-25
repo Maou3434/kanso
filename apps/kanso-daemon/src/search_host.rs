@@ -13,13 +13,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kanso_indexer::{
-    DirectorySyncController, FileIndex, IndexerMode, SearchMode, SearchSession, SortOrder,
-    default_snapshot_path, index_directory, index_volume, load_persisted_index, persist_index,
+    DirectorySyncController, FileIndex, FsMetadataProvider, IndexerMode, ParsedQuery, SearchMode,
+    SearchSession, SortOrder, default_snapshot_path, index_directory_cancellable, index_volume,
+    load_persisted_index, persist_index,
 };
 use kanso_taskbar::ReplacementTaskbarConfig;
 use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
@@ -27,13 +28,117 @@ use kanso_ui::renderer::D2dOverlayRenderer;
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
     DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, DirectoryWatcher,
-    MonitorGeometry, UsnJournalCheckpoint, is_process_elevated, logical_cpu_count,
+    MonitorGeometry, UsnJournalCheckpoint, WatchEventKind, is_process_elevated, logical_cpu_count,
     poll_usn_journal_bounded,
 };
 
 use crate::interaction::{QuickSearchInteractionState, QuickSearchItem, QuickSearchStatus};
 use crate::search_view::{SEARCH_CANVAS_H_PT, SEARCH_CANVAS_W_PT, build_search_tree};
-use crate::workers::{ShutdownSignal, WorkerMsg};
+use crate::workers::WorkerMsg;
+
+/// Quiet debounce window after structural watch events before auto-rescanning.
+const WATCH_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Minimum cooldown between consecutive automatic watch-triggered full rescans.
+const AUTO_RESCAN_COOLDOWN: Duration = Duration::from_secs(30);
+/// Minimum interval between automatic background `file_index.bin` disk writes.
+const AUTO_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Returns `true` for filesystem watch events that must NOT trigger a full index rescan:
+/// - Anything inside Kanso's own data directory (`snapshot_path.parent()`), preventing the
+///   catastrophic self-triggering 65 MB rewrite loop!
+/// - Pure `WatchEventKind::Modified` events (only structural create/delete/rename/overflow matter).
+/// - High-churn temp/browser/IDE cache subdirectories.
+pub(crate) fn should_ignore_watch_event(
+    root: &Path,
+    snapshot_path: &Path,
+    ev: &DirectoryWatchEvent,
+) -> bool {
+    match ev.kind {
+        WatchEventKind::Overflow | WatchEventKind::Error => return false,
+        WatchEventKind::Modified => return true,
+        WatchEventKind::Added
+        | WatchEventKind::Removed
+        | WatchEventKind::RenamedOld
+        | WatchEventKind::RenamedNew => {}
+    }
+
+    let rel_lower = ev.rel_path.replace('/', "\\").to_ascii_lowercase();
+    if let Some(snap_dir) = snapshot_path.parent()
+        && !snap_dir.as_os_str().is_empty()
+    {
+        let abs = root.join(&ev.rel_path);
+        if abs.starts_with(snap_dir) {
+            return true;
+        }
+        let snap_lower = snap_dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let abs_lower = abs
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if abs_lower.starts_with(&snap_lower) {
+            return true;
+        }
+    }
+
+    const NOISY_SEGMENTS: &[&str] = &[
+        "appdata\\local\\kanso\\",
+        "appdata\\local\\temp\\",
+        "\\cache\\",
+        "\\code cache\\",
+        "\\gpucache\\",
+        "\\crashpad\\",
+        "\\service worker\\",
+        "\\indexeddb\\",
+        "\\webcache\\",
+        "\\node_modules\\",
+        "\\.git\\",
+    ];
+    let padded = format!("\\{rel_lower}\\");
+    NOISY_SEGMENTS.iter().any(|seg| padded.contains(seg))
+        || rel_lower.ends_with(".tmp")
+        || rel_lower.contains(".kanso_snap_")
+}
+
+/// Reusable wake signal so manual Refresh and shutdown both interrupt background waits in `< 1 ms`.
+#[derive(Clone)]
+struct IndexWakeSignal {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl IndexWakeSignal {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn wake(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *woken = true;
+        cvar.notify_all();
+    }
+
+    fn sleep_or_wake(&self, dur: Duration, running: &AtomicBool) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !running.load(Ordering::Acquire) {
+            return false;
+        }
+        if *guard {
+            *guard = false;
+            return running.load(Ordering::Acquire);
+        }
+        let (mut g, _) = cvar
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(|e| e.into_inner());
+        *g = false;
+        running.load(Ordering::Acquire)
+    }
+}
 
 /// On-demand centered Liquid Glass Quick Search overlay; dropped to `0 MB` GPU RAM when dismissed.
 pub(crate) struct SearchHost {
@@ -214,7 +319,8 @@ pub(crate) struct SearchIndexService {
     index: Arc<RwLock<IndexState>>,
     query_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-    shutdown: ShutdownSignal,
+    cancel_crawl: Arc<AtomicBool>,
+    wake: IndexWakeSignal,
     query_tx: Option<mpsc::Sender<(u64, String)>>,
     ctrl_tx: Option<mpsc::Sender<IndexControl>>,
     query_handle: Option<JoinHandle<()>>,
@@ -271,20 +377,52 @@ fn spawn_query_worker(
                     OverlayWindow::post_wake(hwnd_raw);
                     continue;
                 }
-                let Ok(guard) = index.read() else {
-                    continue;
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+                let parsed = ParsedQuery::parse(&query, now_secs);
+                let needs_meta = parsed.size_filter.is_some() || parsed.mtime_filter.is_some();
+
+                let needs_refresh = needs_meta
+                    && index
+                        .read()
+                        .ok()
+                        .and_then(|g| g.as_index().map(FileIndex::stale_metadata_count))
+                        .is_some_and(|c| c > 0);
+
+                let report = if needs_refresh {
+                    let Ok(mut guard) = index.write() else {
+                        continue;
+                    };
+                    let Some(idx) = guard.as_index_mut() else {
+                        continue;
+                    };
+                    let provider = FsMetadataProvider;
+                    session.search_fresh(
+                        idx,
+                        &query,
+                        SearchMode::Auto,
+                        SortOrder::Relevance,
+                        24,
+                        Some((&query_gen, req_gen)),
+                        &provider,
+                    )
+                } else {
+                    let Ok(guard) = index.read() else {
+                        continue;
+                    };
+                    let Some(idx) = guard.as_index() else {
+                        continue;
+                    };
+                    session.search(
+                        idx,
+                        &query,
+                        SearchMode::Auto,
+                        SortOrder::Relevance,
+                        24,
+                        Some((&query_gen, req_gen)),
+                    )
                 };
-                let Some(idx) = guard.as_index() else {
-                    continue;
-                };
-                let report = session.search(
-                    idx,
-                    &query,
-                    SearchMode::Auto,
-                    SortOrder::Relevance,
-                    24,
-                    Some((&query_gen, req_gen)),
-                );
                 if report.cancelled || query_gen.load(Ordering::Acquire) != req_gen {
                     continue;
                 }
@@ -343,7 +481,8 @@ impl SearchIndexService {
         let index = Arc::new(RwLock::new(IndexState::Empty));
         let query_gen = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(true));
-        let shutdown = ShutdownSignal::new();
+        let cancel_crawl = Arc::new(AtomicBool::new(false));
+        let wake = IndexWakeSignal::new();
         let (query_tx, query_rx) = mpsc::channel::<(u64, String)>();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<IndexControl>();
 
@@ -357,7 +496,8 @@ impl SearchIndexService {
 
         let idx_store = Arc::clone(&index);
         let run_flag = Arc::clone(&running);
-        let sig = shutdown.clone();
+        let cancel_flag = Arc::clone(&cancel_crawl);
+        let sig = wake.clone();
         let index_handle = std::thread::Builder::new()
             .name("kanso-search-indexer".to_owned())
             .spawn(move || {
@@ -401,6 +541,7 @@ impl SearchIndexService {
                         &snapshot_path,
                         &idx_store,
                         &run_flag,
+                        &cancel_flag,
                         &sig,
                         &ctrl_rx,
                         &notify,
@@ -414,7 +555,8 @@ impl SearchIndexService {
             index,
             query_gen,
             running,
-            shutdown,
+            cancel_crawl,
+            wake,
             query_tx: Some(query_tx),
             ctrl_tx: Some(ctrl_tx),
             query_handle,
@@ -436,6 +578,7 @@ impl SearchIndexService {
         if let Some(ref tx) = self.ctrl_tx {
             let _ = tx.send(IndexControl::Refresh);
         }
+        self.wake.wake();
     }
 
     #[cfg(test)]
@@ -451,11 +594,12 @@ impl SearchIndexService {
             .is_some_and(|g| g.as_index().is_some())
     }
 
-    /// Signals background indexer & query threads to exit and joins them cleanly.
+    /// Signals background indexer & query threads to exit (aborting any in-flight crawl) and joins them cleanly.
     pub(crate) fn shutdown(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.cancel_crawl.store(true, Ordering::Release);
         self.query_gen.fetch_add(1, Ordering::AcqRel);
-        self.shutdown.signal();
+        self.wake.wake();
         self.query_tx.take();
         self.ctrl_tx.take();
         if let Some(h) = self.query_handle.take() {
@@ -478,7 +622,7 @@ fn run_elevated_lifecycle(
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
-    shutdown: &ShutdownSignal,
+    wake: &IndexWakeSignal,
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
 ) {
@@ -511,13 +655,15 @@ fn run_elevated_lifecycle(
         }
     };
 
-    let Some((mut backend, mut complete, mut checkpoint)) = build() else {
-        return;
+    let (mut backend, mut complete, mut checkpoint) = match build() {
+        Some(res) => res,
+        None => ("mft".to_owned(), false, None),
     };
     let mut dirty_events = 0usize;
+    let mut last_persist = Instant::now();
 
     while running.load(Ordering::Acquire) {
-        if !shutdown.sleep_or_exit(Duration::from_secs(5)) {
+        if !wake.sleep_or_wake(Duration::from_secs(5), running) {
             break;
         }
         let mut force_refresh = false;
@@ -535,6 +681,7 @@ fn run_elevated_lifecycle(
                 complete = c;
                 checkpoint = cp;
                 dirty_events = 0;
+                last_persist = Instant::now();
             }
             continue;
         }
@@ -550,9 +697,10 @@ fn run_elevated_lifecycle(
                         idx.apply_usn_events(0, &batch.events);
                         cp.next_usn = batch.next_usn;
                         dirty_events += count;
-                        if dirty_events >= 64 {
+                        if dirty_events >= 64 && last_persist.elapsed() >= AUTO_PERSIST_INTERVAL {
                             let _ = persist_index(idx, snapshot_path);
                             dirty_events = 0;
+                            last_persist = Instant::now();
                         }
                         notify(QuickSearchStatus::Ready {
                             indexed_entries: idx.len(),
@@ -562,6 +710,20 @@ fn run_elevated_lifecycle(
                     }
                 }
                 Ok(_) => {}
+                Err(err) if err.requires_full_rescan() => {
+                    let entries = idx_store.read().ok().map_or(0, |g| g.len());
+                    notify(QuickSearchStatus::Refreshing {
+                        indexed_entries: entries,
+                        backend: backend.clone(),
+                    });
+                    if let Some((b, c, new_cp)) = build() {
+                        backend = b;
+                        complete = c;
+                        checkpoint = new_cp;
+                        dirty_events = 0;
+                        last_persist = Instant::now();
+                    }
+                }
                 Err(_) => {
                     checkpoint = None;
                 }
@@ -575,86 +737,153 @@ fn run_directory_lifecycle(
     snapshot_path: &Path,
     idx_store: &Arc<RwLock<IndexState>>,
     running: &AtomicBool,
-    shutdown: &ShutdownSignal,
+    cancel_crawl: &AtomicBool,
+    wake: &IndexWakeSignal,
     ctrl_rx: &mpsc::Receiver<IndexControl>,
     notify: &dyn Fn(QuickSearchStatus),
 ) {
     let threads = logical_cpu_count().clamp(2, 4);
-    let (ctrl, info) = match DirectorySyncController::build(root.clone(), Some(threads)) {
-        Ok(res) => res,
-        Err(err) => {
-            notify(QuickSearchStatus::Error(err.to_string()));
-            return;
+    let mut backend = "parallel-findfirstex-large-fetch".to_owned();
+    let mut has_ctrl = false;
+    let mut last_rescan = Instant::now();
+    let mut last_persist = Instant::now();
+
+    let try_initial_build = |notify: &dyn Fn(QuickSearchStatus),
+                             backend: &mut String,
+                             last_rescan: &mut Instant,
+                             last_persist: &mut Instant|
+     -> bool {
+        match index_directory_cancellable(&root, Some(threads), cancel_crawl, &[]) {
+            Ok((fresh, info)) => {
+                let ctrl = DirectorySyncController::from_parts(root.clone(), fresh, &info);
+                let _ = persist_index(ctrl.index(), snapshot_path);
+                *backend = info.backend_used.to_owned();
+                let initial_len = ctrl.index().len();
+                if let Ok(mut w) = idx_store.write() {
+                    *w = IndexState::Directory(ctrl);
+                }
+                *last_rescan = Instant::now();
+                *last_persist = Instant::now();
+                notify(QuickSearchStatus::Ready {
+                    indexed_entries: initial_len,
+                    backend: backend.clone(),
+                    complete: info.is_complete,
+                });
+                true
+            }
+            Err(kanso_indexer::IndexerError::Crawl(kanso_win32::CrawlError::Cancelled)) => false,
+            Err(err) => {
+                notify(QuickSearchStatus::Error(err.to_string()));
+                false
+            }
         }
     };
-    let _ = persist_index(ctrl.index(), snapshot_path);
-    let backend = info.backend_used.to_owned();
-    let initial_len = ctrl.index().len();
-    if let Ok(mut w) = idx_store.write() {
-        *w = IndexState::Directory(ctrl);
+
+    if try_initial_build(notify, &mut backend, &mut last_rescan, &mut last_persist) {
+        has_ctrl = true;
     }
-    notify(QuickSearchStatus::Ready {
-        indexed_entries: initial_len,
-        backend: backend.clone(),
-        complete: info.is_complete,
-    });
 
     let (watch_tx, watch_rx) = mpsc::channel::<DirectoryWatchEvent>();
-    let mut watcher = DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok();
+    let mut watcher = if has_ctrl {
+        DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok()
+    } else {
+        None
+    };
+
+    let mut pending_auto_rescan = false;
+    let mut last_event_at: Option<Instant> = None;
+    let mut restart_watcher = false;
 
     while running.load(Ordering::Acquire) {
-        if !shutdown.sleep_or_exit(Duration::from_millis(750)) {
+        if !wake.sleep_or_wake(Duration::from_millis(750), running) {
             break;
         }
-        let mut need_rescan = false;
-        let mut restart_watcher = false;
-
+        let mut force_refresh = false;
         while let Ok(IndexControl::Refresh) = ctrl_rx.try_recv() {
-            need_rescan = true;
+            force_refresh = true;
         }
+
         let mut queued_events = Vec::new();
         while let Ok(ev) = watch_rx.try_recv() {
-            queued_events.push(ev);
+            if !should_ignore_watch_event(&root, snapshot_path, &ev) {
+                queued_events.push(ev);
+            }
         }
-        if !queued_events.is_empty()
-            && let Ok(mut w) = idx_store.write()
-            && let IndexState::Directory(ref mut ctrl) = *w
-        {
-            for ev in queued_events {
-                match ctrl.on_watch_event(ev) {
-                    kanso_indexer::WatchAction::None => {}
-                    kanso_indexer::WatchAction::ScheduleRescan {
+
+        if !queued_events.is_empty() {
+            last_event_at = Some(Instant::now());
+            pending_auto_rescan = true;
+            if has_ctrl
+                && let Ok(mut w) = idx_store.write()
+                && let IndexState::Directory(ref mut ctrl) = *w
+            {
+                for ev in queued_events {
+                    if let kanso_indexer::WatchAction::ScheduleRescan {
                         restart_watcher: rw,
-                    } => {
-                        need_rescan = true;
+                    } = ctrl.on_watch_event(ev)
+                    {
                         restart_watcher |= rw;
                     }
                 }
             }
         }
 
-        if need_rescan && running.load(Ordering::Acquire) {
-            let current_len = idx_store.read().ok().map_or(0, |g| g.len());
-            notify(QuickSearchStatus::Refreshing {
-                indexed_entries: current_len,
-                backend: backend.clone(),
-            });
-            if let Ok(mut w) = idx_store.write()
-                && let IndexState::Directory(ref mut ctrl) = *w
-            {
-                ctrl.begin_reconciliation();
+        let debounce_ready = pending_auto_rescan
+            && last_event_at.is_some_and(|t| t.elapsed() >= WATCH_DEBOUNCE)
+            && last_rescan.elapsed() >= AUTO_RESCAN_COOLDOWN;
+
+        if !(force_refresh || debounce_ready) || !running.load(Ordering::Acquire) {
+            continue;
+        }
+
+        pending_auto_rescan = false;
+        last_event_at = None;
+
+        if !has_ctrl {
+            if try_initial_build(notify, &mut backend, &mut last_rescan, &mut last_persist) {
+                has_ctrl = true;
+                watcher = DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok();
             }
-            if let Ok((fresh, reconciled)) = index_directory(&root, Some(threads)) {
+            continue;
+        }
+
+        let current_len = idx_store.read().ok().map_or(0, |g| g.len());
+        notify(QuickSearchStatus::Refreshing {
+            indexed_entries: current_len,
+            backend: backend.clone(),
+        });
+        if let Ok(mut w) = idx_store.write()
+            && let IndexState::Directory(ref mut ctrl) = *w
+        {
+            ctrl.begin_reconciliation();
+        }
+
+        match index_directory_cancellable(&root, Some(threads), cancel_crawl, &[]) {
+            Ok((fresh, reconciled)) => {
                 let mut recommended_buf = None;
                 let mut reconciled_len = 0usize;
+                let should_persist =
+                    force_refresh || last_persist.elapsed() >= AUTO_PERSIST_INTERVAL;
                 if let Ok(mut w) = idx_store.write()
                     && let IndexState::Directory(ref mut ctrl) = *w
                 {
                     ctrl.finish_reconciliation(fresh, &reconciled);
-                    let _ = persist_index(ctrl.index(), snapshot_path);
+                    if should_persist {
+                        let _ = persist_index(ctrl.index(), snapshot_path);
+                        last_persist = Instant::now();
+                    }
                     reconciled_len = ctrl.index().len();
                     if restart_watcher {
                         recommended_buf = Some(ctrl.recommended_watcher_buffer_bytes());
+                    }
+                }
+                last_rescan = Instant::now();
+                restart_watcher = false;
+                // Drain any self-emitted watch events produced while persisting snapshot.
+                while let Ok(ev) = watch_rx.try_recv() {
+                    if !should_ignore_watch_event(&root, snapshot_path, &ev) {
+                        pending_auto_rescan = true;
+                        last_event_at = Some(Instant::now());
                     }
                 }
                 notify(QuickSearchStatus::Ready {
@@ -671,7 +900,26 @@ fn run_directory_lifecycle(
                         watch_tx.clone(),
                         buf,
                     )
+                    .or_else(|_| DirectoryWatcher::start(root.clone(), watch_tx.clone()))
                     .ok();
+                }
+            }
+            Err(err) => {
+                let len_now = idx_store.read().ok().map_or(0, |g| g.len());
+                if let Ok(mut w) = idx_store.write()
+                    && let IndexState::Directory(ref mut ctrl) = *w
+                {
+                    ctrl.abort_reconciliation();
+                }
+                if !matches!(
+                    err,
+                    kanso_indexer::IndexerError::Crawl(kanso_win32::CrawlError::Cancelled)
+                ) {
+                    notify(QuickSearchStatus::Ready {
+                        indexed_entries: len_now,
+                        backend: backend.clone(),
+                        complete: false,
+                    });
                 }
             }
         }
@@ -805,5 +1053,112 @@ mod tests {
         assert!(!host.dirty);
         assert!(!host.last_layout.interactive_rects.is_empty());
         drop(host);
+    }
+
+    #[test]
+    fn watch_filter_ignores_snapshot_dir_modified_and_cache_noise() {
+        let root = Path::new(r"C:\Users\Demo");
+        let snap = Path::new(r"C:\Users\Demo\AppData\Local\Kanso\file_index.bin");
+
+        assert!(should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::Added,
+                rel_path: r"AppData\Local\Kanso\.kanso_snap_123.tmp".to_owned(),
+            }
+        ));
+        assert!(should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::RenamedNew,
+                rel_path: r"AppData\Local\Kanso\file_index.bin".to_owned(),
+            }
+        ));
+        assert!(should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::Modified,
+                rel_path: r"Documents\notes.txt".to_owned(),
+            }
+        ));
+        assert!(should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::Added,
+                rel_path: r"AppData\Local\Temp\scratch.dat".to_owned(),
+            }
+        ));
+        assert!(!should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::Added,
+                rel_path: r"Documents\report.pdf".to_owned(),
+            }
+        ));
+        assert!(!should_ignore_watch_event(
+            root,
+            snap,
+            &DirectoryWatchEvent {
+                kind: WatchEventKind::Overflow,
+                rel_path: String::new(),
+            }
+        ));
+    }
+
+    #[test]
+    fn snapshot_inside_watched_root_does_not_loop_rescans_and_recovers_on_refresh() {
+        let dir = TempSearchDir::new("noloop");
+        let root = dir.0.join("user_home");
+        let snap_dir = root.join("AppData").join("Local").join("Kanso");
+        let snap = snap_dir.join("file_index.bin");
+        fs::create_dir_all(&snap_dir).expect("create snap dir inside root");
+        fs::write(root.join("doc.txt"), "hello").expect("write doc");
+
+        let (tx, rx) = mpsc::channel();
+        let mut svc = SearchIndexService::start_for_test(0, tx, snap.clone(), root);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_count = 0usize;
+        while Instant::now() < deadline {
+            if let Ok(WorkerMsg::SearchIndexStatus(QuickSearchStatus::Ready { .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                ready_count += 1;
+                break;
+            }
+        }
+        assert_eq!(ready_count, 1);
+
+        // Wait 1.6s (more than 2 old 750ms ticks) and verify ZERO self-triggered rescans occur!
+        let settle = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < settle {
+            if let Ok(WorkerMsg::SearchIndexStatus(QuickSearchStatus::Refreshing { .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                panic!("snapshot write inside watched root must NEVER self-trigger a rescan!");
+            }
+        }
+
+        // Manual refresh must wake promptly and reach Ready.
+        svc.request_refresh();
+        let refresh_deadline = Instant::now() + Duration::from_secs(3);
+        let mut refreshed_ready = false;
+        while Instant::now() < refresh_deadline {
+            if let Ok(WorkerMsg::SearchIndexStatus(QuickSearchStatus::Ready { .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                refreshed_ready = true;
+                break;
+            }
+        }
+        assert!(
+            refreshed_ready,
+            "manual refresh must wake and complete promptly"
+        );
+        svc.shutdown();
     }
 }

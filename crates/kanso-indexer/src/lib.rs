@@ -29,8 +29,8 @@ pub mod signature;
 pub mod store;
 
 pub use engine::{
-    IndexBuildInfo, IndexerMode, default_snapshot_path, index_directory, index_volume,
-    load_persisted_index, persist_index,
+    IndexBuildInfo, IndexerMode, default_snapshot_path, index_directory,
+    index_directory_cancellable, index_volume, load_persisted_index, persist_index,
 };
 pub use error::{IndexerError, PathResolveError, PersistenceError, PoolError};
 pub use persistence::{

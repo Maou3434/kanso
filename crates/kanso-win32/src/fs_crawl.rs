@@ -33,6 +33,8 @@ const MAX_DIAGNOSTIC_SAMPLES: usize = 32;
 pub enum CrawlError {
     #[error("crawl root path does not exist")]
     RootNotFound,
+    #[error("crawl cancelled before completion")]
+    Cancelled,
     #[error("crawl worker panicked ({count} worker(s) failed)")]
     WorkerPanicked { count: usize },
     #[error("crawl exceeded u32 entry slot capacity")]
@@ -45,7 +47,10 @@ impl CrawlError {
     /// Returns `true` when retrying the crawl may succeed cleanly.
     #[must_use]
     pub const fn is_recoverable(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::WorkerPanicked { .. })
+        matches!(
+            self,
+            Self::Cancelled | Self::Io(_) | Self::WorkerPanicked { .. }
+        )
     }
 }
 
@@ -212,10 +217,33 @@ pub fn crawl_directory_parallel(
     root: &Path,
     num_threads: usize,
 ) -> Result<CrawledTree, CrawlError> {
+    let never_cancel = AtomicBool::new(false);
+    crawl_directory_parallel_cancellable(root, num_threads, &never_cancel, &[])
+}
+
+/// Crawls `root` in parallel with cooperative cancellation (`cancel`) and optional lowercase
+/// directory leaf names (`skip_dir_names`) excluded from recursive descent without being counted
+/// as unexpected errors.
+pub fn crawl_directory_parallel_cancellable(
+    root: &Path,
+    num_threads: usize,
+    cancel: &AtomicBool,
+    skip_dir_names: &[&str],
+) -> Result<CrawledTree, CrawlError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CrawlError::Cancelled);
+    }
     if !root.exists() {
         return Err(CrawlError::RootNotFound);
     }
     let worker_count = num_threads.clamp(1, 32);
+    let skip_set: Arc<Vec<String>> = Arc::new(
+        skip_dir_names
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
 
     struct PendingDir {
         parent_slot: u32,
@@ -227,6 +255,7 @@ pub fn crawl_directory_parallel(
         entries: Vec<CrawledEntry>,
         diagnostics: CrawlDiagnostics,
         capacity_exceeded: bool,
+        cancelled: bool,
         done: bool,
     }
 
@@ -250,6 +279,7 @@ pub fn crawl_directory_parallel(
             }],
             diagnostics: CrawlDiagnostics::default(),
             capacity_exceeded: false,
+            cancelled: false,
             done: false,
         }),
         Condvar::new(),
@@ -257,130 +287,159 @@ pub fn crawl_directory_parallel(
     let active_workers = Arc::new(AtomicUsize::new(0));
     let panicked_workers = Arc::new(AtomicUsize::new(0));
 
-    let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let state = Arc::clone(&state);
-        let active = Arc::clone(&active_workers);
-        let panicked = Arc::clone(&panicked_workers);
-        let spawn_res = thread::Builder::new()
-            .name("kanso-fs-crawl".to_owned())
-            .spawn(move || {
-                let mut local_entries: Vec<CrawledEntry> = Vec::with_capacity(256);
-                let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
-                let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
-                let mut holding_active = false;
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let state = Arc::clone(&state);
+            let active = Arc::clone(&active_workers);
+            let panicked = Arc::clone(&panicked_workers);
+            let skip_set = Arc::clone(&skip_set);
+            let spawn_res = thread::Builder::new()
+                .name("kanso-fs-crawl".to_owned())
+                .spawn_scoped(scope, move || {
+                    let mut local_entries: Vec<CrawledEntry> = Vec::with_capacity(256);
+                    let mut local_subdirs: Vec<(usize, PathBuf)> = Vec::with_capacity(32);
+                    let mut local_reparse_skips: Vec<PathBuf> = Vec::new();
+                    let mut holding_active = false;
 
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    loop {
-                        let task = {
-                            let (lock, cvar) = &*state;
-                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if guard.capacity_exceeded {
-                                    guard.done = true;
-                                    cvar.notify_all();
-                                    break None;
-                                }
-                                if let Some(dir) = guard.queue.pop() {
-                                    active.fetch_add(1, Ordering::AcqRel);
-                                    holding_active = true;
-                                    break Some(dir);
-                                }
-                                if guard.done || active.load(Ordering::Acquire) == 0 {
-                                    guard.done = true;
-                                    cvar.notify_all();
-                                    break None;
-                                }
-                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-
-                        let Some(dir) = task else {
-                            break;
-                        };
-
-                        local_entries.clear();
-                        local_subdirs.clear();
-                        local_reparse_skips.clear();
-                        let read_res = read_dir_fast(
-                            &dir.path,
-                            dir.parent_slot,
-                            &mut local_entries,
-                            &mut local_subdirs,
-                            &mut local_reparse_skips,
-                        );
-
-                        {
-                            let (lock, cvar) = &*state;
-                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            for rp in local_reparse_skips.drain(..) {
-                                guard
-                                    .diagnostics
-                                    .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
-                            }
-                            let mut pushed_subdirs = 0usize;
-                            match read_res {
-                                Ok(()) => {
-                                    let base_slot = guard.entries.len();
-                                    let new_total = base_slot.saturating_add(local_entries.len());
-                                    if u32::try_from(new_total).is_err()
-                                        || new_total >= u32::MAX as usize
-                                    {
-                                        guard.capacity_exceeded = true;
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        loop {
+                            let task = {
+                                let (lock, cvar) = &*state;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if cancel.load(Ordering::Acquire) {
+                                        guard.cancelled = true;
                                         guard.done = true;
-                                    } else {
-                                        guard.entries.append(&mut local_entries);
-                                        pushed_subdirs = local_subdirs.len();
-                                        for (rel_idx, subpath) in local_subdirs.drain(..) {
-                                            let slot_u32 = (base_slot + rel_idx) as u32;
-                                            guard.queue.push(PendingDir {
-                                                parent_slot: slot_u32,
-                                                path: subpath,
-                                            });
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    if guard.capacity_exceeded || guard.cancelled {
+                                        guard.done = true;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    if let Some(dir) = guard.queue.pop() {
+                                        active.fetch_add(1, Ordering::AcqRel);
+                                        holding_active = true;
+                                        break Some(dir);
+                                    }
+                                    if guard.done || active.load(Ordering::Acquire) == 0 {
+                                        guard.done = true;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+
+                            let Some(dir) = task else {
+                                break;
+                            };
+
+                            local_entries.clear();
+                            local_subdirs.clear();
+                            local_reparse_skips.clear();
+                            let read_res = read_dir_fast(
+                                &dir.path,
+                                dir.parent_slot,
+                                cancel,
+                                &skip_set,
+                                &mut local_entries,
+                                &mut local_subdirs,
+                                &mut local_reparse_skips,
+                            );
+
+                            {
+                                let (lock, cvar) = &*state;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if cancel.load(Ordering::Acquire) {
+                                    guard.cancelled = true;
+                                    guard.done = true;
+                                    active.fetch_sub(1, Ordering::AcqRel);
+                                    holding_active = false;
+                                    cvar.notify_all();
+                                    break;
+                                }
+                                for rp in local_reparse_skips.drain(..) {
+                                    guard
+                                        .diagnostics
+                                        .record_skip(CrawlSkipReason::ReparsePointSkipped, &rp);
+                                }
+                                let mut pushed_subdirs = 0usize;
+                                match read_res {
+                                    Ok(false) => {
+                                        guard.cancelled = true;
+                                        guard.done = true;
+                                    }
+                                    Ok(true) => {
+                                        let base_slot = guard.entries.len();
+                                        let new_total =
+                                            base_slot.saturating_add(local_entries.len());
+                                        if u32::try_from(new_total).is_err()
+                                            || new_total >= u32::MAX as usize
+                                        {
+                                            guard.capacity_exceeded = true;
+                                            guard.done = true;
+                                        } else {
+                                            guard.entries.append(&mut local_entries);
+                                            pushed_subdirs = local_subdirs.len();
+                                            for (rel_idx, subpath) in local_subdirs.drain(..) {
+                                                let slot_u32 = (base_slot + rel_idx) as u32;
+                                                guard.queue.push(PendingDir {
+                                                    parent_slot: slot_u32,
+                                                    path: subpath,
+                                                });
+                                            }
                                         }
                                     }
+                                    Err(reason) => {
+                                        guard.diagnostics.record_skip(reason, &dir.path);
+                                    }
                                 }
-                                Err(reason) => {
-                                    guard.diagnostics.record_skip(reason, &dir.path);
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                holding_active = false;
+                                if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
+                                    guard.done = true;
                                 }
-                            }
-                            active.fetch_sub(1, Ordering::AcqRel);
-                            holding_active = false;
-                            if guard.queue.is_empty() && active.load(Ordering::Acquire) == 0 {
-                                guard.done = true;
-                            }
-                            if guard.done || guard.capacity_exceeded || pushed_subdirs > 1 {
-                                cvar.notify_all();
-                            } else if pushed_subdirs == 1 {
-                                cvar.notify_one();
+                                if guard.done
+                                    || guard.capacity_exceeded
+                                    || guard.cancelled
+                                    || pushed_subdirs > 1
+                                {
+                                    cvar.notify_all();
+                                } else if pushed_subdirs == 1 {
+                                    cvar.notify_one();
+                                }
                             }
                         }
-                    }
-                }));
+                    }));
 
-                if outcome.is_err() {
-                    panicked.fetch_add(1, Ordering::AcqRel);
-                    if holding_active {
-                        active.fetch_sub(1, Ordering::AcqRel);
+                    if outcome.is_err() {
+                        panicked.fetch_add(1, Ordering::AcqRel);
+                        if holding_active {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        let (lock, cvar) = &*state;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.done = true;
+                        cvar.notify_all();
                     }
-                    let (lock, cvar) = &*state;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.done = true;
-                    cvar.notify_all();
-                }
-            });
-        match spawn_res {
-            Ok(h) => handles.push(h),
-            Err(e) if handles.is_empty() => return Err(CrawlError::Io(e.to_string())),
-            Err(_) => break,
+                });
+            match spawn_res {
+                Ok(h) => handles.push(h),
+                Err(e) if handles.is_empty() => return Err(CrawlError::Io(e.to_string())),
+                Err(_) => break,
+            }
         }
-    }
 
-    for h in handles {
-        if h.join().is_err() {
-            panicked_workers.fetch_add(1, Ordering::AcqRel);
+        for h in handles {
+            if h.join().is_err() {
+                panicked_workers.fetch_add(1, Ordering::AcqRel);
+            }
         }
-    }
+        Ok(())
+    })?;
 
     let panic_count = panicked_workers.load(Ordering::Acquire);
     if panic_count > 0 {
@@ -389,6 +448,9 @@ pub fn crawl_directory_parallel(
 
     let (lock, _) = &*state;
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.cancelled || cancel.load(Ordering::Acquire) {
+        return Err(CrawlError::Cancelled);
+    }
     if guard.capacity_exceeded {
         return Err(CrawlError::SlotCapacityExceeded);
     }
@@ -402,18 +464,31 @@ pub fn crawl_directory_parallel(
     })
 }
 
+fn should_skip_dir_name(name: &str, skip_dir_names: &[String]) -> bool {
+    if skip_dir_names.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    skip_dir_names.iter().any(|s| s == &lower)
+}
+
+/// Returns `Ok(true)` when directory finished reading, `Ok(false)` when cancelled cooperatively.
 fn read_dir_fast(
     dir: &Path,
     parent_slot: u32,
+    cancel: &AtomicBool,
+    skip_dir_names: &[String],
     out_entries: &mut Vec<CrawledEntry>,
     out_subdirs: &mut Vec<(usize, PathBuf)>,
     out_reparse_skips: &mut Vec<PathBuf>,
-) -> Result<(), CrawlSkipReason> {
+) -> Result<bool, CrawlSkipReason> {
     #[cfg(target_os = "windows")]
     {
         win_imp::read_dir_win32(
             dir,
             parent_slot,
+            cancel,
+            skip_dir_names,
             out_entries,
             out_subdirs,
             out_reparse_skips,
@@ -428,7 +503,10 @@ fn read_dir_fast(
                 os_error: e.raw_os_error().map(|v| v as u32),
             },
         })?;
-        for item_res in rd {
+        for (i, item_res) in rd.enumerate() {
+            if (i & 255) == 0 && cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             let Ok(item) = item_res else {
                 continue;
             };
@@ -462,11 +540,11 @@ fn read_dir_fast(
                 mtime_unix_secs: mtime,
                 flags,
             });
-            if is_dir {
+            if is_dir && !should_skip_dir_name(&name, skip_dir_names) {
                 out_subdirs.push((rel_idx, dir.join(name)));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -670,10 +748,12 @@ mod win_imp {
     pub fn read_dir_win32(
         dir: &Path,
         parent_slot: u32,
+        cancel: &AtomicBool,
+        skip_dir_names: &[String],
         out_entries: &mut Vec<CrawledEntry>,
         out_subdirs: &mut Vec<(usize, PathBuf)>,
         out_reparse_skips: &mut Vec<PathBuf>,
-    ) -> Result<(), CrawlSkipReason> {
+    ) -> Result<bool, CrawlSkipReason> {
         let pattern = to_extended_pattern(dir);
         // SAFETY: `WIN32_FIND_DATAW` is a plain-old-data Win32 struct valid when zero-initialized.
         let mut find_data: WIN32_FIND_DATAW = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -692,13 +772,21 @@ mod win_imp {
             // SAFETY: Reads thread-local Win32 error code immediately after failed call.
             let err = unsafe { GetLastError() };
             if err == ERROR_NO_MORE_FILES {
-                return Ok(());
+                return Ok(true);
             }
             return Err(map_win32_skip_reason(err));
         }
 
         let mut enum_err: Option<u32> = None;
+        let mut cancelled = false;
+        let mut seen = 0usize;
         loop {
+            if (seen & 255) == 0 && cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            seen += 1;
+
             let name_len = find_data
                 .cFileName
                 .iter()
@@ -743,11 +831,12 @@ mod win_imp {
                     flags,
                 });
 
-                // Never descend into symlinks/junctions to prevent infinite directory cycles.
+                // Never descend into symlinks/junctions to prevent infinite directory cycles,
+                // and skip configured noise directory leaf names cleanly.
                 if is_dir {
                     if is_reparse {
                         out_reparse_skips.push(dir.join(&os_name));
-                    } else {
+                    } else if !should_skip_dir_name(&name, skip_dir_names) {
                         out_subdirs.push((rel_idx, dir.join(&os_name)));
                     }
                 }
@@ -769,10 +858,12 @@ mod win_imp {
             let _ = FindClose(handle);
         }
 
-        if let Some(err) = enum_err {
+        if cancelled {
+            Ok(false)
+        } else if let Some(err) = enum_err {
             Err(map_win32_skip_reason(err))
         } else {
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -1199,8 +1290,17 @@ mod tests {
         let mut entries = Vec::new();
         let mut subdirs = Vec::new();
         let mut reparse = Vec::new();
-        let err = read_dir_fast(&missing, 0, &mut entries, &mut subdirs, &mut reparse)
-            .expect_err("missing dir must return NotFound");
+        let cancel = AtomicBool::new(false);
+        let err = read_dir_fast(
+            &missing,
+            0,
+            &cancel,
+            &[],
+            &mut entries,
+            &mut subdirs,
+            &mut reparse,
+        )
+        .expect_err("missing dir must return NotFound");
         assert_eq!(err, CrawlSkipReason::NotFound);
     }
 
@@ -1425,5 +1525,35 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(1),
             "drain_pending_irp must exit promptly on invalid handles"
         );
+    }
+
+    #[test]
+    fn cancellable_crawler_aborts_immediately_and_skips_configured_dirs() {
+        let cancel = AtomicBool::new(true);
+        let res = crawl_directory_parallel_cancellable(Path::new("."), 2, &cancel, &[]);
+        assert_eq!(res.err(), Some(CrawlError::Cancelled));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_crawl_skip_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules").join("pkg")).expect("mkdir node_modules");
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(dir.join("node_modules").join("pkg").join("ignored.js"), "x")
+            .expect("write ignored");
+        std::fs::write(dir.join("src").join("kept.rs"), "fn ok() {}").expect("write kept");
+
+        let never = AtomicBool::new(false);
+        let tree = crawl_directory_parallel_cancellable(&dir, 2, &never, &["node_modules"])
+            .expect("crawl with skip list");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(tree.entries.iter().any(|e| e.name == "kept.rs"));
+        assert!(!tree.entries.iter().any(|e| e.name == "ignored.js"));
+        assert_eq!(tree.completeness(), CrawlCompleteness::Complete);
     }
 }

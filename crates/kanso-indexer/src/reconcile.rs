@@ -74,6 +74,26 @@ impl DirectorySyncController {
         ))
     }
 
+    /// Wraps an already-crawled `(index, info)` pair (e.g. from a cancellable or multi-root crawl)
+    /// without running a second duplicate traversal.
+    #[must_use]
+    pub fn from_parts(root: PathBuf, index: FileIndex, info: &IndexBuildInfo) -> Self {
+        let state = if info.is_complete {
+            DirectorySyncState::InSync
+        } else {
+            DirectorySyncState::Partial
+        };
+        Self {
+            root,
+            index,
+            state,
+            watcher_buffer_bytes: DEFAULT_WATCHER_BUFFER_BYTES,
+            overflow_count: 0,
+            reconciliation_count: 0,
+            needs_followup_rescan: false,
+        }
+    }
+
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
@@ -166,6 +186,19 @@ impl DirectorySyncController {
     pub fn begin_reconciliation(&mut self) {
         self.state = DirectorySyncState::Reconciling;
         self.needs_followup_rescan = false;
+    }
+
+    /// Aborts an in-flight reconciliation after an error or cancellation so the controller never
+    /// sticks in [`DirectorySyncState::Reconciling`].
+    pub fn abort_reconciliation(&mut self) {
+        self.state = DirectorySyncState::NeedsRescan;
+        self.needs_followup_rescan = false;
+    }
+
+    /// Returns `true` when the controller has invalidated its watched scope and requires rescan.
+    #[must_use]
+    pub const fn needs_rescan(&self) -> bool {
+        matches!(self.state, DirectorySyncState::NeedsRescan)
     }
 
     /// Commits a freshly crawled `(FileIndex, IndexBuildInfo)` produced during reconciliation.
@@ -331,5 +364,11 @@ mod tests {
             DirectorySyncState::NeedsRescan,
             "failed reconcile_now must reset state to NeedsRescan instead of sticking in Reconciling"
         );
+
+        ctrl.begin_reconciliation();
+        assert_eq!(ctrl.state(), DirectorySyncState::Reconciling);
+        ctrl.abort_reconciliation();
+        assert!(ctrl.needs_rescan());
+        assert_eq!(ctrl.state(), DirectorySyncState::NeedsRescan);
     }
 }
