@@ -20,4 +20,4 @@ fi
 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-registry-guard.ps1"
 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-architecture-guard.ps1"
 
-RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+cargo check --workspace --all-targets

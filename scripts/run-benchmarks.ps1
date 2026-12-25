@@ -21,9 +21,25 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$prevPath = $env:PATH
 Push-Location $repoRoot
 try {
-    $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:PATH"
+    $pathEntries = @($env:PATH -split ';' | Where-Object { $_ -ne '' })
+    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if ((Test-Path $cargoBin) -and ($pathEntries -notcontains $cargoBin)) {
+        $env:PATH = "$cargoBin;$env:PATH"
+        $pathEntries = @($cargoBin) + $pathEntries
+    }
+    if (Get-Command rustc -ErrorAction SilentlyContinue) {
+        $hostLine = (& rustc -vV 2>$null | Select-String '^host:\s*(\S+)' | Select-Object -First 1)
+        $isGnuHost = $hostLine -and ($hostLine.Matches[0].Groups[1].Value -like '*-gnu')
+        if ($isGnuHost -and -not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            $msysBin = "C:\msys64\ucrt64\bin"
+            if ((Test-Path $msysBin) -and ($pathEntries -notcontains $msysBin)) {
+                $env:PATH = "$env:PATH;$msysBin"
+            }
+        }
+    }
 
     Write-Host "Building release binaries (kanso-daemon, kanso-index-bench, kanso-bench)..." -ForegroundColor Cyan
     cargo build --release --bin kanso-daemon --bin kanso-index-bench --bin kanso-bench
@@ -40,5 +56,6 @@ try {
     & $benchExe @benchArgs
     exit $LASTEXITCODE
 } finally {
+    $env:PATH = $prevPath
     Pop-Location
 }

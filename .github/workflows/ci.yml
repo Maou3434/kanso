@@ -45,9 +45,7 @@ jobs:
         shell: pwsh
         run: ./scripts/check-architecture-guard.ps1
 
-      - name: Workspace Check (deny warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
+      - name: Workspace Check (warnings denied via workspace.lints)
         run: cargo check --workspace --all-targets
 
       - name: Workspace Clippy (advisory)

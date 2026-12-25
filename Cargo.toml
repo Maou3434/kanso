@@ -92,5 +92,6 @@ incremental = true
 strip = "symbols"
 
 [workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"

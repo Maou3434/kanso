@@ -117,12 +117,12 @@ Or run individual stages manually in Windows PowerShell 5.1:
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:PATH"
-powershell -ExecutionPolicy Bypass -File scripts/check-registry-guard.ps1
-powershell -ExecutionPolicy Bypass -File scripts/check-architecture-guard.ps1
-$env:RUSTFLAGS = "-D warnings"; cargo check --workspace --all-targets; Remove-Item Env:RUSTFLAGS
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-registry-guard.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-architecture-guard.ps1
+cargo check --workspace --all-targets
 cargo test --workspace
 cargo build --workspace
-powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets
 ```
 
 (On CI and machines with Clippy installed, `scripts/verify.ps1` also runs `cargo clippy --workspace --all-targets`.)

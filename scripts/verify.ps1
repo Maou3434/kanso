@@ -17,33 +17,38 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$prevPath = $env:PATH
 Push-Location $repoRoot
 
 try {
-    $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:PATH"
+    $pathEntries = @($env:PATH -split ';' | Where-Object { $_ -ne '' })
+    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if ((Test-Path $cargoBin) -and ($pathEntries -notcontains $cargoBin)) {
+        $env:PATH = "$cargoBin;$env:PATH"
+        $pathEntries = @($cargoBin) + $pathEntries
+    }
+    if (Get-Command rustc -ErrorAction SilentlyContinue) {
+        $hostLine = (& rustc -vV 2>$null | Select-String '^host:\s*(\S+)' | Select-Object -First 1)
+        $isGnuHost = $hostLine -and ($hostLine.Matches[0].Groups[1].Value -like '*-gnu')
+        if ($isGnuHost -and -not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            $msysBin = "C:\msys64\ucrt64\bin"
+            if ((Test-Path $msysBin) -and ($pathEntries -notcontains $msysBin)) {
+                $env:PATH = "$env:PATH;$msysBin"
+            }
+        }
+    }
 
     Write-Host "[1/6] Running Zero-Registry Safety Guard..." -ForegroundColor Cyan
-    powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "check-registry-guard.ps1")
+    & (Join-Path $PSScriptRoot "check-registry-guard.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/6] Running Architecture & Invariant Guard..." -ForegroundColor Cyan
-    powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "check-architecture-guard.ps1")
+    & (Join-Path $PSScriptRoot "check-architecture-guard.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/6] Running cargo check --workspace --all-targets (RUSTFLAGS=-D warnings)..." -ForegroundColor Cyan
-    $prevRustflags = $env:RUSTFLAGS
-    $env:RUSTFLAGS = "-D warnings"
-    try {
-        cargo check --workspace --all-targets
-        $checkExit = $LASTEXITCODE
-    } finally {
-        if ($null -eq $prevRustflags) {
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-        } else {
-            $env:RUSTFLAGS = $prevRustflags
-        }
-    }
-    if ($checkExit -ne 0) { exit $checkExit }
+    Write-Host "[3/6] Running cargo check --workspace --all-targets..." -ForegroundColor Cyan
+    cargo check --workspace --all-targets
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[4/6] Checking Clippy availability..." -ForegroundColor Cyan
     $clippyOk = $false
@@ -94,12 +99,13 @@ try {
 
     if ($Bench) {
         Write-Host "[Bench] Running quick release resource & performance budget check..." -ForegroundColor Cyan
-        powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "run-benchmarks.ps1") -Mode quick -CheckBudgets
+        & (Join-Path $PSScriptRoot "run-benchmarks.ps1") -Mode quick -CheckBudgets
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
     Write-Host "ALL KANSO VERIFICATION CHECKS PASSED." -ForegroundColor Green
     exit 0
 } finally {
+    $env:PATH = $prevPath
     Pop-Location
 }
