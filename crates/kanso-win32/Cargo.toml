@@ -5,13 +5,28 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-registry Win32 shell, window enumeration, icon extraction, backdrop capture, and desktop actions for Kanso"
 
+[features]
+default = ["mft"]
+mft = ["dep:ntfs-reader", "dep:usn-journal-rs"]
+
 [dependencies]
 thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-ntfs-reader.workspace = true
-usn-journal-rs.workspace = true
-windows.workspace = true
+ntfs-reader = { workspace = true, optional = true }
+usn-journal-rs = { workspace = true, optional = true }
+windows = { workspace = true, features = [
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
 windows-sys.workspace = true
 
 [lints]

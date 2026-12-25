@@ -7,7 +7,7 @@ description = "Windows taskbar customization domain model (layout, themes, auto-
 
 [dependencies]
 kanso-core.workspace = true
-kanso-win32.workspace = true
+kanso-win32 = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

@@ -10,9 +10,11 @@
 pub mod actions;
 pub mod audio;
 pub mod backdrop;
+#[cfg(feature = "mft")]
 pub mod fs_crawl;
 pub mod hotkeys;
 pub mod media;
+#[cfg(feature = "mft")]
 pub mod mft;
 pub mod process_metrics;
 pub mod shell;
@@ -21,6 +23,7 @@ pub mod windows;
 
 pub use audio::{MasterAudioState, read_master_audio_state, set_master_volume_scalar};
 pub use backdrop::{DesktopStripCapturer, bgra_has_non_black};
+#[cfg(feature = "mft")]
 pub use fs_crawl::{
     CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,
     CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent,
@@ -33,6 +36,7 @@ pub use hotkeys::{
     try_start_win_number_hook,
 };
 pub use media::{MediaCommand, MediaSessionPoller, MediaSnapshot, friendly_media_app_name};
+#[cfg(feature = "mft")]
 pub use mft::{
     DEFAULT_MAX_USN_POLL_EVENTS, MftError, MftRecordParseOutcome, MftScanBackend,
     MftScanDiagnostics, MftScanResult, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,

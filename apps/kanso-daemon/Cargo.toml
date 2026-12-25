@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 kanso-core.workspace = true
-kanso-win32.workspace = true
+kanso-win32 = { workspace = true, default-features = false }
 kanso-taskbar.workspace = true
 kanso-notch.workspace = true
 kanso-ui.workspace = true
