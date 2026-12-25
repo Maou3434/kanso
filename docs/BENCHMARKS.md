@@ -43,4 +43,24 @@ Published desktop figures (e.g., `~23–37 MB` resident Private Working Set and 
 - **IOCP watcher idle host CPU (500 ms)**: `0.00%` (`<= 10.0%`)
 - **Release `kanso-daemon.exe`**: `1.22 MiB` (`<= 5.0 MB`)
 
+## 3. Published Claims vs. CI Budget Gates
+
+| Published Claim (`README.md` / `docs/`) | Enforcement Status | Budget Gate & Limit | Sampling |
+| :--- | :--- | :--- | :--- |
+| Process startup baseline footprint | **CI Gate** | `baseline_private_mb <= 32.0 MB` | Process sample |
+| Taskbar layout & hit-testing latency | **CI Gate** | `taskbar_layout_p50_ms <= 5.0 ms` (`<= 25.0 ms` debug) | `w20 + x200` p50 |
+| Studio layout latency | **CI Gate** | `studio_layout_p50_ms <= 5.0 ms` (`<= 25.0 ms` debug) | `w10 + x100` p50 |
+| Spring animation physics (10k steps) | **CI Gate** | `spring_10k_wall_ms <= 5.0 ms` (`<= 25.0 ms` debug) | `w1 + x5` median |
+| SoA index RAM density | **CI Gate** | `soa_bytes_per_entry <= 120.0 B/entry` | 50k entries (quick) |
+| `KIDX` v2 snapshot size | **CI Gate** | `snapshot_disk_bytes_per_entry <= 110.0 B/entry` | 50k entries (quick) |
+| Snapshot verified open latency | **CI Gate** | `mmap_open_ms <= 50.0 ms` | `w1 + x5` median |
+| Indexer query (`config ext:rs`) | **CI Gate** | `indexer_query_config_ext_rs_p50_ms <= 25.0 ms` (`<= 150.0 ms` debug) | `w3 + x15` p50 |
+| Idle IOCP watcher CPU | **CI Gate** | `iocp_watcher_idle_host_cpu_pct <= 10.0%` | 500 ms idle window |
+| GPU overlay init Private Bytes delta | **CI Gate** | `gpu_overlay_private_delta_mb <= 128.0 MB` | Hardware/WARP D3D11 |
+| Studio open Private Bytes delta | **CI Gate** | `studio_open_private_delta_mb <= 128.0 MB` | 3-cycle median |
+| Studio close reclamation residual | **CI Gate** | `studio_post_drop_residual_mb <= 16.0 MB` | 3-cycle median |
+| Release `kanso-daemon.exe` binary size | **CI Gate** | `kanso_daemon_release_exe_mb <= 5.0 MB` | Exact file size |
+| Steady-state desktop `~23–37 MB` RAM / `~10–16 MB` GPU commit | **Indicative** | Hardware/driver dependent; not gated on WARP CI runners | Manual desktop check |
+| 1M-entry full index stress suite | **Manual (`--full`)** | Excluded from quick CI to keep PR feedback fast | Run locally via `-Mode full` |
+
 CI runs `scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets -JsonOut target/benchmarks/ci-report.json` and uploads `target/benchmarks/ci-report.json` as the `benchmark-report-windows` artifact.

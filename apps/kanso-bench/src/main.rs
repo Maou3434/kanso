@@ -211,6 +211,20 @@ fn percentile_us(sorted_us: &[f64], pct: f64) -> f64 {
     sorted_us[idx.min(sorted_us.len() - 1)]
 }
 
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    }
+}
+
 fn compute_latency_stats(samples_us: &[f64], warmup: usize) -> LatencyStats {
     if samples_us.is_empty() {
         return LatencyStats {
@@ -505,6 +519,7 @@ struct RamReport {
     gpu_overlay_private_delta_mb: Option<f64>,
     gpu_studio_private_delta_mb: Option<f64>,
     gpu_studio_reclaimed_mb: Option<f64>,
+    studio_post_drop_residual_mb: Option<f64>,
     soa_entries: usize,
     soa_total_mb: f64,
     soa_bytes_per_entry: f64,
@@ -640,22 +655,31 @@ fn main() {
         m_studio_lay.cpu_time_ms
     );
 
-    // Spring animation 10,000 steps
-    let t_spring = ResourceTimer::start();
-    let mut spring = Spring::snappy(0.0);
-    for i in 0..10_000u32 {
-        if i % 100 == 0 {
-            spring.set_target(if (i / 100) % 2 == 0 { 1.0 } else { 0.0 });
+    // Spring animation 10,000 steps (1 warmup + 5 timed passes; report median)
+    let mut spring_runs_ms = Vec::with_capacity(5);
+    let mut last_spring_cpu_ms = 0.0;
+    for pass in 0..6 {
+        let t_spring = ResourceTimer::start();
+        let mut spring = Spring::snappy(0.0);
+        for i in 0..10_000u32 {
+            if i % 100 == 0 {
+                spring.set_target(if (i / 100) % 2 == 0 { 1.0 } else { 0.0 });
+            }
+            spring.step(1.0 / 120.0);
         }
-        spring.step(1.0 / 120.0);
+        std::hint::black_box(spring.value);
+        let m_spring = t_spring.finish();
+        if pass > 0 {
+            spring_runs_ms.push(m_spring.elapsed_ms);
+            last_spring_cpu_ms = m_spring.cpu_time_ms;
+        }
     }
-    std::hint::black_box(spring.value);
-    let m_spring = t_spring.finish();
+    let spring_10k_wall_ms = median_f64(&spring_runs_ms);
     println!(
-        "  spring_physics (10k steps)       wall={:.3} ms ({:.1} ns/step) | cpu={:.2} ms",
-        m_spring.elapsed_ms,
-        (m_spring.elapsed_ms * 1_000_000.0) / 10_000.0,
-        m_spring.cpu_time_ms
+        "  spring_physics (10k w1+x5 med)   wall={:.3} ms ({:.1} ns/step) | cpu={:.2} ms",
+        spring_10k_wall_ms,
+        (spring_10k_wall_ms * 1_000_000.0) / 10_000.0,
+        last_spring_cpu_ms
     );
 
     // Taskbar merge + custom order
@@ -721,6 +745,7 @@ fn main() {
     let mut gpu_frame_stats: Option<LatencyStats> = None;
     let mut gpu_studio_priv_delta_mb = 0.0f64;
     let mut gpu_studio_reclaimed_mb = 0.0f64;
+    let mut studio_post_drop_residual_mb = 0.0f64;
     let mut gpu_has_liquid_glass = false;
     let mut gpu_adapter: Option<String> = None;
     let mut gpu_backend = "skipped".to_owned();
@@ -801,30 +826,39 @@ fn main() {
         drop(renderer);
         drop(ov_win);
 
-        // Simulate on-demand Studio GPU window open + close memory reclamation using real `AppWindow`
-        let before_studio = sample_process_resources();
-        {
-            let st_win = AppWindow::new("Kanso Bench Studio", 940.0, 640.0, 1.0, true)
-                .expect("create Studio AppWindow host");
-            let mut st_ren =
-                D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
-            let st_cmds =
-                compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
-            st_ren
-                .render(&st_cmds, 940.0, 640.0)
-                .expect("studio render");
-            let during_studio = sample_process_resources();
-            gpu_studio_priv_delta_mb =
-                mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64);
+        // Simulate on-demand Studio GPU window open + close memory reclamation across 3 cycles
+        let mut st_open_deltas = Vec::with_capacity(3);
+        let mut st_post_deltas = Vec::with_capacity(3);
+        let mut st_reclaimed = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let before_studio = sample_process_resources();
+            let open_delta_mb = {
+                let st_win = AppWindow::new("Kanso Bench Studio", 940.0, 640.0, 1.0, true)
+                    .expect("create Studio AppWindow host");
+                let mut st_ren =
+                    D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
+                let st_cmds =
+                    compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0)
+                        .commands;
+                st_ren
+                    .render(&st_cmds, 940.0, 640.0)
+                    .expect("studio render");
+                let during_studio = sample_process_resources();
+                mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64)
+            };
+            let after_studio = sample_process_resources();
+            let post_delta_mb =
+                mb_i64(after_studio.private_bytes as i64 - before_studio.private_bytes as i64);
+            st_open_deltas.push(open_delta_mb);
+            st_post_deltas.push(post_delta_mb);
+            st_reclaimed.push((open_delta_mb - post_delta_mb).max(0.0));
         }
-        let after_studio = sample_process_resources();
-        let after_delta = after_studio.private_bytes as i64 - before_studio.private_bytes as i64;
-        gpu_studio_reclaimed_mb = (gpu_studio_priv_delta_mb - mb_i64(after_delta)).max(0.0);
+        gpu_studio_priv_delta_mb = median_f64(&st_open_deltas);
+        studio_post_drop_residual_mb = median_f64(&st_post_deltas);
+        gpu_studio_reclaimed_mb = median_f64(&st_reclaimed);
         println!(
-            "  studio_lifecycle (940x640)       open_dPriv={:+.2} MB | post_drop_dPriv={:+.2} MB | reclaimed={:.2} MB",
-            gpu_studio_priv_delta_mb,
-            mb_i64(after_delta),
-            gpu_studio_reclaimed_mb
+            "  studio_lifecycle (940x640 x3 med) open_dPriv={:+.2} MB | post_drop_dPriv={:+.2} MB | reclaimed={:.2} MB",
+            gpu_studio_priv_delta_mb, studio_post_drop_residual_mb, gpu_studio_reclaimed_mb
         );
     } else {
         println!("\n[2/5 GPU & Window RAM Lifecycle: SKIPPED via --skip-gpu]");
@@ -1017,10 +1051,17 @@ fn main() {
     let disk_bytes_per_entry = snap_bytes as f64 / index.len().max(1) as f64;
     let save_mb_s = mb(snap_bytes) / (save_m.elapsed_ms / 1000.0).max(1e-6);
 
-    let open_t = ResourceTimer::start();
-    let view = MmapSnapshotView::open(&snap_path).expect("MmapSnapshotView::open");
-    assert_eq!(view.entry_count, index.len());
-    let open_m = open_t.finish();
+    let mut mmap_open_runs_ms = Vec::with_capacity(5);
+    for pass in 0..6 {
+        let open_t = ResourceTimer::start();
+        let view = MmapSnapshotView::open(&snap_path).expect("MmapSnapshotView::open");
+        assert_eq!(view.entry_count, index.len());
+        let open_m = open_t.finish();
+        if pass > 0 {
+            mmap_open_runs_ms.push(open_m.elapsed_ms);
+        }
+    }
+    let mmap_open_ms = median_f64(&mmap_open_runs_ms);
 
     let hydrate_t = ResourceTimer::start();
     let hydrated = load_snapshot_mmap(&snap_path).expect("load_snapshot_mmap");
@@ -1035,8 +1076,8 @@ fn main() {
         save_mb_s
     );
     println!(
-        "  mmap open: {:.3} ms | mmap+blake3 hydrate: {:.2} ms ({:.1} MB/s)",
-        open_m.elapsed_ms,
+        "  mmap open (w1+x5 med): {:.3} ms | mmap+blake3 hydrate: {:.2} ms ({:.1} MB/s)",
+        mmap_open_ms,
         hydrate_m.elapsed_ms,
         mb(snap_bytes) / (hydrate_m.elapsed_ms / 1000.0).max(1e-6)
     );
@@ -1092,8 +1133,17 @@ fn main() {
     // 5. Resource Budgets & JSON Export
     // -------------------------------------------------------------------------
     let layout_limit_ms = if is_debug { 25.0 } else { 5.0 };
+    let spring_limit_ms = if is_debug { 25.0 } else { 5.0 };
     let query_limit_ms = if is_debug { 150.0 } else { 25.0 };
+    let baseline_priv_mb = mb(base_res.private_bytes);
     let mut budgets = vec![
+        BudgetCheck {
+            name: "baseline_private_mb",
+            actual: baseline_priv_mb,
+            limit: 32.0,
+            unit: "MB",
+            passed: baseline_priv_mb <= 32.0,
+        },
         BudgetCheck {
             name: "soa_bytes_per_entry",
             actual: bd.bytes_per_entry,
@@ -1110,10 +1160,10 @@ fn main() {
         },
         BudgetCheck {
             name: "mmap_open_ms",
-            actual: open_m.elapsed_ms,
+            actual: mmap_open_ms,
             limit: 50.0,
             unit: "ms",
-            passed: open_m.elapsed_ms <= 50.0,
+            passed: mmap_open_ms <= 50.0,
         },
         BudgetCheck {
             name: "taskbar_layout_p50_ms",
@@ -1121,6 +1171,20 @@ fn main() {
             limit: layout_limit_ms,
             unit: "ms",
             passed: (taskbar_layout_p50_us / 1000.0) <= layout_limit_ms,
+        },
+        BudgetCheck {
+            name: "studio_layout_p50_ms",
+            actual: studio_layout_p50_us / 1000.0,
+            limit: layout_limit_ms,
+            unit: "ms",
+            passed: (studio_layout_p50_us / 1000.0) <= layout_limit_ms,
+        },
+        BudgetCheck {
+            name: "spring_10k_wall_ms",
+            actual: spring_10k_wall_ms,
+            limit: spring_limit_ms,
+            unit: "ms",
+            passed: spring_10k_wall_ms <= spring_limit_ms,
         },
         BudgetCheck {
             name: "indexer_query_config_ext_rs_p50_ms",
@@ -1145,6 +1209,20 @@ fn main() {
             limit: 128.0,
             unit: "MB",
             passed: gpu_overlay_priv_delta_mb <= 128.0,
+        });
+        budgets.push(BudgetCheck {
+            name: "studio_open_private_delta_mb",
+            actual: gpu_studio_priv_delta_mb,
+            limit: 128.0,
+            unit: "MB",
+            passed: gpu_studio_priv_delta_mb <= 128.0,
+        });
+        budgets.push(BudgetCheck {
+            name: "studio_post_drop_residual_mb",
+            actual: studio_post_drop_residual_mb,
+            limit: 16.0,
+            unit: "MB",
+            passed: studio_post_drop_residual_mb <= 16.0,
         });
     }
     let daemon_bytes = bin_sizes_bytes.first().and_then(|(_, sz)| *sz);
@@ -1204,7 +1282,7 @@ fn main() {
                 taskbar_layout_stats,
                 studio_layout_p50_us,
                 studio_layout_stats,
-                spring_10k_wall_ms: m_spring.elapsed_ms,
+                spring_10k_wall_ms,
                 gpu_frame_p50_ms: (!args.skip_gpu).then_some(gpu_frame_p50_ms),
                 gpu_frame_stats,
                 indexer_query_config_ext_rs_p50_ms: config_ext_rs_p50_ms,
@@ -1216,6 +1294,8 @@ fn main() {
                 gpu_overlay_private_delta_mb: (!args.skip_gpu).then_some(gpu_overlay_priv_delta_mb),
                 gpu_studio_private_delta_mb: (!args.skip_gpu).then_some(gpu_studio_priv_delta_mb),
                 gpu_studio_reclaimed_mb: (!args.skip_gpu).then_some(gpu_studio_reclaimed_mb),
+                studio_post_drop_residual_mb: (!args.skip_gpu)
+                    .then_some(studio_post_drop_residual_mb),
                 soa_entries: bd.entry_count,
                 soa_total_mb: mb(bd.total_bytes as u64),
                 soa_bytes_per_entry: bd.bytes_per_entry,
@@ -1225,7 +1305,7 @@ fn main() {
                 snapshot_bytes: snap_bytes,
                 snapshot_disk_bytes_per_entry: disk_bytes_per_entry,
                 snapshot_save_ms: save_m.elapsed_ms,
-                mmap_open_ms: open_m.elapsed_ms,
+                mmap_open_ms,
                 mmap_hydrate_ms: hydrate_m.elapsed_ms,
                 taskbar_order_bytes: order_bytes,
                 release_binaries_bytes,
@@ -1307,6 +1387,10 @@ mod tests {
 
         assert!((mb(1024 * 1024) - 1.0).abs() < 1e-6);
         assert!((mb_i64(-(2 * 1024 * 1024)) + 2.0).abs() < 1e-6);
+        assert_eq!(median_f64(&[]), 0.0);
+        assert_eq!(median_f64(&[7.0]), 7.0);
+        assert_eq!(median_f64(&[3.0, 1.0, 9.0]), 3.0);
+        assert_eq!(median_f64(&[4.0, 1.0, 3.0, 2.0]), 2.5);
     }
 
     #[test]
@@ -1407,6 +1491,7 @@ mod tests {
                 gpu_overlay_private_delta_mb: None,
                 gpu_studio_private_delta_mb: None,
                 gpu_studio_reclaimed_mb: None,
+                studio_post_drop_residual_mb: None,
                 soa_entries: 50_000,
                 soa_total_mb: 4.5,
                 soa_bytes_per_entry: 94.37,

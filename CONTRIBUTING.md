@@ -100,13 +100,15 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 
 - Modes: `-Mode quick` (CI / fast inner loop), `-Mode standard` (default), `-Mode full` (1M-entry indexer + 120-frame GPU stress).
 - Exports structured metrics to `target/benchmarks/latest.json` (pass `-JsonOut <path>` to compare before/after runs).
-- Budget gates (`--check-budgets`) cover:
+- Budget gates (`--check-budgets`) enforce 13 multi-sample checks (full mapping & CI exclusions in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+  - Process baseline Private Bytes (`<= 32.0` MB)
   - Indexer SoA RAM (`<= 120.0` bytes/entry)
-  - Indexer snapshot storage (`<= 110.0` bytes/entry, verified `FILE_SHARE_READ` open `<= 50.0` ms)
-  - Taskbar layout & hit-test latency (`p50 <= 5.0` ms release / `<= 25.0` ms debug)
+  - Indexer snapshot storage (`<= 110.0` bytes/entry, verified `FILE_SHARE_READ` open 5-run median `<= 50.0` ms)
+  - Taskbar & Studio layout latency (`p50 <= 5.0` ms release / `<= 25.0` ms debug)
+  - Spring animation 10k-step wall time (5-run median `<= 5.0` ms release / `<= 25.0` ms debug)
   - Indexer query latency (`p50 <= 25.0` ms release / `<= 150.0` ms debug)
   - Idle IOCP watcher host CPU (`<= 10.0` %)
-  - Offscreen D3D11/D2D/DComp Liquid Glass overlay Private Bytes delta (`<= 128.0` MB)
+  - Offscreen D3D11/D2D/DComp overlay delta (`<= 128.0` MB), Studio open delta (3-cycle median `<= 128.0` MB), and Studio close residual (3-cycle median `<= 16.0` MB)
   - Release `kanso-daemon.exe` binary size on disk (`<= 5.0` MB)
 
 ---
