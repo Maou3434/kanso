@@ -467,6 +467,27 @@ impl D2dOverlayRenderer {
         self.gpu.as_ref().is_some_and(|g| g.liquid_glass.is_some())
     }
 
+    /// Returns the active DXGI adapter description string (e.g. GPU model or WARP software adapter).
+    #[must_use]
+    pub fn adapter_name(&self) -> Option<String> {
+        let gpu = self.gpu.as_ref()?;
+        let dxgi_device: IDXGIDevice = gpu.d3d_device.cast().ok()?;
+        // SAFETY: Querying adapter metadata from a live `IDXGIDevice` / `IDXGIAdapter`.
+        let desc = unsafe {
+            let adapter = dxgi_device.GetAdapter().ok()?;
+            adapter.GetDesc().ok()?
+        };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end])
+            .trim()
+            .to_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Checks whether the DXGI adapter/factory became stale or the D3D11 device was removed
     /// (e.g. after monitor hotplug, GPU switch, or RDP transition) and rebuilds the pipeline if needed.
     ///

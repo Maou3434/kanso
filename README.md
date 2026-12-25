@@ -1,6 +1,6 @@
 # Kanso
 
-**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust — powered by native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`kanso-ui`, `~23–37 MB` Private Working Set, `1.22 MiB` thin-LTO release binary) with a custom **HLSL Liquid Glass** optical refraction shader and pure in-memory Win32 APIs (`kanso-win32`).
+**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust — powered by native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`kanso-ui`, indicative `~23–37 MB` desktop Private Working Set — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md), `1.22 MiB` thin-LTO release binary) with a custom **HLSL Liquid Glass** optical refraction shader and pure in-memory Win32 APIs (`kanso-win32`).
 
 ---
 
@@ -55,6 +55,7 @@ powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standa
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — Visual tokens, typography ramp & HLSL Liquid Glass calibration
 - **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide, hotkeys & multi-monitor boundaries
 - **[docs/SUPPORT_AND_OPERATIONS.md](docs/SUPPORT_AND_OPERATIONS.md)** — Installation, safe update, rollback, uninstall, recovery & compatibility matrix
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Reproducible benchmark methodology, environment metadata & indicative vs. budget metrics
 - **[docs/ROADMAP.md](docs/ROADMAP.md)** — Completed milestones & upcoming customization phases
 - **[docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md)** — Threat model, data/privacy boundaries, zero-network posture & disable controls
 - **[docs/INDEXER_SECURITY.md](docs/INDEXER_SECURITY.md)** — Snapshot integrity, authenticity & untrusted local-file threat model

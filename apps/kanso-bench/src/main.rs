@@ -10,8 +10,10 @@
 //!   and release binary sizes on disk.
 //! - Resource Budgets (`--check-budgets`): deterministic pass/fail regression gates.
 //! - JSON Report Schema (`--json PATH`): versioned typed structs serialized via `serde_json`
-//!   (`schema_version = 1`; GPU metrics emit `null` when `--skip-gpu` is set, and missing release
-//!   binaries emit `null` in `storage.release_binaries_bytes`).
+//!   (`schema_version = 2`; includes `environment` metadata, `LatencyStats` with warm-up/samples/
+//!   p50/p95/p99/stddev, and a reproducible `real_fs_workload` crawl+query benchmark. GPU metrics
+//!   emit `null` when `--skip-gpu` is set, and missing release binaries emit `null` in
+//!   `storage.release_binaries_bytes`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -209,6 +211,62 @@ fn percentile_us(sorted_us: &[f64], pct: f64) -> f64 {
     sorted_us[idx.min(sorted_us.len() - 1)]
 }
 
+fn compute_latency_stats(samples_us: &[f64], warmup: usize) -> LatencyStats {
+    if samples_us.is_empty() {
+        return LatencyStats {
+            warmup,
+            samples: 0,
+            p50_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            stddev_us: 0.0,
+        };
+    }
+    let mut sorted = samples_us.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len() as f64;
+    let mean = sorted.iter().sum::<f64>() / n;
+    let variance = sorted
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    LatencyStats {
+        warmup,
+        samples: sorted.len(),
+        p50_us: percentile_us(&sorted, 0.50),
+        p95_us: percentile_us(&sorted, 0.95),
+        p99_us: percentile_us(&sorted, 0.99),
+        stddev_us: variance.sqrt(),
+    }
+}
+
+fn create_real_fs_fixture(
+    root: &std::path::Path,
+    top_dirs: usize,
+    sub_dirs: usize,
+    files_per: usize,
+) {
+    const EXTS: [&str; 8] = ["rs", "toml", "md", "json", "png", "log", "txt", "cfg"];
+    const STEMS: [&str; 6] = ["config", "module", "window", "shader", "cache", "helper"];
+    for d in 0..top_dirs {
+        for s in 0..sub_dirs {
+            let dir = root.join(format!("pkg_{d:02}")).join(format!("sub_{s:02}"));
+            fs::create_dir_all(&dir).expect("create real-fs fixture dir");
+            for f in 0..files_per {
+                let stem = STEMS[(d + s + f) % STEMS.len()];
+                let ext = EXTS[(d * 3 + s * 5 + f) % EXTS.len()];
+                let name = format!("{stem}_{d:02}_{s:02}_{f:02}.{ext}");
+                fs::write(dir.join(name), b"// kanso benchmark fixture\n")
+                    .expect("write real-fs fixture file");
+            }
+        }
+    }
+}
+
 fn print_cpu_mem(label: &str, m: CpuMemMeasurement) {
     println!(
         "  {label:<32} wall={:>7.2} ms | cpu={:>7.2} ms (1-core {:>5.1}%, host {:>4.1}%) | RSS={:>6.2} MB (priv {:>6.2} MB, dPriv {:>+6.2} MB)",
@@ -375,7 +433,38 @@ fn build_bench_studio_tree(tab_idx: usize, width_pt: f32, height_pt: f32) -> UiN
         .child(content)
 }
 
-const REPORT_SCHEMA_VERSION: u32 = 1;
+const REPORT_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct EnvironmentInfo {
+    os: String,
+    arch: String,
+    logical_cpus: usize,
+    elevated: bool,
+    profile: String,
+    gpu_adapter: Option<String>,
+    gpu_backend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct LatencyStats {
+    warmup: usize,
+    samples: usize,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    stddev_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct RealFsWorkloadReport {
+    fixture_entries: usize,
+    fixture_dirs: usize,
+    fixture_crawl_ms: f64,
+    fixture_query_config_rs: LatencyStats,
+    workspace_crawl_entries: usize,
+    workspace_crawl_ms: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct BenchReport {
@@ -384,10 +473,12 @@ struct BenchReport {
     profile: String,
     logical_cpus: usize,
     elevated: bool,
+    environment: EnvironmentInfo,
     baseline_rss_mb: f64,
     baseline_private_mb: f64,
     cpu_and_latency: CpuAndLatencyReport,
     ram: RamReport,
+    real_fs_workload: RealFsWorkloadReport,
     storage: StorageReport,
     budgets_all_passed: bool,
     budgets: Vec<BudgetCheckReport>,
@@ -397,10 +488,14 @@ struct BenchReport {
 struct CpuAndLatencyReport {
     taskbar_layout_p50_us: f64,
     taskbar_layout_p95_us: f64,
+    taskbar_layout_stats: LatencyStats,
     studio_layout_p50_us: f64,
+    studio_layout_stats: LatencyStats,
     spring_10k_wall_ms: f64,
     gpu_frame_p50_ms: Option<f64>,
+    gpu_frame_stats: Option<LatencyStats>,
     indexer_query_config_ext_rs_p50_ms: f64,
+    indexer_query_stats: LatencyStats,
     iocp_watcher_idle_host_cpu_pct: f64,
 }
 
@@ -489,6 +584,11 @@ fn main() {
     let canvas_h = cfg.canvas_height_pt();
     let bar_tree = build_bench_taskbar_tree(&entries_15, 1920.0, canvas_h);
 
+    let layout_warmup = 20usize;
+    for _ in 0..layout_warmup {
+        let res = compute_layout(&bar_tree, 1920.0, canvas_h);
+        std::hint::black_box(&res.commands);
+    }
     let layout_iters = 200usize;
     let mut layout_samples_us = Vec::with_capacity(layout_iters);
     let t_layout = ResourceTimer::start();
@@ -500,14 +600,24 @@ fn main() {
         layout_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     let m_layout = t_layout.finish();
-    layout_samples_us.sort_by(|a, b| a.total_cmp(b));
-    let taskbar_layout_p50_us = percentile_us(&layout_samples_us, 0.50);
-    let taskbar_layout_p95_us = percentile_us(&layout_samples_us, 0.95);
+    let taskbar_layout_stats = compute_latency_stats(&layout_samples_us, layout_warmup);
+    let taskbar_layout_p50_us = taskbar_layout_stats.p50_us;
+    let taskbar_layout_p95_us = taskbar_layout_stats.p95_us;
     println!(
-        "  taskbar_layout (15 apps x{layout_iters}) p50={:.1} us | p95={:.1} us | cpu={:.2} ms",
-        taskbar_layout_p50_us, taskbar_layout_p95_us, m_layout.cpu_time_ms
+        "  taskbar_layout (15 apps w{layout_warmup}+x{layout_iters}) p50={:.1} us | p95={:.1} us | p99={:.1} us | sd={:.1} us | cpu={:.2} ms",
+        taskbar_layout_stats.p50_us,
+        taskbar_layout_stats.p95_us,
+        taskbar_layout_stats.p99_us,
+        taskbar_layout_stats.stddev_us,
+        m_layout.cpu_time_ms
     );
 
+    let studio_warmup = 10usize;
+    for i in 0..studio_warmup {
+        let tree = build_bench_studio_tree(i % 6, 940.0, 640.0);
+        let res = compute_layout(&tree, 940.0, 640.0);
+        std::hint::black_box(&res.commands);
+    }
     let studio_iters = 100usize;
     let mut studio_samples_us = Vec::with_capacity(studio_iters);
     let t_studio_lay = ResourceTimer::start();
@@ -519,12 +629,14 @@ fn main() {
         studio_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     let m_studio_lay = t_studio_lay.finish();
-    studio_samples_us.sort_by(|a, b| a.total_cmp(b));
-    let studio_layout_p50_us = percentile_us(&studio_samples_us, 0.50);
+    let studio_layout_stats = compute_latency_stats(&studio_samples_us, studio_warmup);
+    let studio_layout_p50_us = studio_layout_stats.p50_us;
     println!(
-        "  studio_layout (940x640 x{studio_iters})  p50={:.1} us | p95={:.1} us | cpu={:.2} ms",
-        studio_layout_p50_us,
-        percentile_us(&studio_samples_us, 0.95),
+        "  studio_layout (940x640 w{studio_warmup}+x{studio_iters})  p50={:.1} us | p95={:.1} us | p99={:.1} us | sd={:.1} us | cpu={:.2} ms",
+        studio_layout_stats.p50_us,
+        studio_layout_stats.p95_us,
+        studio_layout_stats.p99_us,
+        studio_layout_stats.stddev_us,
         m_studio_lay.cpu_time_ms
     );
 
@@ -606,9 +718,12 @@ fn main() {
     // -------------------------------------------------------------------------
     let mut gpu_overlay_priv_delta_mb = 0.0f64;
     let mut gpu_frame_p50_ms = 0.0f64;
+    let mut gpu_frame_stats: Option<LatencyStats> = None;
     let mut gpu_studio_priv_delta_mb = 0.0f64;
     let mut gpu_studio_reclaimed_mb = 0.0f64;
     let mut gpu_has_liquid_glass = false;
+    let mut gpu_adapter: Option<String> = None;
+    let mut gpu_backend = "skipped".to_owned();
 
     if !args.skip_gpu {
         println!(
@@ -623,9 +738,21 @@ fn main() {
             D2dOverlayRenderer::new(ov_win.hwnd(), 1920, 104, 1.0).expect("create renderer");
         let ov_init_m = ov_init_t.finish();
         gpu_has_liquid_glass = renderer.has_liquid_glass();
+        gpu_adapter = renderer.adapter_name();
+        gpu_backend = if gpu_adapter
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("basic render"))
+        {
+            "warp_or_fallback".to_owned()
+        } else {
+            "hardware_d3d11".to_owned()
+        };
         gpu_overlay_priv_delta_mb = mb_i64(ov_init_m.private_delta_bytes);
         print_cpu_mem("overlay+D3D11/HLSL init", ov_init_m);
-        println!("  HLSL LiquidGlassPass active: {gpu_has_liquid_glass}");
+        println!(
+            "  GPU adapter: {} ({gpu_backend}) | HLSL LiquidGlassPass active: {gpu_has_liquid_glass}",
+            gpu_adapter.as_deref().unwrap_or("unknown")
+        );
 
         // Upload 960x52 BGRA8 backdrop and 15 64x64 RGBA icons
         let mut bgra = vec![0u8; 960 * 52 * 4];
@@ -642,6 +769,12 @@ fn main() {
         }
 
         let bar_cmds = compute_layout(&bar_tree, 1920.0, canvas_h).commands;
+        let gpu_warmup = 5usize;
+        for f in 0..gpu_warmup {
+            renderer
+                .render_with_transform(&bar_cmds, 1920.0, canvas_h, (f % 2) as f32 * 0.25, 1.0)
+                .expect("warmup taskbar frame");
+        }
         let frames = args.mode.gpu_frames();
         let mut frame_us = Vec::with_capacity(frames);
         let render_t = ResourceTimer::start();
@@ -653,11 +786,12 @@ fn main() {
             frame_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
         }
         let render_m = render_t.finish();
-        frame_us.sort_by(|a, b| a.total_cmp(b));
-        gpu_frame_p50_ms = percentile_us(&frame_us, 0.50) / 1000.0;
-        let gpu_frame_p95_ms = percentile_us(&frame_us, 0.95) / 1000.0;
+        let stats = compute_latency_stats(&frame_us, gpu_warmup);
+        gpu_frame_p50_ms = stats.p50_us / 1000.0;
+        let gpu_frame_p95_ms = stats.p95_us / 1000.0;
+        gpu_frame_stats = Some(stats);
         println!(
-            "  render {frames} frames (1920x104)   p50={:.3} ms | p95={:.3} ms | cpu={:.2} ms (host {:.1}%) | peakRSS={:.2} MB",
+            "  render w{gpu_warmup}+{frames} frames (1920x104) p50={:.3} ms | p95={:.3} ms | cpu={:.2} ms (host {:.1}%) | peakRSS={:.2} MB",
             gpu_frame_p50_ms,
             gpu_frame_p95_ms,
             render_m.cpu_time_ms,
@@ -748,7 +882,13 @@ fn main() {
         ("~lpptsk", SearchMode::Auto),
     ];
     let mut config_ext_rs_p50_ms = 0.0f64;
+    let mut indexer_query_stats = compute_latency_stats(&[], 3);
     for (q, mode) in queries {
+        let q_warmup = 3usize;
+        for _ in 0..q_warmup {
+            session.invalidate_cache();
+            let _ = session.search(&index, q, mode, SortOrder::Relevance, 50, None);
+        }
         let mut q_samples_us = Vec::with_capacity(15);
         let q_t = ResourceTimer::start();
         let mut last_hits = 0usize;
@@ -763,10 +903,11 @@ fn main() {
             q_samples_us.push(rep.elapsed_us as f64);
         }
         let q_m = q_t.finish();
-        q_samples_us.sort_by(|a, b| a.total_cmp(b));
-        let p50_ms = percentile_us(&q_samples_us, 0.50) / 1000.0;
+        let stats = compute_latency_stats(&q_samples_us, q_warmup);
+        let p50_ms = stats.p50_us / 1000.0;
         if q == "config ext:rs" {
             config_ext_rs_p50_ms = p50_ms;
+            indexer_query_stats = stats;
         }
         let pass_pct = if last_scan > 0 {
             (last_pass as f64 / last_scan as f64) * 100.0
@@ -813,6 +954,61 @@ fn main() {
     let bench_tmp = std::env::temp_dir().join(format!("kanso_bench_tmp_{}", std::process::id()));
     let _ = fs::remove_dir_all(&bench_tmp);
     fs::create_dir_all(&bench_tmp).expect("create bench tmp dir");
+
+    // Reproducible real-filesystem fixture crawl + query workload
+    let fixture_root = bench_tmp.join("real_fs_fixture");
+    let (fx_top, fx_sub, fx_files) = match args.mode {
+        BenchMode::Quick => (12, 4, 25),
+        BenchMode::Standard | BenchMode::Full => (16, 10, 25),
+    };
+    create_real_fs_fixture(&fixture_root, fx_top, fx_sub, fx_files);
+    let fx_crawl_t = ResourceTimer::start();
+    let (fx_idx, _fx_info) =
+        index_directory(&fixture_root, None).expect("index_directory on real-fs fixture");
+    let fx_crawl_m = fx_crawl_t.finish();
+    let fx_bd = fx_idx.memory_breakdown();
+    let fx_warmup = 3usize;
+    for _ in 0..fx_warmup {
+        session.invalidate_cache();
+        let _ = session.search(
+            &fx_idx,
+            "config ext:rs",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
+    }
+    let mut fx_q_samples = Vec::with_capacity(15);
+    for _ in 0..15 {
+        session.invalidate_cache();
+        let rep = session.search(
+            &fx_idx,
+            "config ext:rs",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            50,
+            None,
+        );
+        fx_q_samples.push(rep.elapsed_us as f64);
+    }
+    let fx_q_stats = compute_latency_stats(&fx_q_samples, fx_warmup);
+    println!(
+        "  real_fs_fixture ({} entries, {} dirs): crawl={:.2} ms | query p50={:.1} us (p95={:.1} us)",
+        fx_bd.entry_count,
+        fx_bd.dir_count,
+        fx_crawl_m.elapsed_ms,
+        fx_q_stats.p50_us,
+        fx_q_stats.p95_us
+    );
+    let real_fs_workload = RealFsWorkloadReport {
+        fixture_entries: fx_bd.entry_count,
+        fixture_dirs: fx_bd.dir_count,
+        fixture_crawl_ms: fx_crawl_m.elapsed_ms,
+        fixture_query_config_rs: fx_q_stats,
+        workspace_crawl_entries: crawled_idx.len(),
+        workspace_crawl_ms: crawl_m.elapsed_ms,
+    };
 
     let snap_path = bench_tmp.join("file_index.bin");
     let save_t = ResourceTimer::start();
@@ -991,15 +1187,28 @@ fn main() {
             profile: if is_debug { "debug" } else { "release" }.to_owned(),
             logical_cpus: cpus,
             elevated,
+            environment: EnvironmentInfo {
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                logical_cpus: cpus,
+                elevated,
+                profile: if is_debug { "debug" } else { "release" }.to_owned(),
+                gpu_adapter,
+                gpu_backend,
+            },
             baseline_rss_mb: mb(base_res.working_set_bytes),
             baseline_private_mb: mb(base_res.private_bytes),
             cpu_and_latency: CpuAndLatencyReport {
                 taskbar_layout_p50_us,
                 taskbar_layout_p95_us,
+                taskbar_layout_stats,
                 studio_layout_p50_us,
+                studio_layout_stats,
                 spring_10k_wall_ms: m_spring.elapsed_ms,
                 gpu_frame_p50_ms: (!args.skip_gpu).then_some(gpu_frame_p50_ms),
+                gpu_frame_stats,
                 indexer_query_config_ext_rs_p50_ms: config_ext_rs_p50_ms,
+                indexer_query_stats,
                 iocp_watcher_idle_host_cpu_pct: w_m.cpu_pct_machine,
             },
             ram: RamReport {
@@ -1011,6 +1220,7 @@ fn main() {
                 soa_total_mb: mb(bd.total_bytes as u64),
                 soa_bytes_per_entry: bd.bytes_per_entry,
             },
+            real_fs_workload,
             storage: StorageReport {
                 snapshot_bytes: snap_bytes,
                 snapshot_disk_bytes_per_entry: disk_bytes_per_entry,
@@ -1146,21 +1356,50 @@ mod tests {
         bins.insert("kanso-missing.exe".to_owned(), None);
         bins.insert("weird\"path\\bin\t\n\u{0007}".to_owned(), Some(42));
 
+        let samples = [10.0, 20.0, 30.0, 40.0, 50.0];
+        let stats = compute_latency_stats(&samples, 3);
+        assert_eq!(stats.warmup, 3);
+        assert_eq!(stats.samples, 5);
+        assert_eq!(stats.p50_us, 30.0);
+        assert_eq!(stats.p95_us, 50.0);
+        assert_eq!(stats.p99_us, 50.0);
+        assert!((stats.stddev_us - (200.0_f64).sqrt()).abs() < 1e-6);
+        let empty = compute_latency_stats(&[], 2);
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.stddev_us, 0.0);
+        let stats = LatencyStats {
+            stddev_us: 14.125,
+            ..stats
+        };
+
         let report = BenchReport {
             schema_version: REPORT_SCHEMA_VERSION,
             mode: "quick".to_owned(),
             profile: "release".to_owned(),
             logical_cpus: 12,
             elevated: false,
+            environment: EnvironmentInfo {
+                os: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
+                logical_cpus: 12,
+                elevated: false,
+                profile: "release".to_owned(),
+                gpu_adapter: None,
+                gpu_backend: "skipped".to_owned(),
+            },
             baseline_rss_mb: 14.25,
             baseline_private_mb: 9.5,
             cpu_and_latency: CpuAndLatencyReport {
                 taskbar_layout_p50_us: 120.5,
                 taskbar_layout_p95_us: 180.0,
+                taskbar_layout_stats: stats.clone(),
                 studio_layout_p50_us: 210.25,
+                studio_layout_stats: stats.clone(),
                 spring_10k_wall_ms: 0.45,
                 gpu_frame_p50_ms: None,
+                gpu_frame_stats: None,
                 indexer_query_config_ext_rs_p50_ms: 2.1,
+                indexer_query_stats: stats.clone(),
                 iocp_watcher_idle_host_cpu_pct: 0.05,
             },
             ram: RamReport {
@@ -1171,6 +1410,14 @@ mod tests {
                 soa_entries: 50_000,
                 soa_total_mb: 4.5,
                 soa_bytes_per_entry: 94.37,
+            },
+            real_fs_workload: RealFsWorkloadReport {
+                fixture_entries: 1200,
+                fixture_dirs: 60,
+                fixture_crawl_ms: 15.0,
+                fixture_query_config_rs: stats,
+                workspace_crawl_entries: 64,
+                workspace_crawl_ms: 2.5,
             },
             storage: StorageReport {
                 snapshot_bytes: 4_000_000,
@@ -1193,8 +1440,10 @@ mod tests {
 
         let json = serialize_report_json(&report).expect("serialize report");
         let parsed_val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-        assert_eq!(parsed_val["schema_version"], serde_json::json!(1));
+        assert_eq!(parsed_val["schema_version"], serde_json::json!(2));
+        assert!(parsed_val["environment"]["gpu_adapter"].is_null());
         assert!(parsed_val["cpu_and_latency"]["gpu_frame_p50_ms"].is_null());
+        assert!(parsed_val["cpu_and_latency"]["gpu_frame_stats"].is_null());
         assert!(parsed_val["ram"]["gpu_has_liquid_glass"].is_null());
         assert!(parsed_val["storage"]["release_binaries_bytes"]["kanso-missing.exe"].is_null());
 
