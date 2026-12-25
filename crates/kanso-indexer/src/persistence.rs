@@ -1092,7 +1092,9 @@ mod tests {
         let path = dir.join("compact_v3.bin");
 
         let mut idx = FileIndex::new();
-        let root = idx.try_push_entry(ROOT_PARENT, "C:", 0, 1, FLAG_IS_DIR).unwrap();
+        let root = idx
+            .try_push_entry(ROOT_PARENT, "C:", 0, 1, FLAG_IS_DIR)
+            .unwrap();
         let s_huge = idx
             .try_push_entry(root, "BigDiskImage.vhdx", 12_345_678_901u64, 100, 0)
             .unwrap();
@@ -1102,7 +1104,9 @@ mod tests {
         );
         assert!(long_name.len() > 64);
         let s_long = idx.try_push_entry(root, &long_name, 777, 101, 0).unwrap();
-        let s_uni = idx.try_push_entry(root, "ÜberReport.pdf", 888, 102, 0).unwrap();
+        let s_uni = idx
+            .try_push_entry(root, "ÜberReport.pdf", 888, 102, 0)
+            .unwrap();
         let s_ascii = idx.try_push_entry(root, "Cargo.toml", 999, 103, 0).unwrap();
         let s_lower = idx.try_push_entry(root, "readme.md", 111, 104, 0).unwrap();
         idx.shrink_to_fit();

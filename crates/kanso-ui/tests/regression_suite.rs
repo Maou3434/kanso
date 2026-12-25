@@ -495,9 +495,15 @@ fn issue_132_shared_gpu_context_multi_window_trim_prune_and_coordinated_recovery
     let mut r_bar =
         D2dOverlayRenderer::new_with_shared(shared.clone(), win_bar.hwnd(), 320, 64, 1.0, true)
             .expect("bar renderer");
-    let mut r_studio =
-        D2dOverlayRenderer::new_with_shared(shared.clone(), win_studio.hwnd(), 320, 240, 1.0, false)
-            .expect("studio renderer");
+    let mut r_studio = D2dOverlayRenderer::new_with_shared(
+        shared.clone(),
+        win_studio.hwnd(),
+        320,
+        240,
+        1.0,
+        false,
+    )
+    .expect("studio renderer");
 
     assert!(r_bar.has_liquid_glass());
     assert!(

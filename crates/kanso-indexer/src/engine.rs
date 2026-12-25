@@ -307,10 +307,9 @@ pub fn index_volume(
 
     if use_mft {
         let mut index = FileIndex::new();
-        match index
-            .try_add_mft_volume_streaming(drive_letter, |cb| {
-                scan_volume_raw_mft_streaming(drive_letter, cb)
-            }) {
+        match index.try_add_mft_volume_streaming(drive_letter, |cb| {
+            scan_volume_raw_mft_streaming(drive_letter, cb)
+        }) {
             Ok((vol_idx, meta)) => {
                 let invalidated = meta.journal_invalidated_during_scan();
                 let diag = meta.diagnostics;

@@ -30,9 +30,9 @@ use kanso_win32::windows::extract_exe_stem_from_lnk_bytes;
 use kanso_win32::{
     DirectoryWatcher, ResourceTimer, SystemMetricsSnapshot, SystemTelemetrySampler, WatchEventKind,
     bgra_has_non_black, compute_reserved_work_area, crawl_directory_compact_cancellable,
-    crawl_directory_parallel, downsample_rgba_box,
-    enumerate_local_volumes, is_shell_flyout_exe_stem, logical_cpu_count, map_vk_to_taskbar_slot,
-    primary_monitor_geometry, sample_process_resources,
+    crawl_directory_parallel, downsample_rgba_box, enumerate_local_volumes,
+    is_shell_flyout_exe_stem, logical_cpu_count, map_vk_to_taskbar_slot, primary_monitor_geometry,
+    sample_process_resources,
 };
 
 #[test]

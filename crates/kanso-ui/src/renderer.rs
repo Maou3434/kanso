@@ -651,7 +651,8 @@ impl D2dOverlayRenderer {
         if self.icon_recovery_store.is_empty() && self.icon_cache.is_empty() {
             return;
         }
-        self.icon_cache.retain(|k, _| live_keys.contains(k.as_str()));
+        self.icon_cache
+            .retain(|k, _| live_keys.contains(k.as_str()));
         self.icon_recovery_store
             .retain(|k, _| live_keys.contains(k.as_str()));
         self.icon_order

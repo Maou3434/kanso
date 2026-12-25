@@ -301,8 +301,10 @@ fn compile_hlsl_dynamic_raw(entry: &[u8], target: &[u8]) -> WinResult<(Vec<u8>, 
         let warnings = err_blob
             .as_ref()
             .map(|b| unsafe {
-                let bytes =
-                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                let bytes = std::slice::from_raw_parts(
+                    b.GetBufferPointer().cast::<u8>(),
+                    b.GetBufferSize(),
+                );
                 String::from_utf8_lossy(bytes).into_owned()
             })
             .unwrap_or_default();
