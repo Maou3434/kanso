@@ -1,0 +1,809 @@
+//! On-demand **Quick Search** overlay host and background `kanso-indexer` lifecycle service.
+//!
+//! ## Lifecycle Contract
+//! - `SearchHost::open` creates a centered, focusable Liquid Glass popup (`OverlayWindow::new_interactive_popup`)
+//!   with a clean pre-captured desktop backdrop strip (preventing self-capture loops when
+//!   `hide_in_screenshots = false`). `renderer` is declared BEFORE `window` so COM targets release
+//!   strictly before `DestroyWindow`.
+//! - Dropping `SearchHost` releases window & GPU resources completely (`0 MB` idle GPU/HWND overhead).
+//! - `SearchIndexService` starts lazily on first search open (0 threads, 0% CPU when unused),
+//!   hydrates `%LOCALAPPDATA%\Kanso\file_index.bin`, refreshes via elevated `$MFT` / `$UsnJrnl`
+//!   or unprivileged `DirectorySyncController` + IOCP `DirectoryWatcher`, persists atomically via
+//!   `persist_index`, and runs keystroke queries with cooperative `AtomicU64` cancellation.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use kanso_indexer::{
+    DirectorySyncController, FileIndex, IndexerMode, SearchMode, SearchSession, SortOrder,
+    default_snapshot_path, index_directory, index_volume, load_persisted_index, persist_index,
+};
+use kanso_taskbar::ReplacementTaskbarConfig;
+use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
+use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::window::OverlayWindow;
+use kanso_win32::{
+    DEFAULT_MAX_USN_POLL_EVENTS, DesktopStripCapturer, DirectoryWatchEvent, DirectoryWatcher,
+    MonitorGeometry, UsnJournalCheckpoint, is_process_elevated, logical_cpu_count,
+    poll_usn_journal_bounded,
+};
+
+use crate::interaction::{QuickSearchInteractionState, QuickSearchItem, QuickSearchStatus};
+use crate::search_view::{SEARCH_CANVAS_H_PT, SEARCH_CANVAS_W_PT, build_search_tree};
+use crate::workers::{ShutdownSignal, WorkerMsg};
+
+/// On-demand centered Liquid Glass Quick Search overlay; dropped to `0 MB` GPU RAM when dismissed.
+pub(crate) struct SearchHost {
+    /// Declared BEFORE `window` so D3D11/Direct2D/DirectComposition targets release before `DestroyWindow`.
+    pub(crate) renderer: D2dOverlayRenderer,
+    pub(crate) window: OverlayWindow,
+    pub(crate) state: QuickSearchInteractionState,
+    pub(crate) last_layout: LayoutResult,
+    pub(crate) latest_query_gen: u64,
+    pub(crate) dirty: bool,
+    scale: f32,
+}
+
+impl SearchHost {
+    /// Computes upper-center popup bounds in physical screen pixels clamped inside `monitor`.
+    #[must_use]
+    pub(crate) fn compute_bounds_px(monitor: MonitorGeometry) -> (i32, i32, i32, i32) {
+        let scale = monitor.scale.max(1.0);
+        let w_px = ((SEARCH_CANVAS_W_PT * scale).round() as i32)
+            .min(monitor.width_px.max(64))
+            .max(64);
+        let h_px = ((SEARCH_CANVAS_H_PT * scale).round() as i32)
+            .min(monitor.height_px.max(64))
+            .max(64);
+        let x_px = monitor.left_px + (monitor.width_px - w_px) / 2;
+        let max_y = monitor.top_px + (monitor.height_px - h_px).max(0);
+        let y_px = (monitor.top_px + ((monitor.height_px - h_px) as f32 * 0.28).round() as i32)
+            .clamp(monitor.top_px, max_y);
+        (x_px, y_px, w_px, h_px)
+    }
+
+    pub(crate) fn open(
+        cfg: &ReplacementTaskbarConfig,
+        monitor: MonitorGeometry,
+        initial_status: QuickSearchStatus,
+    ) -> Option<Self> {
+        let scale = monitor.scale.max(1.0);
+        let (x_px, y_px, w_px, h_px) = Self::compute_bounds_px(monitor);
+
+        // Capture a clean desktop backdrop strip BEFORE creating/showing the popup HWND so
+        // `hide_in_screenshots == false` never creates a screen-capture feedback loop (Invariant #3).
+        let mut capturer = DesktopStripCapturer::new();
+        let mut backdrop_bgra = Vec::new();
+        let has_backdrop = capturer.capture_bgra_into(
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            w_px as u32,
+            h_px as u32,
+            &mut backdrop_bgra,
+        );
+
+        let window = OverlayWindow::new_interactive_popup(
+            "Kanso Quick Search",
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            scale,
+            cfg.hide_in_screenshots,
+        )
+        .ok()?;
+        let mut renderer =
+            D2dOverlayRenderer::new(window.hwnd(), w_px as u32, h_px as u32, scale).ok()?;
+        if has_backdrop && !backdrop_bgra.is_empty() {
+            renderer.upload_backdrop_bgra(w_px as u32, h_px as u32, &backdrop_bgra);
+        }
+        // Discard creation-time activation/focus messages so opening never self-dismisses.
+        let _ = window.take_events();
+
+        let state = QuickSearchInteractionState {
+            index_status: initial_status,
+            ..QuickSearchInteractionState::default()
+        };
+        Some(Self {
+            renderer,
+            window,
+            state,
+            last_layout: LayoutResult::default(),
+            latest_query_gen: 0,
+            dirty: true,
+            scale,
+        })
+    }
+
+    pub(crate) fn render_if_dirty(&mut self, cfg: &ReplacementTaskbarConfig) {
+        if !self.dirty {
+            return;
+        }
+        let tree = build_search_tree(cfg, &self.state);
+        self.last_layout =
+            compute_layout_with_measure(&tree, SEARCH_CANVAS_W_PT, SEARCH_CANVAS_H_PT, |s, st| {
+                self.renderer.measure_text(s, st)
+            });
+        let region_rects = self.last_layout.interactive_rects.clone();
+        self.window.set_interactive_regions(
+            self.last_layout.interactive_rects.clone(),
+            &region_rects,
+            true,
+        );
+        let _ = self.renderer.render(
+            &self.last_layout.commands,
+            SEARCH_CANVAS_W_PT,
+            SEARCH_CANVAS_H_PT,
+        );
+        self.dirty = false;
+    }
+
+    pub(crate) fn reposition(&mut self, cfg: &ReplacementTaskbarConfig, monitor: MonitorGeometry) {
+        let scale = monitor.scale.max(1.0);
+        let (x_px, y_px, w_px, h_px) = Self::compute_bounds_px(monitor);
+        if !cfg.hide_in_screenshots {
+            self.window.set_visible(false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut capturer = DesktopStripCapturer::new();
+        let mut backdrop_bgra = Vec::new();
+        if capturer.capture_bgra_into(
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            w_px as u32,
+            h_px as u32,
+            &mut backdrop_bgra,
+        ) && !backdrop_bgra.is_empty()
+        {
+            self.renderer
+                .upload_backdrop_bgra(w_px as u32, h_px as u32, &backdrop_bgra);
+        }
+        self.window.set_bounds(x_px, y_px, w_px, h_px, scale);
+        let _ = self.renderer.resize(w_px as u32, h_px as u32, scale);
+        if !cfg.hide_in_screenshots {
+            self.window.focus();
+        }
+        self.scale = scale;
+        let _ = self.scale;
+        self.dirty = true;
+    }
+}
+
+enum IndexControl {
+    Refresh,
+}
+
+enum IndexState {
+    Empty,
+    Volume(FileIndex),
+    Directory(DirectorySyncController),
+}
+
+impl IndexState {
+    fn as_index(&self) -> Option<&FileIndex> {
+        match self {
+            Self::Empty => None,
+            Self::Volume(idx) => Some(idx),
+            Self::Directory(ctrl) => Some(ctrl.index()),
+        }
+    }
+
+    fn as_index_mut(&mut self) -> Option<&mut FileIndex> {
+        match self {
+            Self::Empty => None,
+            Self::Volume(idx) => Some(idx),
+            Self::Directory(ctrl) => Some(ctrl.index_mut()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_index().map_or(0, FileIndex::len)
+    }
+}
+
+/// Lazy background `kanso-indexer` lifecycle and cooperative query engine.
+pub(crate) struct SearchIndexService {
+    #[cfg(test)]
+    index: Arc<RwLock<IndexState>>,
+    query_gen: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    shutdown: ShutdownSignal,
+    query_tx: Option<mpsc::Sender<(u64, String)>>,
+    ctrl_tx: Option<mpsc::Sender<IndexControl>>,
+    query_handle: Option<JoinHandle<()>>,
+    index_handle: Option<JoinHandle<()>>,
+}
+
+fn default_system_drive() -> char {
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map_or('C', |c| c.to_ascii_uppercase())
+}
+
+fn default_user_crawl_root() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        let p = PathBuf::from(profile);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("C:\\Users")
+}
+
+fn spawn_query_worker(
+    hwnd_raw: isize,
+    worker_tx: mpsc::Sender<WorkerMsg>,
+    index: Arc<RwLock<IndexState>>,
+    query_gen: Arc<AtomicU64>,
+    query_rx: mpsc::Receiver<(u64, String)>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("kanso-search-query".to_owned())
+        .spawn(move || {
+            let mut session = SearchSession::with_workers(2);
+            while let Ok(mut req) = query_rx.recv() {
+                // Drain superseded keystrokes immediately so fast typing skips obsolete scans.
+                while let Ok(newer) = query_rx.try_recv() {
+                    req = newer;
+                }
+                let (req_gen, query) = req;
+                if query_gen.load(Ordering::Acquire) != req_gen {
+                    continue;
+                }
+                if query.trim().is_empty() {
+                    let _ = worker_tx.send(WorkerMsg::SearchResults {
+                        generation: req_gen,
+                        results: Vec::new(),
+                        total_matches: 0,
+                        elapsed_us: 0,
+                    });
+                    OverlayWindow::post_wake(hwnd_raw);
+                    continue;
+                }
+                let Ok(guard) = index.read() else {
+                    continue;
+                };
+                let Some(idx) = guard.as_index() else {
+                    continue;
+                };
+                let report = session.search(
+                    idx,
+                    &query,
+                    SearchMode::Auto,
+                    SortOrder::Relevance,
+                    24,
+                    Some((&query_gen, req_gen)),
+                );
+                if report.cancelled || query_gen.load(Ordering::Acquire) != req_gen {
+                    continue;
+                }
+                let results: Vec<QuickSearchItem> = report
+                    .results
+                    .into_iter()
+                    .map(|r| QuickSearchItem {
+                        name: r.name,
+                        full_path: r.full_path,
+                        size: r.size,
+                        mtime_unix_secs: r.mtime_unix_secs,
+                        is_dir: r.is_dir,
+                    })
+                    .collect();
+                let _ = worker_tx.send(WorkerMsg::SearchResults {
+                    generation: req_gen,
+                    results,
+                    total_matches: report.total_matches,
+                    elapsed_us: report.elapsed_us,
+                });
+                OverlayWindow::post_wake(hwnd_raw);
+            }
+        })
+        .ok()
+}
+
+impl SearchIndexService {
+    /// Starts the background search & index lifecycle threads using default user-space paths.
+    #[must_use]
+    pub(crate) fn start(hwnd_raw: isize, worker_tx: mpsc::Sender<WorkerMsg>) -> Self {
+        let snapshot_path = default_snapshot_path();
+        let elevated = is_process_elevated();
+        let drive = default_system_drive();
+        let root = default_user_crawl_root();
+        Self::start_inner(hwnd_raw, worker_tx, snapshot_path, elevated, drive, root)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(
+        hwnd_raw: isize,
+        worker_tx: mpsc::Sender<WorkerMsg>,
+        snapshot_path: PathBuf,
+        root: PathBuf,
+    ) -> Self {
+        Self::start_inner(hwnd_raw, worker_tx, snapshot_path, false, 'C', root)
+    }
+
+    fn start_inner(
+        hwnd_raw: isize,
+        worker_tx: mpsc::Sender<WorkerMsg>,
+        snapshot_path: PathBuf,
+        elevated: bool,
+        drive: char,
+        root: PathBuf,
+    ) -> Self {
+        let index = Arc::new(RwLock::new(IndexState::Empty));
+        let query_gen = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+        let shutdown = ShutdownSignal::new();
+        let (query_tx, query_rx) = mpsc::channel::<(u64, String)>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<IndexControl>();
+
+        let query_handle = spawn_query_worker(
+            hwnd_raw,
+            worker_tx.clone(),
+            Arc::clone(&index),
+            Arc::clone(&query_gen),
+            query_rx,
+        );
+
+        let idx_store = Arc::clone(&index);
+        let run_flag = Arc::clone(&running);
+        let sig = shutdown.clone();
+        let index_handle = std::thread::Builder::new()
+            .name("kanso-search-indexer".to_owned())
+            .spawn(move || {
+                let notify = |status: QuickSearchStatus| {
+                    let _ = worker_tx.send(WorkerMsg::SearchIndexStatus(status));
+                    OverlayWindow::post_wake(hwnd_raw);
+                };
+
+                // Step A: Warm-hydrate persisted snapshot for immediate search results.
+                if let Ok(hydrated) = load_persisted_index(&snapshot_path) {
+                    let entries = hydrated.len();
+                    if let Ok(mut w) = idx_store.write() {
+                        *w = IndexState::Volume(hydrated);
+                    }
+                    notify(QuickSearchStatus::Refreshing {
+                        indexed_entries: entries,
+                        backend: "snapshot".to_owned(),
+                    });
+                } else {
+                    notify(QuickSearchStatus::Warming);
+                }
+
+                if !run_flag.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // Step B: Elevated $MFT + USN journal polling, or unprivileged crawl + IOCP watcher.
+                if elevated {
+                    run_elevated_lifecycle(
+                        drive,
+                        &snapshot_path,
+                        &idx_store,
+                        &run_flag,
+                        &sig,
+                        &ctrl_rx,
+                        &notify,
+                    );
+                } else {
+                    run_directory_lifecycle(
+                        root,
+                        &snapshot_path,
+                        &idx_store,
+                        &run_flag,
+                        &sig,
+                        &ctrl_rx,
+                        &notify,
+                    );
+                }
+            })
+            .ok();
+
+        Self {
+            #[cfg(test)]
+            index,
+            query_gen,
+            running,
+            shutdown,
+            query_tx: Some(query_tx),
+            ctrl_tx: Some(ctrl_tx),
+            query_handle,
+            index_handle,
+        }
+    }
+
+    /// Cancels any in-flight scan and queues a fresh keystroke query, returning its generation.
+    pub(crate) fn submit_query(&self, query: String) -> u64 {
+        let next_gen = self.query_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref tx) = self.query_tx {
+            let _ = tx.send((next_gen, query));
+        }
+        next_gen
+    }
+
+    /// Requests a background refresh / re-crawl of the active index scope.
+    pub(crate) fn request_refresh(&self) {
+        if let Some(ref tx) = self.ctrl_tx {
+            let _ = tx.send(IndexControl::Refresh);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_query_gen(&self) -> u64 {
+        self.query_gen.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_loaded_index(&self) -> bool {
+        self.index
+            .read()
+            .ok()
+            .is_some_and(|g| g.as_index().is_some())
+    }
+
+    /// Signals background indexer & query threads to exit and joins them cleanly.
+    pub(crate) fn shutdown(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.query_gen.fetch_add(1, Ordering::AcqRel);
+        self.shutdown.signal();
+        self.query_tx.take();
+        self.ctrl_tx.take();
+        if let Some(h) = self.query_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.index_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for SearchIndexService {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_elevated_lifecycle(
+    drive: char,
+    snapshot_path: &Path,
+    idx_store: &Arc<RwLock<IndexState>>,
+    running: &AtomicBool,
+    shutdown: &ShutdownSignal,
+    ctrl_rx: &mpsc::Receiver<IndexControl>,
+    notify: &dyn Fn(QuickSearchStatus),
+) {
+    let build = || -> Option<(String, bool, Option<UsnJournalCheckpoint>)> {
+        match index_volume(drive, IndexerMode::Auto) {
+            Ok((idx, info)) => {
+                let _ = persist_index(&idx, snapshot_path);
+                let cp = idx.volumes().first().map(|v| UsnJournalCheckpoint {
+                    journal_id: v.journal_id,
+                    first_usn: v.first_usn,
+                    next_usn: v.last_usn,
+                });
+                let entries = idx.len();
+                let backend = info.backend_used.to_owned();
+                let complete = info.is_complete;
+                if let Ok(mut w) = idx_store.write() {
+                    *w = IndexState::Volume(idx);
+                }
+                notify(QuickSearchStatus::Ready {
+                    indexed_entries: entries,
+                    backend: backend.clone(),
+                    complete,
+                });
+                Some((backend, complete, cp))
+            }
+            Err(err) => {
+                notify(QuickSearchStatus::Error(err.to_string()));
+                None
+            }
+        }
+    };
+
+    let Some((mut backend, mut complete, mut checkpoint)) = build() else {
+        return;
+    };
+    let mut dirty_events = 0usize;
+
+    while running.load(Ordering::Acquire) {
+        if !shutdown.sleep_or_exit(Duration::from_secs(5)) {
+            break;
+        }
+        let mut force_refresh = false;
+        while let Ok(IndexControl::Refresh) = ctrl_rx.try_recv() {
+            force_refresh = true;
+        }
+        if force_refresh {
+            let entries = idx_store.read().ok().map_or(0, |g| g.len());
+            notify(QuickSearchStatus::Refreshing {
+                indexed_entries: entries,
+                backend: backend.clone(),
+            });
+            if let Some((b, c, cp)) = build() {
+                backend = b;
+                complete = c;
+                checkpoint = cp;
+                dirty_events = 0;
+            }
+            continue;
+        }
+        if let Some(ref mut cp) = checkpoint
+            && cp.journal_id != 0
+        {
+            match poll_usn_journal_bounded(drive, cp, DEFAULT_MAX_USN_POLL_EVENTS) {
+                Ok(batch) if !batch.events.is_empty() => {
+                    let count = batch.events.len();
+                    if let Ok(mut w) = idx_store.write()
+                        && let Some(idx) = w.as_index_mut()
+                    {
+                        idx.apply_usn_events(0, &batch.events);
+                        cp.next_usn = batch.next_usn;
+                        dirty_events += count;
+                        if dirty_events >= 64 {
+                            let _ = persist_index(idx, snapshot_path);
+                            dirty_events = 0;
+                        }
+                        notify(QuickSearchStatus::Ready {
+                            indexed_entries: idx.len(),
+                            backend: backend.clone(),
+                            complete,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    checkpoint = None;
+                }
+            }
+        }
+    }
+}
+
+fn run_directory_lifecycle(
+    root: PathBuf,
+    snapshot_path: &Path,
+    idx_store: &Arc<RwLock<IndexState>>,
+    running: &AtomicBool,
+    shutdown: &ShutdownSignal,
+    ctrl_rx: &mpsc::Receiver<IndexControl>,
+    notify: &dyn Fn(QuickSearchStatus),
+) {
+    let threads = logical_cpu_count().clamp(2, 4);
+    let (ctrl, info) = match DirectorySyncController::build(root.clone(), Some(threads)) {
+        Ok(res) => res,
+        Err(err) => {
+            notify(QuickSearchStatus::Error(err.to_string()));
+            return;
+        }
+    };
+    let _ = persist_index(ctrl.index(), snapshot_path);
+    let backend = info.backend_used.to_owned();
+    let initial_len = ctrl.index().len();
+    if let Ok(mut w) = idx_store.write() {
+        *w = IndexState::Directory(ctrl);
+    }
+    notify(QuickSearchStatus::Ready {
+        indexed_entries: initial_len,
+        backend: backend.clone(),
+        complete: info.is_complete,
+    });
+
+    let (watch_tx, watch_rx) = mpsc::channel::<DirectoryWatchEvent>();
+    let mut watcher = DirectoryWatcher::start(root.clone(), watch_tx.clone()).ok();
+
+    while running.load(Ordering::Acquire) {
+        if !shutdown.sleep_or_exit(Duration::from_millis(750)) {
+            break;
+        }
+        let mut need_rescan = false;
+        let mut restart_watcher = false;
+
+        while let Ok(IndexControl::Refresh) = ctrl_rx.try_recv() {
+            need_rescan = true;
+        }
+        let mut queued_events = Vec::new();
+        while let Ok(ev) = watch_rx.try_recv() {
+            queued_events.push(ev);
+        }
+        if !queued_events.is_empty()
+            && let Ok(mut w) = idx_store.write()
+            && let IndexState::Directory(ref mut ctrl) = *w
+        {
+            for ev in queued_events {
+                match ctrl.on_watch_event(ev) {
+                    kanso_indexer::WatchAction::None => {}
+                    kanso_indexer::WatchAction::ScheduleRescan {
+                        restart_watcher: rw,
+                    } => {
+                        need_rescan = true;
+                        restart_watcher |= rw;
+                    }
+                }
+            }
+        }
+
+        if need_rescan && running.load(Ordering::Acquire) {
+            let current_len = idx_store.read().ok().map_or(0, |g| g.len());
+            notify(QuickSearchStatus::Refreshing {
+                indexed_entries: current_len,
+                backend: backend.clone(),
+            });
+            if let Ok(mut w) = idx_store.write()
+                && let IndexState::Directory(ref mut ctrl) = *w
+            {
+                ctrl.begin_reconciliation();
+            }
+            if let Ok((fresh, reconciled)) = index_directory(&root, Some(threads)) {
+                let mut recommended_buf = None;
+                let mut reconciled_len = 0usize;
+                if let Ok(mut w) = idx_store.write()
+                    && let IndexState::Directory(ref mut ctrl) = *w
+                {
+                    ctrl.finish_reconciliation(fresh, &reconciled);
+                    let _ = persist_index(ctrl.index(), snapshot_path);
+                    reconciled_len = ctrl.index().len();
+                    if restart_watcher {
+                        recommended_buf = Some(ctrl.recommended_watcher_buffer_bytes());
+                    }
+                }
+                notify(QuickSearchStatus::Ready {
+                    indexed_entries: reconciled_len,
+                    backend: backend.clone(),
+                    complete: reconciled.is_complete,
+                });
+                if let Some(buf) = recommended_buf {
+                    if let Some(ref mut old) = watcher {
+                        old.stop();
+                    }
+                    watcher = DirectoryWatcher::start_with_buffer_size(
+                        root.clone(),
+                        watch_tx.clone(),
+                        buf,
+                    )
+                    .ok();
+                }
+            }
+        }
+    }
+
+    if let Some(ref mut w) = watcher {
+        w.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+
+    struct TempSearchDir(PathBuf);
+
+    impl TempSearchDir {
+        fn new(tag: &str) -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "kanso_search_host_{tag}_{}_{nonce}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp search dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSearchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn search_service_indexes_persists_filters_cancels_and_joins_cleanly() {
+        let dir = TempSearchDir::new("svc");
+        let root = dir.0.join("workspace");
+        let snap = dir.0.join("file_index.bin");
+        fs::create_dir_all(root.join("alpha_dir")).expect("create subdir");
+        fs::write(root.join("alpha_dir").join("config.rs"), "fn main() {}").expect("write rs");
+        fs::write(root.join("alpha_dir").join("notes.txt"), "hello").expect("write txt");
+        fs::write(root.join("exclude_me.rs"), "// skip").expect("write exclude");
+
+        let (tx, rx) = mpsc::channel();
+        let mut svc = SearchIndexService::start_for_test(0, tx, snap.clone(), root);
+
+        // Wait until background crawl finishes and persists snapshot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(WorkerMsg::SearchIndexStatus(QuickSearchStatus::Ready { .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "SearchIndexService must reach Ready state");
+        assert!(snap.exists(), "snapshot file must be persisted atomically");
+        let reloaded = load_persisted_index(&snap).expect("load persisted snapshot");
+        assert!(reloaded.len() >= 4);
+
+        // Structured filter query: ext:rs !exclude
+        let qgen = svc.submit_query("ext:rs !exclude".to_owned());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut matched = None;
+        while Instant::now() < deadline {
+            if let Ok(WorkerMsg::SearchResults {
+                generation,
+                results,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(50))
+                && generation == qgen
+            {
+                matched = Some(results);
+                break;
+            }
+        }
+        let results = matched.expect("expected SearchResults for structured query");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "config.rs");
+
+        // Cooperative cancellation: submitting a newer generation invalidates the older one.
+        let old_gen = svc.submit_query("config".to_owned());
+        let new_gen = svc.submit_query("type:dir".to_owned());
+        assert!(new_gen > old_gen);
+        assert_eq!(svc.current_query_gen(), new_gen);
+
+        let mut dir_results = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(WorkerMsg::SearchResults {
+                generation,
+                results,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(50))
+                && generation == new_gen
+            {
+                dir_results = Some(results);
+                break;
+            }
+        }
+        let dirs = dir_results.expect("expected SearchResults for type:dir");
+        assert!(dirs.iter().any(|r| r.is_dir && r.name == "alpha_dir"));
+        assert!(svc.has_loaded_index());
+
+        svc.shutdown();
+    }
+
+    #[test]
+    fn search_host_opens_renders_and_drops_without_posting_quit() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let offscreen_mon = MonitorGeometry {
+            left_px: -32_000,
+            top_px: -32_000,
+            width_pt: 1280.0,
+            height_pt: 720.0,
+            scale: 1.0,
+            width_px: 1280,
+            height_px: 720,
+        };
+        let mut host = SearchHost::open(&cfg, offscreen_mon, QuickSearchStatus::Warming)
+            .expect("open SearchHost");
+        host.render_if_dirty(&cfg);
+        assert!(!host.dirty);
+        assert!(!host.last_layout.interactive_rects.is_empty());
+        drop(host);
+    }
+}

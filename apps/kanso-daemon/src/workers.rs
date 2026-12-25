@@ -29,6 +29,7 @@ use kanso_win32::{
     init_com_apartment, init_com_mta, read_master_audio_state, shell,
 };
 
+use crate::interaction::{QuickSearchItem, QuickSearchStatus};
 use crate::notch_host::NotchHost;
 
 pub(crate) struct BackdropFrame {
@@ -40,12 +41,23 @@ pub(crate) struct BackdropFrame {
 
 pub(crate) enum WorkerMsg {
     EntriesUpdated(Vec<TaskbarEntry>),
-    IconReady { key: String, rgba: Vec<u8> },
+    IconReady {
+        key: String,
+        rgba: Vec<u8>,
+    },
     TelemetryUpdated(SystemMetricsSnapshot),
     AudioUpdated(MasterAudioState),
     MediaUpdated(MediaTrackInfo, Option<Vec<u8>>),
     FullscreenChanged(bool),
     ToggleNotch,
+    ToggleQuickSearch,
+    SearchIndexStatus(QuickSearchStatus),
+    SearchResults {
+        generation: u64,
+        results: Vec<QuickSearchItem>,
+        total_matches: usize,
+        elapsed_us: u64,
+    },
     AutoHideChanged(bool),
 }
 

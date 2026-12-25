@@ -311,6 +311,25 @@ pub fn apply_studio_interaction(
             act.config_changed = true;
             act.hotkeys_changed = true;
         }
+        "toggle-kanso-search" => {
+            cfg.use_kanso_search = !cfg.use_kanso_search;
+            act.config_changed = true;
+            act.status_message = Some(if cfg.use_kanso_search {
+                "Taskbar Search pill routed to Kanso Quick Search".to_owned()
+            } else {
+                "Taskbar Search pill routed to native Windows Search".to_owned()
+            });
+        }
+        "toggle-search-hotkey" => {
+            cfg.enable_alt_space_search = !cfg.enable_alt_space_search;
+            act.config_changed = true;
+            act.hotkeys_changed = true;
+            act.status_message = Some(if cfg.enable_alt_space_search {
+                "Alt + Space Quick Search shortcut enabled".to_owned()
+            } else {
+                "Alt + Space Quick Search shortcut disabled".to_owned()
+            });
+        }
         "btn-reset-order" => {
             act.reset_order = true;
             act.status_message = Some("Reset custom taskbar icon order".to_owned());
@@ -980,6 +999,12 @@ fn build_tab_body(
                     "Live hardware usage readout in the right island",
                     toggle_switch(p, "toggle-metrics", cfg.show_system_metrics),
                 ),
+                setting_row(
+                    p,
+                    "Use Kanso Quick Search",
+                    "Route taskbar Search pill to Liquid Glass Quick Search instead of Windows Search",
+                    toggle_switch(p, "toggle-kanso-search", cfg.use_kanso_search),
+                ),
             ],
         )],
         StudioTab::Shortcuts => vec![
@@ -998,6 +1023,12 @@ fn build_tab_body(
                         "Enable Win + A Dynamic Notch Shortcut",
                         "Summon/dismiss Kanso Notch and suppress Windows Quick Settings",
                         toggle_switch(p, "toggle-notch-win-a", notch.enable_win_a_shortcut),
+                    ),
+                    setting_row(
+                        p,
+                        "Enable Alt + Space Quick Search",
+                        "Summon/dismiss Liquid Glass Quick Search overlay anywhere",
+                        toggle_switch(p, "toggle-search-hotkey", cfg.enable_alt_space_search),
                     ),
                 ],
             ),
@@ -1066,6 +1097,22 @@ fn build_tab_body(
                             .align_items(Align::Center)
                             .child(UiNode::label(
                                 "Win + A",
+                                TextStyle::new(10.0, 650, p.text).tabular(),
+                            )),
+                    ),
+                    setting_row(
+                        p,
+                        "Alt + Space",
+                        "Open or dismiss Kanso Quick Search & file launcher (kanso-indexer)",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .border(0.6, p.border)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Alt + Space",
                                 TextStyle::new(10.0, 650, p.text).tabular(),
                             )),
                     ),
@@ -1230,6 +1277,41 @@ fn build_tab_body(
                                 10.0,
                                 if notch.enabled { 650 } else { 600 },
                                 if notch.enabled {
+                                    p.ok_text
+                                } else {
+                                    p.text_muted
+                                },
+                            ),
+                        )),
+                ),
+                setting_row(
+                    p,
+                    "Quick Search & File Indexer (kanso-indexer)",
+                    "On-demand Liquid Glass launcher with SoA index, AVX2 filtering & USN/IOCP sync",
+                    UiNode::row()
+                        .h(22.0)
+                        .pad(Insets::xy(8.0, 0.0))
+                        .radius(6.0)
+                        .fill(if cfg.use_kanso_search || cfg.enable_alt_space_search {
+                            p.ok_bg
+                        } else {
+                            p.chip_bg
+                        })
+                        .align_items(Align::Center)
+                        .child(UiNode::label(
+                            if cfg.use_kanso_search || cfg.enable_alt_space_search {
+                                "Active"
+                            } else {
+                                "Disabled"
+                            },
+                            TextStyle::new(
+                                10.0,
+                                if cfg.use_kanso_search || cfg.enable_alt_space_search {
+                                    650
+                                } else {
+                                    600
+                                },
+                                if cfg.use_kanso_search || cfg.enable_alt_space_search {
                                     p.ok_text
                                 } else {
                                     p.text_muted
@@ -1711,6 +1793,15 @@ mod tests {
         let act =
             apply_studio_interaction("toggle-notch-win-a", None, &mut cfg, &mut notch, &mut tab);
         assert!(!notch.enable_win_a_shortcut && act.notch_changed);
+
+        let act =
+            apply_studio_interaction("toggle-kanso-search", None, &mut cfg, &mut notch, &mut tab);
+        assert!(!cfg.use_kanso_search && act.config_changed);
+        assert!(!act.hotkeys_changed);
+
+        let act =
+            apply_studio_interaction("toggle-search-hotkey", None, &mut cfg, &mut notch, &mut tab);
+        assert!(!cfg.enable_alt_space_search && act.config_changed && act.hotkeys_changed);
 
         let act =
             apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut notch, &mut tab);

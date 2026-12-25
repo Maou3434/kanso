@@ -15,6 +15,7 @@ kanso-win32 = { workspace = true, default-features = false }
 kanso-taskbar.workspace = true
 kanso-notch.workspace = true
 kanso-ui.workspace = true
+kanso-indexer.workspace = true
 
 [lints]
 workspace = true

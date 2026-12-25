@@ -52,6 +52,9 @@ pub struct WinNumberHotkey {
 /// Virtual key code for `'A'` (`Win + A` toggles Kanso Notch and suppresses native Quick Settings).
 pub const VK_NOTCH_TOGGLE: u32 = 0x41;
 
+/// Virtual key code for `Space` (`Alt + Space` toggles Kanso Quick Search).
+pub const VK_SEARCH_TOGGLE: u32 = 0x20;
+
 /// Maps Win32 virtual key codes `'1'..='9'` and `'0'` to zero-based taskbar indices `0..=9`.
 #[must_use]
 pub const fn map_vk_to_taskbar_slot(vk: u32) -> Option<usize> {
@@ -84,6 +87,22 @@ where
     #[cfg(target_os = "windows")]
     {
         win_imp::set_notch_toggle_handler(enabled, on_toggle);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (enabled, on_toggle);
+    }
+}
+
+/// Registers or replaces an optional `Alt + Space` toggle handler for **Kanso Quick Search** on
+/// the shared `WH_KEYBOARD_LL` hook.
+pub fn set_search_toggle_handler<F>(enabled: Arc<AtomicBool>, on_toggle: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::set_search_toggle_handler(enabled, on_toggle);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -155,6 +174,7 @@ mod win_imp {
         hook_thread: Option<JoinHandle<()>>,
         win_dispatch_thread: Option<JoinHandle<()>>,
         notch_dispatch_thread: Option<JoinHandle<()>>,
+        search_dispatch_thread: Option<JoinHandle<()>>,
     }
 
     impl HookLifecycle {
@@ -163,6 +183,7 @@ mod win_imp {
                 hook_thread: None,
                 win_dispatch_thread: None,
                 notch_dispatch_thread: None,
+                search_dispatch_thread: None,
             }
         }
     }
@@ -173,6 +194,9 @@ mod win_imp {
     static NOTCH_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
     static NOTCH_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
     static NOTCH_KEY_HELD: AtomicBool = AtomicBool::new(false);
+    static SEARCH_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+    static SEARCH_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static SEARCH_KEY_HELD: AtomicBool = AtomicBool::new(false);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
     pub fn is_hook_active() -> bool {
@@ -190,6 +214,14 @@ mod win_imp {
 
     fn is_notch_enabled() -> bool {
         NOTCH_ENABLED
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
+            .unwrap_or(false)
+    }
+
+    fn is_search_enabled() -> bool {
+        SEARCH_ENABLED
             .try_lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
@@ -271,6 +303,21 @@ mod win_imp {
         true
     }
 
+    /// Dispatches an `Alt + Space` quick-search toggle non-blockingly from the hook callback (or tests).
+    pub(super) fn try_dispatch_search_toggle() -> bool {
+        let Ok(mut guard) = SEARCH_TX.try_lock() else {
+            return false;
+        };
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        if tx.send(()).is_err() {
+            *guard = None;
+            return false;
+        }
+        true
+    }
+
     unsafe extern "system" fn low_level_kb_proc(
         code: i32,
         wparam: WPARAM,
@@ -280,15 +327,35 @@ mod win_imp {
             let msg = wparam as u32;
             // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0` in `WH_KEYBOARD_LL`.
             let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && kb.vkCode == VK_NOTCH_TOGGLE {
-                NOTCH_KEY_HELD.store(false, Ordering::Release);
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if kb.vkCode == VK_NOTCH_TOGGLE {
+                    NOTCH_KEY_HELD.store(false, Ordering::Release);
+                } else if kb.vkCode == VK_SEARCH_TOGGLE {
+                    SEARCH_KEY_HELD.store(false, Ordering::Release);
+                }
             } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 && (kb.flags & LLKHF_INJECTED) == 0
             {
                 let win_held = key_down(VK_LWIN) || key_down(VK_RWIN);
-                let ctrl_or_alt = key_down(VK_CONTROL) || key_down(VK_MENU);
+                let ctrl_held = key_down(VK_CONTROL);
+                let alt_held = key_down(VK_MENU);
+                let shift_held = key_down(VK_SHIFT);
+                if alt_held
+                    && !win_held
+                    && !ctrl_held
+                    && !shift_held
+                    && kb.vkCode == VK_SEARCH_TOGGLE
+                    && is_search_enabled()
+                {
+                    if !SEARCH_KEY_HELD.swap(true, Ordering::AcqRel) {
+                        let _ = try_dispatch_search_toggle();
+                    }
+                    suppress_start_menu_on_win_release();
+                    return 1;
+                }
+                let ctrl_or_alt = ctrl_held || alt_held;
                 if win_held && !ctrl_or_alt {
-                    if kb.vkCode == VK_NOTCH_TOGGLE && !key_down(VK_SHIFT) && is_notch_enabled() {
+                    if kb.vkCode == VK_NOTCH_TOGGLE && !shift_held && is_notch_enabled() {
                         if !NOTCH_KEY_HELD.swap(true, Ordering::AcqRel) {
                             let _ = try_dispatch_notch_toggle();
                         }
@@ -298,7 +365,7 @@ mod win_imp {
                     if is_enabled()
                         && let Some(slot_index) = map_vk_to_taskbar_slot(kb.vkCode)
                     {
-                        let new_instance = key_down(VK_SHIFT);
+                        let new_instance = shift_held;
                         let _ = try_dispatch_win_hotkey(WinNumberHotkey {
                             slot_index,
                             new_instance,
@@ -362,6 +429,57 @@ mod win_imp {
             }
             Err(_) => {
                 // Keep `NOTCH_ENABLED == None` so Win+A is never hijacked when spawn fails.
+                false
+            }
+        }
+    }
+
+    pub fn set_search_toggle_handler<F>(enabled: Arc<AtomicBool>, on_toggle: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        install_search_toggle_handler_with(enabled, on_toggle, |rx, cb| {
+            std::thread::Builder::new()
+                .name("kanso-search-hotkey-dispatch".to_owned())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        cb();
+                    }
+                })
+        });
+    }
+
+    pub(super) fn install_search_toggle_handler_with<F, S>(
+        enabled: Arc<AtomicBool>,
+        on_toggle: F,
+        spawn_fn: S,
+    ) -> bool
+    where
+        F: Fn() + Send + Sync + 'static,
+        S: FnOnce(mpsc::Receiver<()>, F) -> std::io::Result<JoinHandle<()>>,
+    {
+        let old = {
+            let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            *SEARCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *SEARCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            SEARCH_KEY_HELD.store(false, Ordering::Release);
+            lc.search_dispatch_thread.take()
+        };
+        if let Some(old_handle) = old {
+            let _ = old_handle.join();
+        }
+
+        let (tx, rx) = mpsc::channel::<()>();
+        match spawn_fn(rx, on_toggle) {
+            Ok(handle) => {
+                let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+                *SEARCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                *SEARCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+                lc.search_dispatch_thread = Some(handle);
+                true
+            }
+            Err(_) => {
+                // Keep `SEARCH_ENABLED == None` so Alt+Space is never hijacked when spawn fails.
                 false
             }
         }
@@ -552,13 +670,16 @@ mod win_imp {
     }
 
     pub fn stop_win_number_hook() {
-        let (hook_handle, dispatch_handle, notch_handle) = {
+        let (hook_handle, dispatch_handle, notch_handle, search_handle) = {
             let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
             *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             NOTCH_KEY_HELD.store(false, Ordering::Release);
+            *SEARCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *SEARCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            SEARCH_KEY_HELD.store(false, Ordering::Release);
 
             let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
             if tid != 0 {
@@ -572,6 +693,7 @@ mod win_imp {
                 lc.hook_thread.take(),
                 lc.win_dispatch_thread.take(),
                 lc.notch_dispatch_thread.take(),
+                lc.search_dispatch_thread.take(),
             )
         };
         if let Some(h) = hook_handle {
@@ -583,11 +705,19 @@ mod win_imp {
         if let Some(h) = notch_handle {
             let _ = h.join();
         }
+        if let Some(h) = search_handle {
+            let _ = h.join();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_notch_enabled_for_test() -> bool {
         is_notch_enabled()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_search_enabled_for_test() -> bool {
+        is_search_enabled()
     }
 
     #[cfg(test)]
@@ -608,6 +738,7 @@ mod win_imp {
         lc.hook_thread.is_some()
             || lc.win_dispatch_thread.is_some()
             || lc.notch_dispatch_thread.is_some()
+            || lc.search_dispatch_thread.is_some()
     }
 }
 
@@ -764,6 +895,49 @@ mod tests {
         assert!(win_imp::is_notch_enabled_for_test());
         stop_win_number_hook();
         assert!(!win_imp::is_notch_enabled_for_test());
+        assert!(!win_imp::has_live_threads());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn search_hotkey_handler_registers_replaces_rolls_back_and_stops_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let _guard = HOTKEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_win_number_hook();
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let ok = win_imp::install_search_toggle_handler_with(
+            enabled.clone(),
+            || {},
+            |_rx, _cb| Err(std::io::Error::other("simulated search spawn failure")),
+        );
+        assert!(!ok);
+        assert!(!win_imp::is_search_enabled_for_test());
+        assert!(!win_imp::has_live_threads());
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h1 = Arc::clone(&hits);
+        set_search_toggle_handler(enabled.clone(), move || {
+            h1.fetch_add(1, Ordering::AcqRel);
+        });
+        let h2 = Arc::clone(&hits);
+        set_search_toggle_handler(enabled, move || {
+            h2.fetch_add(7, Ordering::AcqRel);
+        });
+        assert!(win_imp::is_search_enabled_for_test());
+        assert!(win_imp::try_dispatch_search_toggle());
+        for _ in 0..50 {
+            if hits.load(Ordering::Acquire) >= 7 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hits.load(Ordering::Acquire), 7);
+
+        stop_win_number_hook();
+        assert!(!win_imp::is_search_enabled_for_test());
         assert!(!win_imp::has_live_threads());
     }
 

@@ -140,6 +140,7 @@ name = "kanso-daemon"
 version = "0.3.0"
 dependencies = [
  "kanso-core",
+ "kanso-indexer",
  "kanso-notch",
  "kanso-taskbar",
  "kanso-ui",

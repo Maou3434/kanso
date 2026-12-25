@@ -108,6 +108,7 @@ pub(crate) struct StudioEffectCtx<'a> {
     pub(crate) backdrop_gen: &'a AtomicU64,
     pub(crate) uploaded_backdrop_gen: &'a mut u64,
     pub(crate) hotkeys_enabled: &'a Arc<AtomicBool>,
+    pub(crate) search_hotkey_enabled: &'a Arc<AtomicBool>,
     pub(crate) notch_hotkey_enabled: &'a Arc<AtomicBool>,
     pub(crate) notch_media_enabled: &'a Arc<AtomicBool>,
     pub(crate) auto_hide_revealed: &'a Arc<AtomicBool>,
@@ -226,6 +227,8 @@ pub(crate) fn apply_studio_side_effects(
     if act.hotkeys_changed {
         ctx.hotkeys_enabled
             .store(ctx.cfg.enable_win_number_shortcuts, Ordering::Release);
+        ctx.search_hotkey_enabled
+            .store(ctx.cfg.enable_alt_space_search, Ordering::Release);
     }
     if act.theme_changed {
         ctx.studio

@@ -17,7 +17,8 @@ use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -33,10 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT,
-    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    TranslateMessage, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -120,6 +122,19 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// Navigation and editing keys forwarded by focusable [`OverlayWindow`] popups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKey {
+    Escape,
+    Enter,
+    Up,
+    Down,
+    Backspace,
+    Delete,
+    Home,
+    End,
+}
+
 /// User-facing events delivered by [`OverlayWindow::wait_for_events`] / [`OverlayWindow::poll_events`].
 #[derive(Clone, Debug)]
 pub enum OverlayEvent {
@@ -136,6 +151,15 @@ pub enum OverlayEvent {
         x_pt: f32,
         y_pt: f32,
     },
+    MouseWheel {
+        delta_y: f32,
+    },
+    KeyDown {
+        key: OverlayKey,
+        ctrl: bool,
+    },
+    CharInput(char),
+    FocusLost,
     /// Mouse capture was lost externally (Alt+Tab, Win key, UAC, or `WM_CANCELMODE`).
     CaptureLost,
     RightClick {
@@ -176,6 +200,7 @@ struct WindowShared {
     scale: f32,
     taskbar_created_msg: u32,
     quit_on_destroy: bool,
+    focusable: bool,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
     releasing_capture: bool,
@@ -249,6 +274,7 @@ impl OverlayWindow {
             scale,
             exclude_from_capture,
             true,
+            false,
         )
     }
 
@@ -272,6 +298,32 @@ impl OverlayWindow {
             scale,
             exclude_from_capture,
             false,
+            false,
+        )
+    }
+
+    /// Creates a focusable, always-on-top interactive popup overlay (e.g., Kanso Quick Search)
+    /// that accepts keyboard input (`WM_KEYDOWN` / `WM_CHAR`) and emits [`OverlayEvent::FocusLost`]
+    /// on deactivation without installing a tray icon or posting `WM_QUIT` when destroyed.
+    pub fn new_interactive_popup(
+        title: &str,
+        x_px: i32,
+        y_px: i32,
+        width_px: i32,
+        height_px: i32,
+        scale: f32,
+        exclude_from_capture: bool,
+    ) -> WinResult<Self> {
+        Self::create(
+            title,
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            scale,
+            exclude_from_capture,
+            false,
+            true,
         )
     }
 
@@ -285,6 +337,7 @@ impl OverlayWindow {
         scale: f32,
         exclude_from_capture: bool,
         primary: bool,
+        focusable: bool,
     ) -> WinResult<Self> {
         let class_name: Vec<u16> = "KansoOverlayWindowClass\0".encode_utf16().collect();
         let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
@@ -304,8 +357,10 @@ impl OverlayWindow {
             };
             let _ = RegisterClassExW(&wc);
 
-            let ex_style =
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let mut ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            if !focusable {
+                ex_style |= WS_EX_NOACTIVATE;
+            }
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -326,6 +381,7 @@ impl OverlayWindow {
                 scale: scale.max(1.0),
                 taskbar_created_msg,
                 quit_on_destroy: primary,
+                focusable,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
                 releasing_capture: false,
@@ -339,7 +395,12 @@ impl OverlayWindow {
                 WDA_NONE
             };
             let _ = SetWindowDisplayAffinity(hwnd, affinity);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if focusable {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
 
             let tooltip = "Kanso Taskbar (Right-click for options)".to_owned();
             let mut win = Self {
@@ -514,6 +575,15 @@ impl OverlayWindow {
             }
         }
         *self.last_region_px.borrow_mut() = px_rects;
+    }
+
+    /// Shows and focuses this popup window (used by focusable interactive overlays).
+    pub fn focus(&self) {
+        // SAFETY: Showing and focusing our own popup HWND.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
     }
 
     /// Shows or hides the overlay window without activating it (used for auto-hide collapse
@@ -1018,6 +1088,67 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     LRESULT(HTTRANSPARENT as isize)
                 }
+            }
+            WM_MOUSEWHEEL => {
+                let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+                let delta_y = (raw_delta as f32 / 120.0) * 48.0;
+                shared
+                    .borrow_mut()
+                    .events
+                    .push(OverlayEvent::MouseWheel { delta_y });
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let key = if vk == VK_ESCAPE.0 {
+                    Some(OverlayKey::Escape)
+                } else if vk == VK_RETURN.0 {
+                    Some(OverlayKey::Enter)
+                } else if vk == VK_UP.0 {
+                    Some(OverlayKey::Up)
+                } else if vk == VK_DOWN.0 {
+                    Some(OverlayKey::Down)
+                } else if vk == VK_BACK.0 {
+                    Some(OverlayKey::Backspace)
+                } else if vk == VK_DELETE.0 {
+                    Some(OverlayKey::Delete)
+                } else if vk == VK_HOME.0 {
+                    Some(OverlayKey::Home)
+                } else if vk == VK_END.0 {
+                    Some(OverlayKey::End)
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                    shared
+                        .borrow_mut()
+                        .events
+                        .push(OverlayEvent::KeyDown { key, ctrl });
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32)
+                    && !ch.is_control()
+                {
+                    shared.borrow_mut().events.push(OverlayEvent::CharInput(ch));
+                }
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                if shared.borrow().focusable {
+                    shared.borrow_mut().events.push(OverlayEvent::FocusLost);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE => {
+                if shared.borrow().focusable && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    shared.borrow_mut().events.push(OverlayEvent::FocusLost);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONUP => {
                 let (cx, cy) = lparam_xy(lparam);
@@ -1987,5 +2118,180 @@ mod tests {
             })
             .collect();
         assert_eq!(deltas, vec![48.0, -48.0]);
+    }
+
+    #[test]
+    fn interactive_popup_forwards_keyboard_wheel_and_focus_loss_without_posting_quit() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let popup = OverlayWindow::new_interactive_popup(
+            "Kanso Quick Search Test",
+            -32_000,
+            -32_000,
+            400,
+            300,
+            1.0,
+            true,
+        )
+        .expect("create interactive popup");
+
+        // SAFETY: Reading extended window style and sending synthetic keyboard/wheel/focus messages
+        // to our own isolated test HWND.
+        unsafe {
+            let ex_style = GetWindowLongPtrW(popup.hwnd(), GWL_EXSTYLE);
+            assert_eq!(
+                ex_style & (WS_EX_NOACTIVATE.0 as isize),
+                0,
+                "interactive popup must NOT set WS_EX_NOACTIVATE"
+            );
+            let _ = popup.take_events();
+
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_UP.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_DOWN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_BACK.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_KEYDOWN,
+                Some(WPARAM(VK_ESCAPE.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_CHAR,
+                Some(WPARAM('r' as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_CHAR,
+                Some(WPARAM('s' as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_CHAR,
+                Some(WPARAM('\r' as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_CHAR,
+                Some(WPARAM('\x08' as usize)),
+                Some(LPARAM(0)),
+            );
+            let up = WPARAM((120i16 as u16 as usize) << 16);
+            let _ = SendMessageW(popup.hwnd(), WM_MOUSEWHEEL, Some(up), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                popup.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(popup.hwnd(), WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+
+        let events = popup.take_events();
+        let keys: Vec<OverlayKey> = events
+            .iter()
+            .filter_map(|e| match e {
+                OverlayEvent::KeyDown { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                OverlayKey::Up,
+                OverlayKey::Down,
+                OverlayKey::Enter,
+                OverlayKey::Backspace,
+                OverlayKey::Escape,
+            ]
+        );
+        let chars: Vec<char> = events
+            .iter()
+            .filter_map(|e| match e {
+                OverlayEvent::CharInput(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chars, vec!['r', 's']);
+        assert!(events.iter().any(
+            |e| matches!(e, OverlayEvent::MouseWheel { delta_y } if (*delta_y - 48.0).abs() < 1e-4)
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, OverlayEvent::FocusLost))
+                .count(),
+            2,
+            "expected FocusLost for both WA_INACTIVE and WM_KILLFOCUS"
+        );
+
+        // Non-focusable secondary overlay must NOT emit FocusLost on deactivation or WM_KILLFOCUS.
+        let secondary = OverlayWindow::new_secondary(
+            "Kanso Secondary Focus Test",
+            -32_000,
+            -32_000,
+            200,
+            40,
+            1.0,
+            true,
+        )
+        .expect("create secondary overlay");
+        let _ = secondary.take_events();
+        // SAFETY: Sending deactivation and kill-focus messages to our own non-focusable HWND.
+        unsafe {
+            let _ = SendMessageW(
+                secondary.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                secondary.hwnd(),
+                WM_KILLFOCUS,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(
+            !secondary
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, OverlayEvent::FocusLost))
+        );
+
+        // Dropping the interactive popup must NOT post WM_QUIT.
+        drop(popup);
+        // SAFETY: Verifying no WM_QUIT message was queued by dropping the popup HWND.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            let got_quit = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool();
+            assert!(
+                !got_quit,
+                "dropping interactive popup must not post WM_QUIT"
+            );
+        }
     }
 }

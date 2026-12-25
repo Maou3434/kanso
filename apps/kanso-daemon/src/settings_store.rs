@@ -73,6 +73,8 @@ pub fn serialize_settings(bar: &ReplacementTaskbarConfig, notch: &NotchConfig) -
          bar.show_pinned_apps = {}\n\
          bar.include_secondary_monitors = {}\n\
          bar.enable_win_number_shortcuts = {}\n\
+         bar.use_kanso_search = {}\n\
+         bar.enable_alt_space_search = {}\n\
          bar.auto_hide = {}\n\
          bar.hide_in_screenshots = {}\n\
          notch.enabled = {}\n\
@@ -96,6 +98,8 @@ pub fn serialize_settings(bar: &ReplacementTaskbarConfig, notch: &NotchConfig) -
         bar.show_pinned_apps,
         bar.include_secondary_monitors,
         bar.enable_win_number_shortcuts,
+        bar.use_kanso_search,
+        bar.enable_alt_space_search,
         bar.auto_hide,
         bar.hide_in_screenshots,
         notch.enabled,
@@ -222,6 +226,16 @@ pub fn parse_settings(contents: &str) -> (ReplacementTaskbarConfig, NotchConfig)
             "bar.enable_win_number_shortcuts" => {
                 if let Some(b) = parse_bool(val) {
                     bar.enable_win_number_shortcuts = b;
+                }
+            }
+            "bar.use_kanso_search" => {
+                if let Some(b) = parse_bool(val) {
+                    bar.use_kanso_search = b;
+                }
+            }
+            "bar.enable_alt_space_search" => {
+                if let Some(b) = parse_bool(val) {
+                    bar.enable_alt_space_search = b;
                 }
             }
             "bar.auto_hide" => {
@@ -395,6 +409,8 @@ mod tests {
             show_pinned_apps: false,
             include_secondary_monitors: true,
             enable_win_number_shortcuts: false,
+            use_kanso_search: false,
+            enable_alt_space_search: false,
             auto_hide: true,
             hide_in_screenshots: false,
         };
@@ -434,6 +450,11 @@ mod tests {
         assert_eq!(
             loaded_bar.enable_win_number_shortcuts,
             bar.enable_win_number_shortcuts
+        );
+        assert_eq!(loaded_bar.use_kanso_search, bar.use_kanso_search);
+        assert_eq!(
+            loaded_bar.enable_alt_space_search,
+            bar.enable_alt_space_search
         );
         assert_eq!(loaded_bar.auto_hide, bar.auto_hide);
         assert_eq!(loaded_bar.hide_in_screenshots, bar.hide_in_screenshots);

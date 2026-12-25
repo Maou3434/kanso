@@ -15,6 +15,8 @@ mod cli;
 mod interaction;
 mod notch_host;
 mod notch_view;
+mod search_host;
+mod search_view;
 mod settings_store;
 mod studio_host;
 mod studio_view;
@@ -27,7 +29,10 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use cli::{WATCHDOG_CLEAN_EVENT_PREFIX, parse_cli_args, parse_config_from_args};
 use cli::{parse_cli_args_onto, spawn_recovery_watchdog};
-use interaction::{NotchCommand, QuickSettingKind, TaskbarCommand, TaskbarInteractionState};
+use interaction::{
+    NotchCommand, QuickSearchCommand, QuickSearchStatus, QuickSettingKind, TaskbarCommand,
+    TaskbarInteractionState,
+};
 use kanso_notch::{MediaTrackInfo, NotchHudEvent, NotchMode};
 #[cfg(test)]
 use kanso_notch::{NotchConfig, NotchController, NotchSurface};
@@ -48,6 +53,7 @@ use kanso_win32::{
     actions, hotkeys, set_master_volume_scalar, shell,
 };
 use notch_host::{NotchHost, notch_needs_idle_timer};
+use search_host::{SearchHost, SearchIndexService};
 #[cfg(test)]
 use studio_host::should_dirty_notch_on_bar_config_change;
 use studio_host::{StudioEffectCtx, StudioHost, apply_studio_side_effects};
@@ -230,6 +236,7 @@ fn main() {
     let shared_order = Arc::new(Mutex::new(load_custom_order()));
     let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
     let hotkeys_enabled = Arc::new(AtomicBool::new(cfg.enable_win_number_shortcuts));
+    let search_hotkey_enabled = Arc::new(AtomicBool::new(cfg.enable_alt_space_search));
     let notch_hotkey_enabled = Arc::new(AtomicBool::new(
         notch_cfg.enabled && notch_cfg.enable_win_a_shortcut && cfg.position != BarPosition::Top,
     ));
@@ -344,6 +351,12 @@ fn main() {
         OverlayWindow::post_wake(hwnd_raw);
     });
 
+    let search_tx = tx.clone();
+    hotkeys::set_search_toggle_handler(search_hotkey_enabled.clone(), move || {
+        let _ = search_tx.send(WorkerMsg::ToggleQuickSearch);
+        OverlayWindow::post_wake(hwnd_raw);
+    });
+
     let mut worker_handles = Vec::new();
     if let Some(h) = spawn_desktop_poller(
         hwnd_raw,
@@ -386,7 +399,7 @@ fn main() {
     }
     if let Some(h) = spawn_auto_hide_monitor(
         hwnd_raw,
-        tx,
+        tx.clone(),
         shared_config.clone(),
         shared_notch_config.clone(),
         auto_hide_revealed.clone(),
@@ -410,6 +423,7 @@ fn main() {
         running: Arc<AtomicBool>,
         shutdown: ShutdownSignal,
         media_cmd_tx: Option<mpsc::Sender<MediaCommand>>,
+        search_service: Option<SearchIndexService>,
         shell_sync: ShellSyncWorker,
         worker_handles: Vec<std::thread::JoinHandle<()>>,
     }
@@ -418,6 +432,9 @@ fn main() {
             self.running.store(false, Ordering::Release);
             self.shutdown.signal();
             self.media_cmd_tx.take();
+            if let Some(ref mut svc) = self.search_service {
+                svc.shutdown();
+            }
             self.shell_sync.shutdown();
             let handles = std::mem::take(&mut self.worker_handles);
             shutdown_workers_before_restore(&self.running, &self.shutdown, handles, || {
@@ -429,10 +446,11 @@ fn main() {
             });
         }
     }
-    let shutdown_guard = DaemonShutdownGuard {
+    let mut shutdown_guard = DaemonShutdownGuard {
         running,
         shutdown,
         media_cmd_tx: Some(media_cmd_tx),
+        search_service: None,
         shell_sync,
         worker_handles,
     };
@@ -463,6 +481,8 @@ fn main() {
     } else {
         None
     };
+    let mut search_host: Option<SearchHost> = None;
+    let mut search_status = QuickSearchStatus::Warming;
     let mut monitor_info = format!(
         "{} × {} @ {:.0}%",
         monitor.width_px,
@@ -492,6 +512,9 @@ fn main() {
         let studio_needs_pump = studio
             .as_ref()
             .is_some_and(|s| s.dirty || s.window.has_events());
+        let search_needs_pump = search_host
+            .as_ref()
+            .is_some_and(|s| s.dirty || s.window.has_events());
         let notch_needs_pump = notch
             .as_ref()
             .is_some_and(|n| n.dirty || n.repaint_dirty || n.window.has_events());
@@ -505,6 +528,7 @@ fn main() {
             || animating
             || notch_animating
             || studio_needs_pump
+            || search_needs_pump
             || notch_needs_pump
         {
             window.poll_events()
@@ -610,6 +634,47 @@ fn main() {
                         n.dirty = true;
                     }
                 }
+                WorkerMsg::ToggleQuickSearch => {
+                    if search_host.is_some() {
+                        search_host = None;
+                    } else {
+                        if shutdown_guard.search_service.is_none() {
+                            shutdown_guard.search_service =
+                                Some(SearchIndexService::start(hwnd_raw, tx.clone()));
+                        }
+                        search_host = SearchHost::open(
+                            &cfg,
+                            shell::primary_monitor_geometry(),
+                            search_status.clone(),
+                        );
+                    }
+                }
+                WorkerMsg::SearchIndexStatus(status) => {
+                    search_status = status.clone();
+                    if let Some(ref mut sh) = search_host {
+                        sh.state.index_status = status.clone();
+                        sh.dirty = true;
+                        if matches!(status, QuickSearchStatus::Ready { .. })
+                            && !sh.state.query.trim().is_empty()
+                            && let Some(ref svc) = shutdown_guard.search_service
+                        {
+                            sh.latest_query_gen = svc.submit_query(sh.state.query.clone());
+                        }
+                    }
+                }
+                WorkerMsg::SearchResults {
+                    generation,
+                    results,
+                    total_matches,
+                    elapsed_us,
+                } => {
+                    if let Some(ref mut sh) = search_host
+                        && generation == sh.latest_query_gen
+                    {
+                        sh.state.apply_results(results, total_matches, elapsed_us);
+                        sh.dirty = true;
+                    }
+                }
                 WorkerMsg::AutoHideChanged(revealed) => {
                     if bar_visible != revealed {
                         bar_visible = revealed;
@@ -648,7 +713,11 @@ fn main() {
         for ev in events {
             match ev {
                 OverlayEvent::Quit => break 'main_loop,
-                OverlayEvent::Wake => {}
+                OverlayEvent::Wake
+                | OverlayEvent::MouseWheel { .. }
+                | OverlayEvent::KeyDown { .. }
+                | OverlayEvent::CharInput(_)
+                | OverlayEvent::FocusLost => {}
                 OverlayEvent::CaptureLost => {
                     let cmds = bar_input.handle_capture_lost();
                     apply_bar_commands(
@@ -659,6 +728,11 @@ fn main() {
                         &shared_entries,
                         &hold_open_count,
                         &mut studio,
+                        &mut search_host,
+                        &mut shutdown_guard.search_service,
+                        &search_status,
+                        hwnd_raw,
+                        &tx,
                         &mut dirty,
                     );
                 }
@@ -691,6 +765,10 @@ fn main() {
                         let _ = st.renderer.handle_display_change();
                         st.dirty = true;
                     }
+                    if let Some(ref mut sh) = search_host {
+                        let _ = sh.renderer.handle_display_change();
+                        sh.reposition(&cfg, m);
+                    }
                     shutdown_guard.shell_sync.request(&cfg, true);
                     dirty = true;
                 }
@@ -709,6 +787,11 @@ fn main() {
                         &shared_entries,
                         &hold_open_count,
                         &mut studio,
+                        &mut search_host,
+                        &mut shutdown_guard.search_service,
+                        &search_status,
+                        hwnd_raw,
+                        &tx,
                         &mut dirty,
                     );
                 }
@@ -734,6 +817,11 @@ fn main() {
                         &shared_entries,
                         &hold_open_count,
                         &mut studio,
+                        &mut search_host,
+                        &mut shutdown_guard.search_service,
+                        &search_status,
+                        hwnd_raw,
+                        &tx,
                         &mut dirty,
                     );
                 }
@@ -747,6 +835,11 @@ fn main() {
                         &shared_entries,
                         &hold_open_count,
                         &mut studio,
+                        &mut search_host,
+                        &mut shutdown_guard.search_service,
+                        &search_status,
+                        hwnd_raw,
+                        &tx,
                         &mut dirty,
                     );
                 }
@@ -760,6 +853,11 @@ fn main() {
                         &shared_entries,
                         &hold_open_count,
                         &mut studio,
+                        &mut search_host,
+                        &mut shutdown_guard.search_service,
+                        &search_status,
+                        hwnd_raw,
+                        &tx,
                         &mut dirty,
                     );
                 }
@@ -1067,6 +1165,7 @@ fn main() {
                                 backdrop_gen: &backdrop_gen,
                                 uploaded_backdrop_gen: &mut uploaded_backdrop_gen,
                                 hotkeys_enabled: &hotkeys_enabled,
+                                search_hotkey_enabled: &search_hotkey_enabled,
                                 notch_hotkey_enabled: &notch_hotkey_enabled,
                                 notch_media_enabled: &notch_media_enabled,
                                 auto_hide_revealed: &auto_hide_revealed,
@@ -1107,6 +1206,78 @@ fn main() {
         }
         if close_studio_now {
             studio = None;
+        }
+
+        // Process on-demand Liquid Glass Quick Search overlay events and drop to 0 MB on dismiss.
+        let mut close_search_now = false;
+        if let Some(ref mut sh) = search_host {
+            let sevents = sh.window.take_events();
+            let mut cmds = Vec::new();
+            for sev in sevents {
+                match sev {
+                    OverlayEvent::FocusLost => {
+                        cmds.push(QuickSearchCommand::Dismiss);
+                    }
+                    OverlayEvent::KeyDown { key, ctrl } => {
+                        cmds.extend(sh.state.handle_key_down(key, ctrl));
+                    }
+                    OverlayEvent::CharInput(ch) => {
+                        cmds.extend(sh.state.handle_char(ch));
+                    }
+                    OverlayEvent::MouseWheel { delta_y } => {
+                        if sh.state.handle_mouse_wheel(delta_y) {
+                            sh.dirty = true;
+                        }
+                    }
+                    OverlayEvent::MouseMove { x_pt, y_pt } => {
+                        if sh.state.handle_mouse_move(x_pt, y_pt, &sh.last_layout) {
+                            sh.dirty = true;
+                        }
+                    }
+                    OverlayEvent::MouseLeave => {
+                        if sh.state.handle_mouse_leave() {
+                            sh.dirty = true;
+                        }
+                    }
+                    OverlayEvent::LeftDown { x_pt, y_pt } => {
+                        cmds.extend(sh.state.handle_left_down(x_pt, y_pt, &sh.last_layout));
+                    }
+                    OverlayEvent::LeftUp { x_pt, y_pt } => {
+                        cmds.extend(sh.state.handle_left_up(x_pt, y_pt, &sh.last_layout, false));
+                    }
+                    OverlayEvent::CaptureLost => {
+                        let _ = sh.state.handle_capture_lost();
+                    }
+                    _ => {}
+                }
+            }
+            for cmd in cmds {
+                match cmd {
+                    QuickSearchCommand::QueryChanged(q) => {
+                        sh.dirty = true;
+                        if let Some(ref svc) = shutdown_guard.search_service {
+                            sh.latest_query_gen = svc.submit_query(q);
+                        }
+                    }
+                    QuickSearchCommand::OpenPath(path) => actions::launch_shortcut(&path),
+                    QuickSearchCommand::RevealInExplorer(path) => {
+                        actions::reveal_in_explorer(&path);
+                    }
+                    QuickSearchCommand::RefreshIndex => {
+                        if let Some(ref svc) = shutdown_guard.search_service {
+                            svc.request_refresh();
+                        }
+                    }
+                    QuickSearchCommand::Dismiss => close_search_now = true,
+                    QuickSearchCommand::MarkDirty => sh.dirty = true,
+                }
+            }
+            if !close_search_now {
+                sh.render_if_dirty(&cfg);
+            }
+        }
+        if close_search_now {
+            search_host = None;
         }
 
         let now_ms = loop_started.elapsed().as_millis() as u64;
@@ -1238,6 +1409,11 @@ fn apply_bar_commands(
     shared_entries: &Arc<Mutex<Vec<TaskbarEntry>>>,
     hold_open_count: &Arc<AtomicUsize>,
     studio: &mut Option<StudioHost>,
+    search_host: &mut Option<SearchHost>,
+    search_service: &mut Option<SearchIndexService>,
+    search_status: &QuickSearchStatus,
+    hwnd_raw: isize,
+    worker_tx: &mpsc::Sender<WorkerMsg>,
     dirty: &mut bool,
 ) {
     for cmd in cmds {
@@ -1268,7 +1444,25 @@ fn apply_bar_commands(
                 actions::focus_window(*hwnd);
             }
             TaskbarCommand::OpenStartMenu => actions::open_start_menu(),
-            TaskbarCommand::OpenSearch => actions::open_search(),
+            TaskbarCommand::OpenSearch => {
+                if cfg.use_kanso_search {
+                    if search_host.is_some() {
+                        *search_host = None;
+                    } else {
+                        if search_service.is_none() {
+                            *search_service =
+                                Some(SearchIndexService::start(hwnd_raw, worker_tx.clone()));
+                        }
+                        *search_host = SearchHost::open(
+                            cfg,
+                            shell::primary_monitor_geometry(),
+                            search_status.clone(),
+                        );
+                    }
+                } else {
+                    actions::open_search();
+                }
+            }
             TaskbarCommand::OpenTaskView => actions::open_task_view(),
             TaskbarCommand::OpenQuickSettings => actions::open_quick_settings(),
             TaskbarCommand::OpenNotifications => actions::open_notifications(),

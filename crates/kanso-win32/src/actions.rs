@@ -76,6 +76,33 @@ pub fn open_search() {
     }
 }
 
+/// Formats the `/select,"<path>"` argument passed to `explorer.exe`.
+///
+/// Rejects empty paths, embedded NUL/CR/LF control characters, and double quotes so the argument
+/// string can never break out of quoting.
+pub(crate) fn format_explorer_select_arg(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n', '"']) {
+        return None;
+    }
+    Some(format!("/select,\"{trimmed}\""))
+}
+
+/// Reveals `path` inside File Explorer (`explorer.exe /select,"<path>"`).
+pub fn reveal_in_explorer(path: &str) {
+    let Some(arg) = format_explorer_select_arg(path) else {
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::reveal_in_explorer(&arg);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = arg;
+    }
+}
+
 /// Opens Windows Task View (`Win + Tab`).
 pub fn open_task_view() {
     #[cfg(target_os = "windows")]
@@ -321,6 +348,26 @@ mod win_imp {
         }
     }
 
+    pub fn reveal_in_explorer(select_arg: &str) {
+        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let explorer_w: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+        let params_w: Vec<u16> = select_arg
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Null-terminated UTF-16 verb, executable, and validated `/select,"..."` argument.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open_w.as_ptr(),
+                explorer_w.as_ptr(),
+                params_w.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     fn key_input(vk: u16, flags: u32) -> INPUT {
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -373,6 +420,24 @@ mod win_imp {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_explorer_select_arg_validates_and_quotes_paths() {
+        assert_eq!(
+            format_explorer_select_arg("C:\\Users\\demo\\file.rs"),
+            Some("/select,\"C:\\Users\\demo\\file.rs\"".to_owned())
+        );
+        assert_eq!(
+            format_explorer_select_arg("  C:\\My Folder\\notes.txt  "),
+            Some("/select,\"C:\\My Folder\\notes.txt\"".to_owned())
+        );
+        assert_eq!(format_explorer_select_arg(""), None);
+        assert_eq!(format_explorer_select_arg("   \t  "), None);
+        assert_eq!(format_explorer_select_arg("C:\\bad\0path.txt"), None);
+        assert_eq!(format_explorer_select_arg("C:\\bad\npath.txt"), None);
+        assert_eq!(format_explorer_select_arg("C:\\bad\rpath.txt"), None);
+        assert_eq!(format_explorer_select_arg("C:\\bad\"quote.txt"), None);
+    }
 
     #[test]
     fn close_and_minimize_reject_null_broadcast_and_invalid_handles() {

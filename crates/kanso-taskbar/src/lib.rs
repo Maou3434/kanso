@@ -292,6 +292,10 @@ pub struct ReplacementTaskbarConfig {
     pub include_secondary_monitors: bool,
     /// Whether global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) shortcuts control this taskbar.
     pub enable_win_number_shortcuts: bool,
+    /// Whether clicking the Search pill opens Kanso Quick Search (`true`) or native Windows Search (`false`).
+    pub use_kanso_search: bool,
+    /// Whether global `Alt + Space` summons or dismisses Kanso Quick Search.
+    pub enable_alt_space_search: bool,
     /// Whether the taskbar automatically slides out of view until the cursor approaches its edge.
     pub auto_hide: bool,
     /// Excludes the taskbar from Windows screenshots and screen captures (`WDA_EXCLUDEFROMCAPTURE`)
@@ -320,6 +324,8 @@ impl Default for ReplacementTaskbarConfig {
             show_pinned_apps: true,
             include_secondary_monitors: false,
             enable_win_number_shortcuts: true,
+            use_kanso_search: true,
+            enable_alt_space_search: true,
             auto_hide: false,
             hide_in_screenshots: true,
         }

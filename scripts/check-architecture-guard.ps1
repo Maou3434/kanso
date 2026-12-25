@@ -276,6 +276,7 @@ $explicitPureRustFiles = @(
     "apps\kanso-daemon\src\interaction.rs",
     "apps\kanso-daemon\src\bar_view.rs",
     "apps\kanso-daemon\src\notch_view.rs",
+    "apps\kanso-daemon\src\search_view.rs",
     "apps\kanso-daemon\src\studio_view.rs"
 )
 foreach ($rel in $explicitPureRustFiles) {

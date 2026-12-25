@@ -7,8 +7,8 @@ use kanso_notch::{NotchConfig, NotchSlide};
 use kanso_taskbar::{
     EntryAction, ReplacementTaskbarConfig, TaskbarEntry, reorder_entry, resolve_entry_activation,
 };
-use kanso_ui::Rect;
 use kanso_ui::layout::LayoutResult;
+use kanso_ui::{OverlayKey, Rect};
 
 use crate::studio_view::{StudioAction, StudioTab, apply_studio_interaction};
 
@@ -557,6 +557,294 @@ impl StudioInteractionState {
         let had_slider = self.dragging_slider.take().is_some();
         let had_press = self.pressed_id.take().is_some();
         had_slider || had_press
+    }
+}
+
+/// Maximum number of result rows rendered simultaneously in Quick Search.
+pub const MAX_VISIBLE_SEARCH_RESULTS: usize = 8;
+
+/// Maximum UTF-8 character count accepted in the Quick Search input box.
+pub const MAX_QUERY_CHARS: usize = 256;
+
+/// Display metadata for a single Quick Search match hydrated from `kanso-indexer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickSearchItem {
+    pub name: String,
+    pub full_path: String,
+    pub size: u64,
+    pub mtime_unix_secs: u32,
+    pub is_dir: bool,
+}
+
+/// Live background indexer lifecycle state displayed in the Quick Search footer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum QuickSearchStatus {
+    #[default]
+    Warming,
+    Ready {
+        indexed_entries: usize,
+        backend: String,
+        complete: bool,
+    },
+    Refreshing {
+        indexed_entries: usize,
+        backend: String,
+    },
+    Error(String),
+}
+
+/// Side-effect commands emitted by [`QuickSearchInteractionState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickSearchCommand {
+    QueryChanged(String),
+    OpenPath(String),
+    RevealInExplorer(String),
+    RefreshIndex,
+    Dismiss,
+    MarkDirty,
+}
+
+/// Pure-Rust keyboard, scroll, and pointer interaction state for Quick Search.
+#[derive(Clone, Debug, Default)]
+pub struct QuickSearchInteractionState {
+    pub query: String,
+    pub results: Vec<QuickSearchItem>,
+    pub total_matches: usize,
+    pub elapsed_us: u64,
+    pub selected_idx: usize,
+    pub scroll_offset: usize,
+    pub hovered_id: Option<String>,
+    pub pressed_id: Option<String>,
+    pub index_status: QuickSearchStatus,
+}
+
+impl QuickSearchInteractionState {
+    fn max_scroll(&self) -> usize {
+        self.results
+            .len()
+            .saturating_sub(MAX_VISIBLE_SEARCH_RESULTS)
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx;
+        } else if self.selected_idx >= self.scroll_offset + MAX_VISIBLE_SEARCH_RESULTS {
+            self.scroll_offset = self.selected_idx + 1 - MAX_VISIBLE_SEARCH_RESULTS;
+        }
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll());
+    }
+
+    /// Replaces the displayed result slice after a background query completes.
+    pub fn apply_results(
+        &mut self,
+        results: Vec<QuickSearchItem>,
+        total_matches: usize,
+        elapsed_us: u64,
+    ) {
+        self.results = results;
+        self.total_matches = total_matches;
+        self.elapsed_us = elapsed_us;
+        self.selected_idx = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn handle_char(&mut self, ch: char) -> Vec<QuickSearchCommand> {
+        if ch.is_control() || self.query.chars().count() >= MAX_QUERY_CHARS {
+            return Vec::new();
+        }
+        self.query.push(ch);
+        vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+    }
+
+    pub fn handle_key_down(&mut self, key: OverlayKey, ctrl: bool) -> Vec<QuickSearchCommand> {
+        match key {
+            OverlayKey::Escape => vec![QuickSearchCommand::Dismiss],
+            OverlayKey::Enter => {
+                let Some(item) = self.results.get(self.selected_idx) else {
+                    return Vec::new();
+                };
+                let cmd = if ctrl {
+                    QuickSearchCommand::RevealInExplorer(item.full_path.clone())
+                } else {
+                    QuickSearchCommand::OpenPath(item.full_path.clone())
+                };
+                vec![cmd, QuickSearchCommand::Dismiss]
+            }
+            OverlayKey::Up => {
+                if self.selected_idx > 0 {
+                    self.selected_idx -= 1;
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Down => {
+                if self.selected_idx + 1 < self.results.len() {
+                    self.selected_idx += 1;
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Home => {
+                if self.selected_idx != 0 || self.scroll_offset != 0 {
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::End => {
+                let last = self.results.len().saturating_sub(1);
+                if self.selected_idx != last {
+                    self.selected_idx = last;
+                    self.ensure_selected_visible();
+                    vec![QuickSearchCommand::MarkDirty]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Backspace => {
+                if self.query.pop().is_some() {
+                    vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+                } else {
+                    Vec::new()
+                }
+            }
+            OverlayKey::Delete => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    vec![QuickSearchCommand::QueryChanged(String::new())]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    pub fn handle_mouse_wheel(&mut self, delta_y: f32) -> bool {
+        let max_scroll = self.max_scroll();
+        if max_scroll == 0 || delta_y.abs() < f32::EPSILON {
+            return false;
+        }
+        let step = if delta_y > 0.0 { -1isize } else { 1isize };
+        let next = (self.scroll_offset as isize + step).clamp(0, max_scroll as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_mouse_move(&mut self, x_pt: f32, y_pt: f32, layout: &LayoutResult) -> bool {
+        let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+        let mut dirty = false;
+        if let Some(id) = next_hover.as_deref()
+            && let Some(idx_str) = id
+                .strip_prefix("result:")
+                .or_else(|| id.strip_prefix("reveal:"))
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < self.results.len()
+            && idx != self.selected_idx
+        {
+            self.selected_idx = idx;
+            dirty = true;
+        }
+        if next_hover != self.hovered_id {
+            self.hovered_id = next_hover;
+            dirty = true;
+        }
+        dirty
+    }
+
+    pub fn handle_mouse_leave(&mut self) -> bool {
+        self.hovered_id.take().is_some()
+    }
+
+    pub fn handle_left_down(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        layout: &LayoutResult,
+    ) -> Vec<QuickSearchCommand> {
+        self.pressed_id = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+        Vec::new()
+    }
+
+    pub fn handle_left_up(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        layout: &LayoutResult,
+        ctrl: bool,
+    ) -> Vec<QuickSearchCommand> {
+        let Some(pressed) = self.pressed_id.take() else {
+            return Vec::new();
+        };
+        let Some(hit) = layout.hit_test(x_pt, y_pt) else {
+            return Vec::new();
+        };
+        if hit.id != pressed {
+            return Vec::new();
+        }
+        match hit.id.as_str() {
+            "search-close" => vec![QuickSearchCommand::Dismiss],
+            "search-refresh" => vec![QuickSearchCommand::RefreshIndex],
+            "search-clear" => {
+                if self.query.is_empty() {
+                    Vec::new()
+                } else {
+                    self.query.clear();
+                    vec![QuickSearchCommand::QueryChanged(String::new())]
+                }
+            }
+            id if id.starts_with("filter:") => {
+                let token = &id["filter:".len()..];
+                if !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
+                    self.query.push(' ');
+                }
+                self.query.push_str(token);
+                if self.query.chars().count() > MAX_QUERY_CHARS {
+                    self.query = self.query.chars().take(MAX_QUERY_CHARS).collect();
+                }
+                vec![QuickSearchCommand::QueryChanged(self.query.clone())]
+            }
+            id if id.starts_with("reveal:") => {
+                let Ok(idx) = id["reveal:".len()..].parse::<usize>() else {
+                    return Vec::new();
+                };
+                let Some(item) = self.results.get(idx) else {
+                    return Vec::new();
+                };
+                vec![
+                    QuickSearchCommand::RevealInExplorer(item.full_path.clone()),
+                    QuickSearchCommand::Dismiss,
+                ]
+            }
+            id if id.starts_with("result:") => {
+                let Ok(idx) = id["result:".len()..].parse::<usize>() else {
+                    return Vec::new();
+                };
+                let Some(item) = self.results.get(idx) else {
+                    return Vec::new();
+                };
+                let cmd = if ctrl {
+                    QuickSearchCommand::RevealInExplorer(item.full_path.clone())
+                } else {
+                    QuickSearchCommand::OpenPath(item.full_path.clone())
+                };
+                vec![cmd, QuickSearchCommand::Dismiss]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn handle_capture_lost(&mut self) -> bool {
+        self.pressed_id.take().is_some()
     }
 }
 
@@ -1511,5 +1799,168 @@ mod tests {
         let leave_cmds = st.handle_mouse_leave();
         assert!(leave_cmds.contains(&TaskbarCommand::MarkDirty));
         assert_eq!(st.active_preview_entry_id(), None);
+    }
+
+    #[test]
+    fn quick_search_keyboard_filter_click_scroll_and_dismiss_flows() {
+        let mut st = QuickSearchInteractionState::default();
+        assert_eq!(st.query, "");
+
+        // Typing characters emits QueryChanged; control chars are ignored.
+        let c1 = st.handle_char('r');
+        let c2 = st.handle_char('s');
+        let c_ctrl = st.handle_char('\n');
+        assert!(matches!(c1.as_slice(), [QuickSearchCommand::QueryChanged(q)] if q == "r"));
+        assert!(matches!(c2.as_slice(), [QuickSearchCommand::QueryChanged(q)] if q == "rs"));
+        assert!(c_ctrl.is_empty());
+
+        // Enter on empty results is a no-op.
+        assert!(st.handle_key_down(OverlayKey::Enter, false).is_empty());
+
+        // Populate 12 items to test scrolling and selection wrap/clamping.
+        let items: Vec<QuickSearchItem> = (0..12)
+            .map(|i| QuickSearchItem {
+                name: format!("file_{i}.rs"),
+                full_path: format!("C:\\src\\file_{i}.rs"),
+                size: 1024 * (i as u64 + 1),
+                mtime_unix_secs: 1_700_000_000 + i as u32,
+                is_dir: false,
+            })
+            .collect();
+        st.apply_results(items, 12, 420);
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(st.scroll_offset, 0);
+
+        for _ in 0..9 {
+            let _ = st.handle_key_down(OverlayKey::Down, false);
+        }
+        assert_eq!(st.selected_idx, 9);
+        assert_eq!(st.scroll_offset, 2);
+
+        // Ctrl+Enter reveals selected item and dismisses.
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Enter, true),
+            vec![
+                QuickSearchCommand::RevealInExplorer("C:\\src\\file_9.rs".to_owned()),
+                QuickSearchCommand::Dismiss,
+            ]
+        );
+
+        // Plain Enter opens selected item and dismisses.
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Enter, false),
+            vec![
+                QuickSearchCommand::OpenPath("C:\\src\\file_9.rs".to_owned()),
+                QuickSearchCommand::Dismiss,
+            ]
+        );
+
+        // Up/Home/End/Delete/Escape navigation.
+        let _ = st.handle_key_down(OverlayKey::Up, false);
+        assert_eq!(st.selected_idx, 8);
+        let _ = st.handle_key_down(OverlayKey::Home, false);
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(st.scroll_offset, 0);
+        let _ = st.handle_key_down(OverlayKey::End, false);
+        assert_eq!(st.selected_idx, 11);
+        assert_eq!(st.scroll_offset, 4);
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Escape, false),
+            vec![QuickSearchCommand::Dismiss]
+        );
+
+        // Mouse wheel adjusts scroll_offset within bounds.
+        assert!(st.handle_mouse_wheel(48.0));
+        assert!(st.scroll_offset < 4);
+        assert!(st.handle_mouse_wheel(-960.0));
+        assert_eq!(st.scroll_offset, 4);
+
+        // Backspace edits last char; Delete clears query.
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Backspace, false),
+            vec![QuickSearchCommand::QueryChanged("r".to_owned())]
+        );
+        assert_eq!(
+            st.handle_key_down(OverlayKey::Delete, false),
+            vec![QuickSearchCommand::QueryChanged(String::new())]
+        );
+
+        // Filter chip click appends space-separated token cleanly.
+        let cfg = ReplacementTaskbarConfig::default();
+        let tree = crate::search_view::build_search_tree(&cfg, &st);
+        let layout = kanso_ui::layout::compute_layout(
+            &tree,
+            crate::search_view::SEARCH_CANVAS_W_PT,
+            crate::search_view::SEARCH_CANVAS_H_PT,
+        );
+        let chip = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "filter:ext:rs")
+            .expect("filter chip");
+        let cx = chip.rect.x + chip.rect.w * 0.5;
+        let cy = chip.rect.y + chip.rect.h * 0.5;
+        assert!(st.handle_left_down(cx, cy, &layout).is_empty());
+        assert_eq!(
+            st.handle_left_up(cx, cy, &layout, false),
+            vec![QuickSearchCommand::QueryChanged("ext:rs".to_owned())]
+        );
+        assert_eq!(st.query, "ext:rs");
+
+        // Second chip appends with leading space.
+        let dir_chip = layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "filter:type:dir")
+            .expect("type:dir chip");
+        let dx = dir_chip.rect.x + dir_chip.rect.w * 0.5;
+        let dy = dir_chip.rect.y + dir_chip.rect.h * 0.5;
+        let _ = st.handle_left_down(dx, dy, &layout);
+        assert_eq!(
+            st.handle_left_up(dx, dy, &layout, false),
+            vec![QuickSearchCommand::QueryChanged(
+                "ext:rs type:dir".to_owned()
+            )]
+        );
+
+        // Clicking reveal:<idx> emits RevealInExplorer + Dismiss; clicking result:<idx> emits OpenPath + Dismiss.
+        st.scroll_offset = 0;
+        let tree2 = crate::search_view::build_search_tree(&cfg, &st);
+        let layout2 = kanso_ui::layout::compute_layout(
+            &tree2,
+            crate::search_view::SEARCH_CANVAS_W_PT,
+            crate::search_view::SEARCH_CANVAS_H_PT,
+        );
+        let rev = layout2
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "reveal:0")
+            .expect("reveal:0 button");
+        let rx = rev.rect.x + rev.rect.w * 0.5;
+        let ry = rev.rect.y + rev.rect.h * 0.5;
+        let _ = st.handle_left_down(rx, ry, &layout2);
+        assert_eq!(
+            st.handle_left_up(rx, ry, &layout2, false),
+            vec![
+                QuickSearchCommand::RevealInExplorer("C:\\src\\file_0.rs".to_owned()),
+                QuickSearchCommand::Dismiss,
+            ]
+        );
+
+        let row = layout2
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "result:1")
+            .expect("result:1 row");
+        let ox = row.rect.x + 24.0;
+        let oy = row.rect.y + row.rect.h * 0.5;
+        let _ = st.handle_left_down(ox, oy, &layout2);
+        assert_eq!(
+            st.handle_left_up(ox, oy, &layout2, false),
+            vec![
+                QuickSearchCommand::OpenPath("C:\\src\\file_1.rs".to_owned()),
+                QuickSearchCommand::Dismiss,
+            ]
+        );
     }
 }

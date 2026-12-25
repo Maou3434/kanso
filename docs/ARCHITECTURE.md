@@ -12,11 +12,13 @@ flowchart LR
         MAIN["main.rs (Component Wiring, Event Loop & Menu Dispatch)"]
         CLI["cli.rs (CLI Parsing & Passive Recovery Watchdog)"]
         SHOST["studio_host.rs (On-Demand Studio Host & Side Effects)"]
+        QHOST["search_host.rs (On-Demand Quick Search Host & Background Index Service)"]
         NHOST["notch_host.rs (Dynamic Notch Host & Spring Controller)"]
         WORKERS["workers.rs (ShellSyncWorker, Polling, Media, Backdrop & Auto-Hide Threads)"]
         STORE["settings_store.rs (Atomic Local settings.conf Persistence)"]
-        INTER["interaction.rs (Pure-Rust Taskbar, Notch & Studio Pointer/Drag State Machines)"]
+        INTER["interaction.rs (Pure-Rust Taskbar, Notch, Search & Studio Pointer/Keyboard State Machines)"]
         VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
+        QVIEW["search_view.rs (Declarative Liquid Glass Quick Search Tree & Filter Chips)"]
         NVIEW["notch_view.rs (Declarative Dynamic Notch Tree & Minimal Top Indicator)"]
         STUDIO["studio_view.rs (On-Demand Two-Pane Kanso Studio Settings & Modules Window)"]
     end
@@ -62,7 +64,15 @@ flowchart LR
     MAIN --> UI
     MAIN --> TB
     MAIN --> NOTCH
+    MAIN --> IDX
     MAIN --> Win32
+    QHOST --> QVIEW
+    QHOST --> IDX
+    QHOST --> UI
+    QHOST --> Win32
+    QVIEW --> VIEW
+    QVIEW --> UI
+    QVIEW --> TB
     INTER --> VIEW
     INTER --> STUDIO
     INTER --> UI
@@ -89,7 +99,7 @@ flowchart LR
     IDX --> Win32
 ```
 
-- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui::anim`, `kanso-ui::layout`, and `kanso-daemon`'s pure view/interaction modules (`interaction.rs`, `bar_view.rs`, `notch_view.rs`, `studio_view.rs`) remain free of `unsafe` and raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests. Enforced by `scripts/check-architecture-guard.ps1`.
+- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui::anim`, `kanso-ui::layout`, and `kanso-daemon`'s pure view/interaction modules (`interaction.rs`, `bar_view.rs`, `notch_view.rs`, `search_view.rs`, `studio_view.rs`) remain free of `unsafe` and raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests. Enforced by `scripts/check-architecture-guard.ps1`.
 - **Native Low-RAM Composition**: `kanso-ui` allocates an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain bound to `IDCompositionVisual`, runs the D3D11 HLSL `LiquidGlassPass` directly on the backbuffer, and composites Direct2D + DirectWrite foreground UI on top (`~10–16 MB` GPU commit vs. `~231 MB` with `wgpu` DX12).
 - **Zero-Registry Safety**: `kanso-win32` performs all shell visibility and work-area mutations strictly in memory (`ShowWindow` + `SPI_SETWORKAREA` with `SPIF_SENDCHANGE` only), enforced by `scripts/check-registry-guard.ps1`.
 - **Legacy Archive (`legacy/`)**: The earlier Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) is preserved as a standalone buildable package outside the active workspace.

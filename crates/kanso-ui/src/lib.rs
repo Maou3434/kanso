@@ -22,6 +22,9 @@ pub mod renderer;
 #[cfg(target_os = "windows")]
 pub mod window;
 
+#[cfg(target_os = "windows")]
+pub use window::OverlayKey;
+
 pub use anim::Spring;
 pub use error::UiError;
 pub use layout::{
