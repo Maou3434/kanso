@@ -379,16 +379,53 @@ pub fn discover_pinned_shortcuts() -> Vec<PinnedShortcut> {
     shortcuts
 }
 
+/// Returns `true` when `stem` is a shared/generic host executable that can run multiple
+/// unrelated applications (e.g. `javaw`, `pythonw`, `electron`, `applicationframehost`).
+#[must_use]
+pub fn is_generic_host_stem(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    let norm = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        norm,
+        "applicationframehost"
+            | "javaw"
+            | "java"
+            | "pythonw"
+            | "python"
+            | "electron"
+            | "rundll32"
+            | "mmc"
+            | "kanso-daemon"
+    )
+}
+
+/// Returns `true` when `exe_path` resides inside a Microsoft Store / MSIX `WindowsApps` package
+/// directory (whose executables omit classic Win32 `.ico` resources and need `shell:AppsFolder`
+/// or `WM_GETICON` extraction).
+#[must_use]
+pub fn is_windows_apps_exe(exe_path: &str) -> bool {
+    let lower = exe_path.to_ascii_lowercase().replace('/', "\\");
+    lower.contains("\\windowsapps\\")
+}
+
 /// Extracts a crisp `64×64` straight-RGBA icon for an open window.
 #[must_use]
 pub fn extract_window_icon_rgba(hwnd: isize, exe_path: &str) -> Option<Vec<u8>> {
+    extract_app_icon_rgba(hwnd, exe_path, None)
+}
+
+/// Extracts a crisp `64×64` straight-RGBA icon for an open window, preferring
+/// `shell:AppsFolder\<app_id>` for UWP/`WindowsApps` and generic-host apps so Store apps render
+/// their real AppxManifest logo instead of Windows' generic white `.exe` placeholder icon.
+#[must_use]
+pub fn extract_app_icon_rgba(hwnd: isize, exe_path: &str, app_id: Option<&str>) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
-        win_imp::extract_window_icon_rgba(hwnd, exe_path)
+        win_imp::extract_app_icon_rgba(hwnd, exe_path, app_id)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (hwnd, exe_path);
+        let _ = (hwnd, exe_path, app_id);
         None
     }
 }
@@ -432,9 +469,9 @@ mod win_imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON,
-        GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-        ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
+        GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW, GetForegroundWindow,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
         PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON, WS_EX_APPWINDOW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
@@ -654,6 +691,28 @@ mod win_imp {
     struct UwpChildSearch {
         host_pid: u32,
         real_pid: Option<u32>,
+        child_hwnd: Option<HWND>,
+    }
+
+    type UwpIdentity = (u32, String, String, Option<String>);
+
+    fn uwp_identity_cache()
+    -> &'static std::sync::Mutex<std::collections::HashMap<isize, UwpIdentity>> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<isize, UwpIdentity>>,
+        > = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn prune_uwp_identity_cache(live_windows: &[DesktopWindow]) {
+        let Ok(mut cache) = uwp_identity_cache().lock() else {
+            return;
+        };
+        if cache.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<isize> = live_windows.iter().map(|w| w.hwnd).collect();
+        cache.retain(|hwnd, _| live.contains(hwnd));
     }
 
     unsafe extern "system" fn find_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -665,17 +724,20 @@ mod win_imp {
         }
         if child_pid != 0 && child_pid != search.host_pid {
             search.real_pid = Some(child_pid);
+            search.child_hwnd = Some(hwnd);
             return 0; // stop enumeration
         }
         1
     }
 
-    fn resolve_real_window_exe(hwnd: HWND, host_pid: u32) -> (u32, String, String) {
+    fn resolve_real_window_exe(hwnd: HWND, host_pid: u32) -> UwpIdentity {
         let (path, stem) = query_process_exe(host_pid);
+        let top_app_id = query_window_app_id(hwnd);
         if stem == "applicationframehost" {
             let mut search = UwpChildSearch {
                 host_pid,
                 real_pid: None,
+                child_hwnd: None,
             };
             // SAFETY: Searches child CoreWindow inside `ApplicationFrameHost` for real UWP app PID.
             unsafe {
@@ -684,11 +746,47 @@ mod win_imp {
             if let Some(real_pid) = search.real_pid {
                 let real = query_process_exe(real_pid);
                 if !real.0.is_empty() {
-                    return (real_pid, real.0, real.1);
+                    let child_app_id = top_app_id
+                        .clone()
+                        .or_else(|| search.child_hwnd.and_then(query_window_app_id));
+                    let resolved = (real_pid, real.0, real.1, child_app_id);
+                    if let Ok(mut cache) = uwp_identity_cache().lock() {
+                        cache.insert(hwnd as isize, resolved.clone());
+                    }
+                    return resolved;
                 }
             }
+            // Minimized/suspended UWP apps detach their child CoreWindow; reuse the last resolved
+            // identity for this HWND so its taskbar tile never flips to `applicationframehost`.
+            if let Ok(cache) = uwp_identity_cache().lock()
+                && let Some(cached) = cache.get(&(hwnd as isize))
+            {
+                let mut out = cached.clone();
+                if out.3.is_none() {
+                    out.3 = top_app_id;
+                }
+                return out;
+            }
         }
-        (host_pid, path, stem)
+        (host_pid, path, stem, top_app_id)
+    }
+
+    fn is_shell_window_class(hwnd: HWND) -> bool {
+        let mut class_buf = [0u16; 128];
+        // SAFETY: Reads at most 128 UTF-16 code units of the window class name.
+        let clen = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+        if clen <= 0 {
+            return false;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+        matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        )
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -698,6 +796,9 @@ mod win_imp {
             return 1;
         }
         if !is_taskbar_eligible(hwnd) {
+            return 1;
+        }
+        if is_shell_window_class(hwnd) {
             return 1;
         }
 
@@ -727,11 +828,12 @@ mod win_imp {
             return 1;
         }
 
-        let (real_pid, exe_path, exe_stem) = resolve_real_window_exe(hwnd, pid);
-        if crate::shell::is_shell_flyout_exe_stem(&exe_stem) {
+        let (real_pid, exe_path, exe_stem, app_id) = resolve_real_window_exe(hwnd, pid);
+        if crate::shell::is_shell_flyout_exe_stem(&exe_stem)
+            || exe_stem.eq_ignore_ascii_case("textinputhost")
+        {
             return 1;
         }
-        let app_id = query_window_app_id(hwnd);
 
         // SAFETY: Standard Win32 state query.
         let is_minimized = unsafe { IsIconic(hwnd) != 0 };
@@ -761,6 +863,7 @@ mod win_imp {
         unsafe {
             EnumWindows(Some(enum_proc), (&raw mut state) as LPARAM);
         }
+        prune_uwp_identity_cache(&state.out);
         state.out
     }
 
@@ -777,6 +880,7 @@ mod win_imp {
         unsafe {
             EnumWindows(Some(enum_proc), (&raw mut state) as LPARAM);
         }
+        prune_uwp_identity_cache(&state.out);
         state.out
     }
 
@@ -1171,18 +1275,42 @@ mod win_imp {
         let stem = Path::new(exe_path)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        matches!(
-            stem.as_str(),
-            "applicationframehost"
-                | "javaw"
-                | "java"
-                | "pythonw"
-                | "python"
-                | "electron"
-                | "kanso-daemon"
-        )
+            .unwrap_or_default();
+        is_generic_host_stem(stem)
+    }
+
+    fn extract_hwnd_icon_direct(hwnd: HWND) -> Option<Vec<u8>> {
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut result: usize = 0;
+            // SAFETY: `SendMessageTimeoutW` safely aborts if window doesn't respond in 40ms.
+            let ok = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETICON,
+                    kind as usize,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    40,
+                    &raw mut result,
+                )
+            };
+            if ok != 0 && result != 0 {
+                // Borrowed HICON from target window — do NOT call DestroyIcon on it.
+                if let Some(rgba) = hicon_to_rgba64(result as HICON, ICON_EXPORT_SIZE as i32) {
+                    return Some(rgba);
+                }
+            }
+        }
+        for idx in [GCLP_HICON, GCLP_HICONSM] {
+            // SAFETY: Reading window class icon handle.
+            let icon_ptr = unsafe { GetClassLongPtrW(hwnd, idx) };
+            if icon_ptr != 0
+                && let Some(rgba) = hicon_to_rgba64(icon_ptr as HICON, ICON_EXPORT_SIZE as i32)
+            {
+                return Some(rgba);
+            }
+        }
+        None
     }
 
     /// Rejects null, `HWND_BROADCAST` (`0xFFFF`), sentinel pseudo-handles, and stale/invalid HWNDs.
@@ -1195,49 +1323,61 @@ mod win_imp {
         unsafe { IsWindow(hwnd) != 0 }
     }
 
-    pub fn extract_window_icon_rgba(hwnd_val: isize, exe_path: &str) -> Option<Vec<u8>> {
-        // For normal desktop apps (Chrome, Zen, Explorer, VS Code, Terminal, Antigravity),
-        // prefer the crisp 128×128 file icon over tiny 16×16/32×32 `WM_GETICON` handles.
-        let tried_file_icon = !exe_path.trim().is_empty() && !is_generic_host_exe(exe_path);
+    pub fn extract_app_icon_rgba(
+        hwnd_val: isize,
+        exe_path: &str,
+        app_id: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        let is_uwp = is_windows_apps_exe(exe_path);
+        let is_generic = is_generic_host_exe(exe_path);
+
+        // 1. For UWP/MSIX `WindowsApps`, generic host processes, or empty paths with an explicit
+        // `AppUserModelID`, resolve the AppxManifest PNG logo via `shell:AppsFolder\<AUMID>` first.
+        if (is_uwp || is_generic || exe_path.trim().is_empty())
+            && let Some(aumid) = app_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let parsing_name = format!("shell:AppsFolder\\{aumid}");
+            if let Some(rgba) = extract_shell_item_image_rgba(&parsing_name) {
+                return Some(rgba);
+            }
+        }
+
+        // 2. For normal Win32 desktop apps, prefer the crisp 128×128 file icon over tiny
+        // 16×16/32×32 `WM_GETICON` handles. Skip `WindowsApps` exes here because Shell returns
+        // Windows' generic white default `.exe` icon with `S_OK`.
+        let tried_file_icon = !exe_path.trim().is_empty() && !is_generic && !is_uwp;
         if tried_file_icon && let Some(rgba) = extract_file_icon_rgba(exe_path) {
             return Some(rgba);
         }
 
+        // 3. Probe the live window (and its child CoreWindow for `ApplicationFrameHost`).
         if is_valid_icon_hwnd(hwnd_val) {
             let hwnd = hwnd_val as HWND;
-            for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
-                let mut result: usize = 0;
-                // SAFETY: `SendMessageTimeoutW` safely aborts if window doesn't respond in 40ms.
-                let ok = unsafe {
-                    SendMessageTimeoutW(
-                        hwnd,
-                        WM_GETICON,
-                        kind as usize,
-                        0,
-                        SMTO_ABORTIFHUNG,
-                        40,
-                        &raw mut result,
-                    )
-                };
-                if ok != 0 && result != 0 {
-                    // Borrowed HICON from target window — do NOT call DestroyIcon on it.
-                    if let Some(rgba) = hicon_to_rgba64(result as HICON, ICON_EXPORT_SIZE as i32) {
-                        return Some(rgba);
-                    }
-                }
+            if let Some(rgba) = extract_hwnd_icon_direct(hwnd) {
+                return Some(rgba);
             }
-
-            for idx in [GCLP_HICON, GCLP_HICONSM] {
-                // SAFETY: Reading window class icon handle.
-                let icon_ptr = unsafe { GetClassLongPtrW(hwnd, idx) };
-                if icon_ptr != 0
-                    && let Some(rgba) = hicon_to_rgba64(icon_ptr as HICON, ICON_EXPORT_SIZE as i32)
-                {
-                    return Some(rgba);
-                }
+            let mut host_pid: u32 = 0;
+            // SAFETY: Valid live `hwnd`.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &raw mut host_pid);
+            }
+            let mut search = UwpChildSearch {
+                host_pid,
+                real_pid: None,
+                child_hwnd: None,
+            };
+            // SAFETY: Probes child CoreWindow inside `ApplicationFrameHost` when top-level has no icon.
+            unsafe {
+                EnumChildWindows(hwnd, Some(find_uwp_child_proc), (&raw mut search) as LPARAM);
+            }
+            if let Some(child) = search.child_hwnd
+                && let Some(rgba) = extract_hwnd_icon_direct(child)
+            {
+                return Some(rgba);
             }
         }
 
+        // 4. Final fallback to file icon (for generic hosts or `WindowsApps` when nothing else worked).
         if tried_file_icon {
             None
         } else {
@@ -1327,6 +1467,29 @@ mod tests {
             extract_exe_stem_from_lnk_bytes(&discord).as_deref(),
             Some("discord")
         );
+    }
+
+    #[test]
+    fn classifies_generic_hosts_and_windows_apps_exes() {
+        assert!(is_generic_host_stem("applicationframehost"));
+        assert!(is_generic_host_stem("JAVAW.EXE"));
+        assert!(is_generic_host_stem("pythonw"));
+        assert!(is_generic_host_stem("electron"));
+        assert!(is_generic_host_stem("rundll32"));
+        assert!(is_generic_host_stem("mmc"));
+        assert!(!is_generic_host_stem("zen"));
+        assert!(!is_generic_host_stem("explorer"));
+
+        assert!(is_windows_apps_exe(
+            r"C:\Program Files\WindowsApps\B9ECED6F.ArmouryCrate_6.7.6.0_x64__qmba6cd70vzyy\ArmouryCrate.exe"
+        ));
+        assert!(is_windows_apps_exe(
+            "c:/program files/windowsapps/pkg/app.exe"
+        ));
+        assert!(!is_windows_apps_exe(r"C:\Program Files\Zen\zen.exe"));
+
+        assert!(extract_app_icon_rgba(0, "", None).is_none());
+        assert!(extract_app_icon_rgba(0xFFFF, "", None).is_none());
     }
 
     #[test]

@@ -785,7 +785,23 @@ pub fn merge_taskbar_entries(
             continue;
         }
         let stem = effective_window_stem(win);
-        let group_key = if !stem.is_empty() {
+        let aumid_opt = win
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_generic = kanso_win32::is_generic_host_stem(&stem);
+        let group_key = if stem == "kanso-daemon" {
+            format!("exe:{stem}")
+        } else if is_generic && let Some(aumid) = aumid_opt {
+            format!("aumid:{}", aumid.to_ascii_lowercase())
+        } else if is_generic {
+            if win.pid > 0 {
+                format!("pid:{}", win.pid)
+            } else {
+                format!("hwnd:{}", win.hwnd)
+            }
+        } else if !stem.is_empty() {
             format!("exe:{stem}")
         } else if win.pid > 0 {
             format!("pid:{}", win.pid)
@@ -811,12 +827,20 @@ pub fn merge_taskbar_entries(
         let is_focused = wins.iter().any(|w| w.is_focused);
         let is_minimized = wins.iter().all(|w| w.is_minimized);
         let primary_stem = effective_window_stem(primary);
+        let primary_aumid = primary
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let primary_generic = kanso_win32::is_generic_host_stem(&primary_stem);
         let label = if primary_stem == "kanso-daemon" {
             if !primary.title.is_empty() {
                 primary.title.clone()
             } else {
                 "Kanso Studio".to_owned()
             }
+        } else if primary_generic && !primary.title.trim().is_empty() {
+            primary.title.trim().to_owned()
         } else if !primary_stem.is_empty() {
             let mut chars = primary_stem.chars();
             match chars.next() {
@@ -834,6 +858,14 @@ pub fn merge_taskbar_entries(
             .clone();
         let icon_key = if primary_stem == "kanso-daemon" {
             "kanso-studio".to_owned()
+        } else if let Some(aumid) = primary_aumid
+            && (kanso_win32::is_windows_apps_exe(&primary.exe_path)
+                || primary_generic
+                || primary.exe_path.trim().is_empty())
+        {
+            format!("aumid:{aumid}")
+        } else if primary_generic {
+            format!("hwnd:{}", primary.hwnd)
         } else if !primary.exe_path.is_empty() {
             primary.exe_path.clone()
         } else {
@@ -2216,5 +2248,53 @@ mod tests {
             ]),
             vec!["pin:zen".to_owned(), "pin:discord".to_owned()]
         );
+    }
+
+    #[test]
+    fn isolates_shared_host_processes_and_uses_aumid_icon_keys_for_uwp() {
+        let java_a = DesktopWindow {
+            hwnd: 11,
+            pid: 1001,
+            title: "Minecraft".to_owned(),
+            exe_path: r"C:\Java\javaw.exe".to_owned(),
+            exe_stem: "javaw".to_owned(),
+            app_id: None,
+            is_focused: false,
+            is_minimized: false,
+        };
+        let java_b = DesktopWindow {
+            hwnd: 22,
+            pid: 1002,
+            title: "Burp Suite".to_owned(),
+            exe_path: r"C:\Java\javaw.exe".to_owned(),
+            exe_stem: "javaw".to_owned(),
+            app_id: None,
+            is_focused: false,
+            is_minimized: false,
+        };
+        let uwp = DesktopWindow {
+            hwnd: 33,
+            pid: 2001,
+            title: "Armoury Crate".to_owned(),
+            exe_path: r"C:\Program Files\WindowsApps\B9ECED6F.ArmouryCrate_6.7.6.0_x64__qmba6cd70vzyy\ArmouryCrate.exe".to_owned(),
+            exe_stem: "armourycrate".to_owned(),
+            app_id: Some("B9ECED6F.ArmouryCrate_qmba6cd70vzyy!App".to_owned()),
+            is_focused: false,
+            is_minimized: false,
+        };
+
+        let merged = merge_taskbar_entries(&[], &[java_a, java_b, uwp], false);
+        assert_eq!(merged.len(), 3);
+        let j1 = merged.iter().find(|e| e.id == "pid:1001").expect("java_a");
+        let j2 = merged.iter().find(|e| e.id == "pid:1002").expect("java_b");
+        assert_ne!(j1.icon_key, j2.icon_key);
+        assert_eq!(j1.label, "Minecraft");
+        assert_eq!(j2.label, "Burp Suite");
+
+        let u = merged
+            .iter()
+            .find(|e| e.id == "exe:armourycrate")
+            .expect("uwp");
+        assert_eq!(u.icon_key, "aumid:B9ECED6F.ArmouryCrate_qmba6cd70vzyy!App");
     }
 }

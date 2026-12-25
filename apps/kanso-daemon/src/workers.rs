@@ -25,7 +25,7 @@ use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
     DesktopStripCapturer, MasterAudioState, MediaCommand, MediaSessionPoller, MediaSnapshot,
     MonitorGeometry, SystemMetricsSnapshot, SystemTelemetrySampler, discover_pinned_shortcuts,
-    enumerate_taskbar_windows_excluding, extract_file_icon_rgba, extract_window_icon_rgba,
+    enumerate_taskbar_windows_excluding, extract_app_icon_rgba, extract_file_icon_rgba,
     init_com_apartment, init_com_mta, read_master_audio_state, shell,
 };
 
@@ -513,8 +513,12 @@ pub(crate) fn spawn_desktop_poller(
                     {
                         continue;
                     }
-                    let rgba_opt = if let Some(win) = entry.windows.first() {
-                        extract_window_icon_rgba(win.hwnd, &win.exe_path)
+                    let rgba_opt = if let Some(ref lnk) = entry.launch_path
+                        && entry.icon_key == *lnk
+                    {
+                        extract_file_icon_rgba(lnk)
+                    } else if let Some(win) = entry.windows.first() {
+                        extract_app_icon_rgba(win.hwnd, &win.exe_path, win.app_id.as_deref())
                     } else if let Some(ref lnk) = entry.launch_path {
                         extract_file_icon_rgba(lnk)
                     } else {
