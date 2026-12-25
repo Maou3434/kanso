@@ -625,16 +625,43 @@ fn effective_window_stem(win: &DesktopWindow) -> String {
         .unwrap_or_default()
 }
 
+fn normalize_words(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool {
+    // Exact AppUserModelID match (UWP/Store apps and Chromium/Edge PWAs).
+    if let (Some(pa), Some(wa)) = (pinned.app_id.as_deref(), win.app_id.as_deref()) {
+        let pa = pa.trim();
+        let wa = wa.trim();
+        if !pa.is_empty() && !wa.is_empty() {
+            return pa.eq_ignore_ascii_case(wa);
+        }
+    }
+
     let win_stem = effective_window_stem(win);
+    let pname = pinned.name.trim().to_ascii_lowercase();
+
+    // When the window's executable cannot be queried (protected/elevated process), fall back
+    // to exact window title or `" - <App Name>"` suffix matching.
     if win_stem.is_empty() {
-        return false;
+        if pname.is_empty() {
+            return false;
+        }
+        let title_lower = win.title.trim().to_ascii_lowercase();
+        if title_lower == pname {
+            return true;
+        }
+        return title_lower.ends_with(&format!(" - {pname}"));
     }
 
     // When the `.lnk` specifies an explicit target executable stem, trust it instead of falling
     // through to substring heuristics (prevents false merges like `obs.exe` -> "Obsidian").
-    // Exception: generic Squirrel/Electron launcher stubs (`Update.exe`, etc.) fall through to
-    // exact whole-word name matching so pinned apps absorb their real spawned windows.
+    // Exception: generic Squirrel/Electron launcher stubs (`Update.exe`, etc.) and legacy DOS 8.3
+    // short aliases (`antigr~1`) fall through to word-sequence name matching.
     if let Some(ref raw_target) = pinned.target_exe_stem {
         let target_stem = normalize_exe_stem(raw_target);
         if !target_stem.is_empty() {
@@ -646,24 +673,41 @@ fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool
             {
                 return true;
             }
-            if !is_launcher_stub_stem(&target_stem) {
+            if !is_launcher_stub_stem(&target_stem)
+                && !kanso_win32::windows::is_dos_short_stem(&target_stem)
+            {
                 return false;
             }
         }
     }
 
-    let pname = pinned.name.to_ascii_lowercase();
     if pname.contains("file explorer") && win_stem == "explorer" {
         return true;
     }
     if pname.contains("terminal") && matches!(win_stem.as_str(), "windowsterminal" | "wt") {
         return true;
     }
-    // Require exact whole-word token match (never arbitrary substring like "obs" in "obsidian"
-    // or "go" in "google chrome").
-    pname
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|tok| !tok.is_empty() && tok == win_stem)
+    if pname.contains("microsoft edge") && win_stem == "msedge" {
+        return true;
+    }
+    if pname.contains("visual studio code") && win_stem == "code" {
+        return true;
+    }
+    if pname == win_stem {
+        return true;
+    }
+
+    // Require exact contiguous whole-word token match (handles `"Antigravity IDE"` <->
+    // `"antigravity ide"` and `"Sublime Text"` <-> `"sublime_text"` while preventing false
+    // substring merges like `"obs"` in `"obsidian"` or `"go"` in `"google chrome"`).
+    let pname_words = normalize_words(&pname);
+    let win_words = normalize_words(&win_stem);
+    if win_words.is_empty() || pname_words.is_empty() || win_words.len() > pname_words.len() {
+        return false;
+    }
+    pname_words
+        .windows(win_words.len())
+        .any(|w| w == win_words.as_slice())
 }
 
 /// Merges Windows pinned taskbar shortcuts with live open desktop windows into unified taskbar entries.
@@ -698,11 +742,16 @@ pub fn merge_taskbar_entries(
                 .or_else(|| matched.first())
                 .map(|w| w.title.clone())
                 .unwrap_or_else(|| p.name.clone());
-            let icon_key = matched
-                .first()
-                .filter(|w| !w.exe_path.is_empty())
-                .map(|w| w.exe_path.clone())
-                .unwrap_or_else(|| p.lnk_path.clone());
+            // Keep pinned entries anchored to their `.lnk` icon key so launching an app never
+            // swaps away a custom shortcut icon or causes a brief fallback-badge flash.
+            let icon_key = if !p.lnk_path.is_empty() {
+                p.lnk_path.clone()
+            } else {
+                matched
+                    .first()
+                    .map(|w| w.exe_path.clone())
+                    .unwrap_or_default()
+            };
 
             let base_id = format!("pin:{}", p.name.to_ascii_lowercase());
             let count = pin_counts.entry(base_id.clone()).or_insert(0);
@@ -727,14 +776,6 @@ pub fn merge_taskbar_entries(
         }
     }
 
-    let mut empty_stem_pid_counts: std::collections::HashMap<u32, usize> =
-        std::collections::HashMap::new();
-    for (wi, win) in windows.iter().enumerate() {
-        if !used[wi] && win.pid > 0 && effective_window_stem(win).is_empty() {
-            *empty_stem_pid_counts.entry(win.pid).or_insert(0) += 1;
-        }
-    }
-
     let mut group_index: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(windows.len());
     let mut groups: Vec<(String, Vec<DesktopWindow>)> = Vec::new();
@@ -746,7 +787,7 @@ pub fn merge_taskbar_entries(
         let stem = effective_window_stem(win);
         let group_key = if !stem.is_empty() {
             format!("exe:{stem}")
-        } else if win.pid > 0 && empty_stem_pid_counts.get(&win.pid).copied().unwrap_or(0) > 1 {
+        } else if win.pid > 0 {
             format!("pid:{}", win.pid)
         } else {
             format!("hwnd:{}", win.hwnd)
@@ -815,10 +856,44 @@ pub fn merge_taskbar_entries(
     entries
 }
 
+/// Preserves prior appearance order for unpinned entries so opening a new unpinned app appends
+/// it to the end instead of alphabetically shuffling existing unpinned taskbar tiles.
+pub fn stabilize_unpinned_order(entries: &mut [TaskbarEntry], previous_ids: &[String]) {
+    if previous_ids.is_empty() || entries.len() < 2 {
+        return;
+    }
+    let mut prev_rank: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(previous_ids.len());
+    for (idx, id) in previous_ids.iter().enumerate() {
+        prev_rank.entry(id.as_str()).or_insert(idx);
+    }
+    entries.sort_by_key(|e| {
+        if e.id.starts_with("pin:") {
+            (0u8, 0usize)
+        } else if let Some(&idx) = prev_rank.get(e.id.as_str()) {
+            (1u8, idx)
+        } else {
+            (2u8, 0usize)
+        }
+    });
+}
+
+/// Filters a session icon order down to durable pinned entries (`pin:*`) for disk persistence
+/// so ephemeral unpinned `exe:*` / `pid:*` / `hwnd:*` entries never pollute `taskbar_order.txt`.
+#[must_use]
+pub fn filter_persisted_pin_order(order: &[String]) -> Vec<String> {
+    order
+        .iter()
+        .filter(|id| id.starts_with("pin:"))
+        .cloned()
+        .collect()
+}
+
 /// Applies a persisted icon order list (`entry.id` strings) stably to `entries`.
 ///
-/// Entries present in `custom_order` appear first in that order; any newly opened
-/// or previously unseen entries keep their relative natural order afterward.
+/// Entries present in `custom_order` appear first in that order; when pinned entries are present,
+/// newly pinned entries remain in the pinned zone ahead of unpinned entries even if older
+/// ephemeral unpinned IDs existed in `custom_order`.
 pub fn apply_custom_order(entries: &mut [TaskbarEntry], custom_order: &[String]) {
     if custom_order.is_empty() || entries.len() < 2 {
         return;
@@ -830,9 +905,21 @@ pub fn apply_custom_order(entries: &mut [TaskbarEntry], custom_order: &[String])
         rank.entry(id.as_str()).or_insert(idx);
     }
 
-    // Stable sort in-place: ordered entries come first by rank; unseen entries keep natural order.
-    // Zero `TaskbarEntry` clones and O(C + E log E) instead of O(C * E).
-    entries.sort_by_key(|e| rank.get(e.id.as_str()).copied().unwrap_or(usize::MAX));
+    let has_pins = entries.iter().any(|e| e.id.starts_with("pin:"));
+    if has_pins {
+        entries.sort_by_key(|e| {
+            let is_pin = e.id.starts_with("pin:");
+            match (is_pin, rank.get(e.id.as_str()).copied()) {
+                (true, Some(r)) => (0u8, r),
+                (true, None) => (1u8, 0usize),
+                (false, Some(r)) => (2u8, r),
+                (false, None) => (3u8, 0usize),
+            }
+        });
+    } else {
+        // Stable sort in-place: ordered entries come first by rank; unseen entries keep natural order.
+        entries.sort_by_key(|e| rank.get(e.id.as_str()).copied().unwrap_or(usize::MAX));
+    }
 }
 
 /// Moves an entry from `from_idx` to `to_idx` and snapshots the resulting full ID sequence into `custom_order`.
@@ -1942,5 +2029,192 @@ mod tests {
         assert_eq!(fb_grouped[0].windows.len(), 2);
         assert_eq!(fb_grouped[1].id, "pid:999");
         assert_eq!(fb_grouped[1].windows.len(), 2);
+    }
+
+    #[test]
+    fn matches_multi_word_stems_aumids_and_stabilizes_unpinned_order() {
+        // 1. Multi-word & punctuated executable names match without substring false positives.
+        let cases = [
+            ("Antigravity IDE", None, "antigravity ide", true),
+            ("Antigravity IDE", Some("antigr~1"), "antigravity ide", true),
+            (
+                "Antigravity IDE",
+                Some("antigravity ide"),
+                "antigravity ide",
+                true,
+            ),
+            ("Sublime Text", None, "sublime_text", true),
+            ("Notepad++", None, "notepad++", true),
+            ("Microsoft Edge", None, "msedge", true),
+            ("Visual Studio Code", None, "code", true),
+            ("Obsidian", None, "obs", false),
+            ("Google Chrome", None, "go", false),
+        ];
+        for (name, target, win_stem, expected) in cases {
+            let p = PinnedShortcut {
+                name: name.to_owned(),
+                lnk_path: format!("C:\\Pins\\{name}.lnk"),
+                target_exe_stem: target.map(str::to_owned),
+                app_id: None,
+            };
+            let w = DesktopWindow {
+                hwnd: 1,
+                pid: 100,
+                title: name.to_owned(),
+                exe_path: format!("C:\\Apps\\{win_stem}.exe"),
+                exe_stem: win_stem.to_owned(),
+                app_id: None,
+                is_focused: false,
+                is_minimized: false,
+            };
+            assert_eq!(
+                shortcut_matches_window(&p, &w),
+                expected,
+                "name={name} target={target:?} win_stem={win_stem}"
+            );
+        }
+
+        // 2. Distinct AUMIDs never collide even with identical exe_stem ("chrome").
+        let pwa_a = PinnedShortcut {
+            name: "Mail PWA".to_owned(),
+            lnk_path: "C:\\Pins\\Mail.lnk".to_owned(),
+            target_exe_stem: Some("chrome".to_owned()),
+            app_id: Some("Chrome._crx_mail".to_owned()),
+        };
+        let pwa_b = PinnedShortcut {
+            name: "Docs PWA".to_owned(),
+            lnk_path: "C:\\Pins\\Docs.lnk".to_owned(),
+            target_exe_stem: Some("chrome".to_owned()),
+            app_id: Some("Chrome._crx_docs".to_owned()),
+        };
+        let win_b = DesktopWindow {
+            hwnd: 55,
+            pid: 555,
+            title: "Docs".to_owned(),
+            exe_path: "C:\\Program Files\\Chrome\\chrome.exe".to_owned(),
+            exe_stem: "chrome".to_owned(),
+            app_id: Some("Chrome._crx_docs".to_owned()),
+            is_focused: false,
+            is_minimized: false,
+        };
+        assert!(!shortcut_matches_window(&pwa_a, &win_b));
+        assert!(shortcut_matches_window(&pwa_b, &win_b));
+
+        // 3. Pinned entry keeps its `.lnk` icon_key when running.
+        let merged = merge_taskbar_entries(&[pwa_b], &[win_b], true);
+        assert_eq!(merged[0].icon_key, "C:\\Pins\\Docs.lnk");
+        assert_eq!(merged[0].windows.len(), 1);
+
+        // 4. Empty-stem window retains stable `pid:<pid>` ID across 1 vs 2 windows.
+        let elevated_one = vec![DesktopWindow {
+            hwnd: 7,
+            pid: 777,
+            title: "Task Manager".to_owned(),
+            exe_path: String::new(),
+            exe_stem: String::new(),
+            app_id: None,
+            is_focused: false,
+            is_minimized: false,
+        }];
+        let mut elevated_two = elevated_one.clone();
+        elevated_two.push(DesktopWindow {
+            hwnd: 8,
+            pid: 777,
+            title: "Task Manager 2".to_owned(),
+            ..elevated_one[0].clone()
+        });
+        assert_eq!(
+            merge_taskbar_entries(&[], &elevated_one, false)[0].id,
+            "pid:777"
+        );
+        assert_eq!(
+            merge_taskbar_entries(&[], &elevated_two, false)[0].id,
+            "pid:777"
+        );
+
+        // 5. Opening an unpinned app sorting earlier keeps previous unpinned order stable.
+        let prev = vec![
+            "pin:zen".to_owned(),
+            "exe:terminal".to_owned(),
+            "exe:notepad".to_owned(),
+        ];
+        let mut next = vec![
+            TaskbarEntry {
+                id: "pin:zen".to_owned(),
+                label: "Zen".to_owned(),
+                tooltip: "Zen".to_owned(),
+                icon_key: "zen".to_owned(),
+                launch_path: None,
+                windows: Vec::new(),
+                is_focused: false,
+                is_minimized: false,
+                accent_hue: 0.0,
+            },
+            TaskbarEntry {
+                id: "exe:alpha".to_owned(),
+                label: "Alpha".to_owned(),
+                tooltip: "Alpha".to_owned(),
+                icon_key: "alpha".to_owned(),
+                launch_path: None,
+                windows: Vec::new(),
+                is_focused: false,
+                is_minimized: false,
+                accent_hue: 0.0,
+            },
+            TaskbarEntry {
+                id: "exe:notepad".to_owned(),
+                label: "Notepad".to_owned(),
+                tooltip: "Notepad".to_owned(),
+                icon_key: "notepad".to_owned(),
+                launch_path: None,
+                windows: Vec::new(),
+                is_focused: false,
+                is_minimized: false,
+                accent_hue: 0.0,
+            },
+            TaskbarEntry {
+                id: "exe:terminal".to_owned(),
+                label: "Terminal".to_owned(),
+                tooltip: "Terminal".to_owned(),
+                icon_key: "terminal".to_owned(),
+                launch_path: None,
+                windows: Vec::new(),
+                is_focused: false,
+                is_minimized: false,
+                accent_hue: 0.0,
+            },
+        ];
+        stabilize_unpinned_order(&mut next, &prev);
+        let ids: Vec<&str> = next.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["pin:zen", "exe:terminal", "exe:notepad", "exe:alpha"]
+        );
+
+        // 6. Newly pinned app stays ahead of older unpinned `exe:*` IDs in custom_order.
+        let mut with_new_pin = vec![
+            TaskbarEntry {
+                id: "pin:discord".to_owned(),
+                ..next[0].clone()
+            },
+            next[1].clone(),
+            next[0].clone(),
+        ];
+        let old_order = vec!["pin:zen".to_owned(), "exe:terminal".to_owned()];
+        apply_custom_order(&mut with_new_pin, &old_order);
+        let ordered_ids: Vec<&str> = with_new_pin.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ordered_ids, vec!["pin:zen", "pin:discord", "exe:terminal"]);
+
+        // 7. Persistence filter keeps only `pin:*` IDs.
+        assert_eq!(
+            filter_persisted_pin_order(&[
+                "pin:zen".to_owned(),
+                "exe:terminal".to_owned(),
+                "pid:777".to_owned(),
+                "hwnd:5".to_owned(),
+                "pin:discord".to_owned(),
+            ]),
+            vec!["pin:zen".to_owned(), "pin:discord".to_owned()]
+        );
     }
 }

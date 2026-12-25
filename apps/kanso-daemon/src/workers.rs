@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use kanso_notch::{MediaTrackInfo, NotchConfig, cursor_in_notch_trigger_zone};
 use kanso_taskbar::{
     AutoHideController, AutoHideTransition, BackdropPacer, BarPosition, ReplacementTaskbarConfig,
-    TaskbarEntry, apply_custom_order, merge_taskbar_entries,
+    TaskbarEntry, apply_custom_order, merge_taskbar_entries, stabilize_unpinned_order,
 };
 use kanso_ui::window::OverlayWindow;
 use kanso_win32::{
@@ -433,6 +433,17 @@ pub(crate) fn entry_signature(
         .collect()
 }
 
+fn pinned_taskbar_dir_mtime() -> Option<std::time::SystemTime> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let dir = std::path::Path::new(&appdata)
+        .join("Microsoft")
+        .join("Internet Explorer")
+        .join("Quick Launch")
+        .join("User Pinned")
+        .join("TaskBar");
+    std::fs::metadata(dir).ok()?.modified().ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_desktop_poller(
     hwnd_raw: isize,
@@ -450,6 +461,8 @@ pub(crate) fn spawn_desktop_poller(
             init_com_apartment();
             let mut sampler = SystemTelemetrySampler::new();
             let mut pinned = discover_pinned_shortcuts();
+            let mut last_pinned_mtime = pinned_taskbar_dir_mtime();
+            let mut prev_entry_ids: Vec<String> = Vec::new();
             let mut extracted_icons: HashSet<String> = HashSet::new();
             // Negatively cache failed icon lookups (key -> tick of failure) so broken/iconless
             // shortcuts don't hammer SendMessageTimeoutW/SHGetFileInfoW 4x/sec forever.
@@ -466,15 +479,22 @@ pub(crate) fn spawn_desktop_poller(
                     shell::keep_native_taskbar_hidden(cfg.include_secondary_monitors);
                 }
 
-                if tick.is_multiple_of(40) {
-                    pinned = discover_pinned_shortcuts();
+                if tick.is_multiple_of(8) {
+                    let cur_mtime = pinned_taskbar_dir_mtime();
+                    if cur_mtime != last_pinned_mtime || tick.is_multiple_of(40) {
+                        last_pinned_mtime = cur_mtime;
+                        pinned = discover_pinned_shortcuts();
+                    }
                 }
 
                 let windows = enumerate_taskbar_windows_excluding(&excluded_hwnds);
                 let mut entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
+                stabilize_unpinned_order(&mut entries, &prev_entry_ids);
                 if let Ok(order) = shared_order.lock() {
                     apply_custom_order(&mut entries, &order);
                 }
+                prev_entry_ids.clear();
+                prev_entry_ids.extend(entries.iter().map(|e| e.id.clone()));
 
                 let sig_hash = entry_signature_hash(&entries);
                 let entries_changed = last_sig_hash != Some(sig_hash);

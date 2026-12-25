@@ -39,8 +39,8 @@ use kanso_notch::{NotchConfig, NotchController, NotchSurface};
 #[cfg(test)]
 use kanso_taskbar::{AutoHideController, AutoHideTransition, BarLayout, BarTheme, GlassStyle};
 use kanso_taskbar::{
-    BarPosition, EntryAction, ReplacementTaskbarConfig, TaskbarEntry, load_custom_order,
-    reorder_entry, resolve_entry_activation, save_custom_order,
+    BarPosition, EntryAction, ReplacementTaskbarConfig, TaskbarEntry, filter_persisted_pin_order,
+    load_custom_order, reorder_entry, resolve_entry_activation, save_custom_order,
 };
 use kanso_ui::Spring;
 use kanso_ui::layout::compute_layout_with_measure;
@@ -909,7 +909,7 @@ fn main() {
                                     && let Ok(mut order) = shared_order.lock()
                                     && reorder_entry(&mut entries, &mut order, pos, pos - 1)
                                 {
-                                    save_custom_order(&order);
+                                    save_custom_order(&filter_persisted_pin_order(&order));
                                     if let Ok(mut guard) = shared_entries.lock() {
                                         *guard = entries.clone();
                                     }
@@ -924,7 +924,7 @@ fn main() {
                                     && let Ok(mut order) = shared_order.lock()
                                     && reorder_entry(&mut entries, &mut order, pos, pos + 1)
                                 {
-                                    save_custom_order(&order);
+                                    save_custom_order(&filter_persisted_pin_order(&order));
                                     if let Ok(mut guard) = shared_entries.lock() {
                                         *guard = entries.clone();
                                     }
@@ -1434,7 +1434,7 @@ fn apply_bar_commands(
             }
             TaskbarCommand::SaveCustomOrder => {
                 if let Ok(order) = shared_order.lock() {
-                    save_custom_order(&order);
+                    save_custom_order(&filter_persisted_pin_order(&order));
                 }
             }
             TaskbarCommand::ActivateEntry(action) => {

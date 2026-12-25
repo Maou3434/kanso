@@ -275,8 +275,8 @@ fn merge_taskbar_entries_edge_cases() {
     assert_eq!(studio.label, "Kanso Studio");
     assert_eq!(studio.icon_key, "kanso-studio");
 
-    // Empty exe_stem falls back to hwnd:<id>
-    assert!(merged.iter().any(|e| e.id == "hwnd:44"));
+    // Empty exe_stem falls back to stable pid:<pid> when pid > 0, and hwnd:<id> when pid == 0
+    assert!(merged.iter().any(|e| e.id == "pid:440"));
 
     // Mixed minimized/restored group is NOT considered minimized
     let notepad = merged
