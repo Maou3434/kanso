@@ -100,9 +100,9 @@ flowchart LR
 ```
 
 - **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-notch`, `kanso-ui::anim`, `kanso-ui::layout`, and `kanso-daemon`'s pure view/interaction modules (`interaction.rs`, `bar_view.rs`, `notch_view.rs`, `search_view.rs`, `studio_view.rs`) remain free of `unsafe` and raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests. Enforced by `scripts/check-architecture-guard.ps1`.
-- **Native Low-RAM Composition**: `kanso-ui` allocates an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain bound to `IDCompositionVisual`, runs the D3D11 HLSL `LiquidGlassPass` directly on the backbuffer, and composites Direct2D + DirectWrite foreground UI on top (`~10–16 MB` GPU commit vs. `~231 MB` with `wgpu` DX12).
+- **Native Low-RAM Composition**: `kanso-ui` shares a single `SharedGpuContext` (D3D11 device, Direct2D device, DirectWrite factory, and DirectComposition device) across Taskbar, Dynamic Notch, Quick Search, and Studio overlays, allocating only an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain per window (`enable_liquid_glass = false` for Studio skips glass/backdrop resources). `LiquidGlassPass` loads `d3dcompiler_47.dll` dynamically at first compilation, caches DXBC bytecode in `OnceLock`, and immediately unloads the DLL. `IDXGIDevice3::Trim()` and `trim_process_working_set()` release idle driver and heap pages on window close, hide, and idle transitions.
 - **Zero-Registry Safety**: `kanso-win32` performs all shell visibility and work-area mutations strictly in memory (`ShowWindow` + `SPI_SETWORKAREA` with `SPIF_SENDCHANGE` only), enforced by `scripts/check-registry-guard.ps1`.
-- **Quick Search & Indexer (`kanso-indexer`, `search_host.rs`)**: Supports quote-aware filters (`path:"..."`, `!"..."`, `~"..."`), `path:` directory self-matching, exact-stem / `.lnk` / hidden / system ranking, multi-root unprivileged crawls (`USERPROFILE`, Start Menu Programs, non-OS system-drive folders) with cooperative cancellation, elevated multi-volume `$MFT`/`$UsnJrnl` polling, self-watch suppression (ignoring Kanso's snapshot dir, `Modified` events, and temp/cache noise), caret editing with `CF_UNICODETEXT` clipboard & UTF-16 surrogate pairs, and a scrollable top-100 Liquid Glass popup.
+- **Quick Search & Indexer (`kanso-indexer`, `search_host.rs`)**: Uses compact SoA slabs (`flags: Vec<u8>`, `sizes_u32` + sparse `large_sizes`, inline ASCII case bitmask, sorted `MftSlotTable`, NUL-free lower-name slab, and `shrink_to_fit()`), `CompactCrawledTree` / streaming MFT scans, and `KIDX` v3 streaming `BufReader` + `blake3` hydration (zero full-file RAM buffer). Supports quote-aware filters (`path:"..."`, `!"..."`, `~"..."`), `path:` directory self-matching, exact-stem / `.lnk` / hidden / system ranking, multi-root unprivileged crawls (`USERPROFILE`, Start Menu Programs, non-OS system-drive folders) with cooperative cancellation, elevated multi-volume `$MFT`/`$UsnJrnl` polling, consolidated `MultiDirectoryWatcher` (all roots on one IOCP thread) with incremental add/rename/delete updates (falling back to full rescan only on overflow/error/refresh), idle `SearchSession` cache release, optional dev-cache exclusion and idle hibernation, self-watch suppression, caret editing with `CF_UNICODETEXT` clipboard & UTF-16 surrogate pairs, and a scrollable top-100 Liquid Glass popup.
 - **Legacy Archive (`legacy/`)**: The earlier Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) is preserved as a standalone buildable package outside the active workspace.
 
 ---
@@ -125,4 +125,26 @@ Measured on `x86_64-pc-windows-gnu` (`rustc 1.100.0`, clean isolated `CARGO_TARG
 | GPU frame p50 (60 Hz paced) | `16.64 ms` | `16.65 ms` | vsync-bound |
 | All budget checks | PASS | PASS | — |
 
-**Rationale**: Enabling `lto = "thin"`, `codegen-units = 1`, and `incremental = false` (alongside `strip = "symbols"`) cuts all three release executables by **53–61%** and keeps `kanso-daemon.exe` at **`1.22 MiB`** (less than a quarter of the `5.0 MiB` budget) while adding only ~14 seconds to a clean release build and keeping dev/test builds untouched. All layout, indexer, snapshot, and GPU budgets pass comfortably.
+**Rationale**: Enabling `lto = "thin"`, `codegen-units = 1`, and `incremental = false` (alongside `strip = "symbols"`) cuts all three release executables by **53–61%** and keeps `kanso-daemon.exe` well under the `5.0 MiB` budget while adding only ~14 seconds to a clean release build and keeping dev/test builds untouched. All layout, indexer, snapshot, and GPU budgets pass comfortably.
+
+---
+
+## Process & Subsystem RAM Standard Table
+
+Measured with `kanso-bench --standard --check-budgets` (`schema_version = 3`, release profile, `16` logical CPUs, `Intel(R) UHD Graphics` `hardware_d3d11`, `250,000`-entry synthetic index, `4,177`-entry real-FS fixture, `60` GPU frames):
+
+| Subsystem / Scenario | Private (MB) | Working Set | Metric / Delta | Standard Budget | Status |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| Process baseline | `1.59` | `8.28 MB` | `16 CPUs / release` | `<= 32.0 MB priv` | PASS |
+| Primary Taskbar GPU (shared) | `6.27` | `52.19 MB` | `p50=6.95 ms` | `<= 128.0 MB dPriv` | PASS |
+| +3 Shared Windows (Notch+Search+Studio) | `1.50` | `64.86 MB` | `trim priv=63.21 MB` | `<= 32.0 MB dPriv` | PASS |
+| Studio open/close + trim residual | `0.00` | `10.10 MB` | `open=+0.03 MB` | `<= 48.0 / <= 16.0 MB` | PASS |
+| FileIndex SoA (post-shrink) | `12.18` | — | `51.11 B/e, spare=1.000x` | `<= 100 B/e, <= 1.05x` | PASS |
+| Compact FS Crawl intermediate | `0.17` | — | `42.31 B/entry` | `<= 80.0 B/entry` | PASS |
+| KIDX v3 Snapshot (disk + stream hydrate) | `11.96` | — | `51.10 B/e, 0.98x disk` (`1222.0 MB/s`) | `<= 95.0 B/entry disk` | PASS |
+| MultiDirectoryWatcher (4 roots, 1 IOCP) | `0.00` | `39.93 MB` | `idle host CPU=0.00%` | `<= 10.0% host CPU` | PASS |
+
+Notes:
+- `Primary Taskbar GPU (shared)` reports the private-byte delta of creating the primary taskbar `OverlayWindow`, swapchain, and `LiquidGlassPass` on an already-initialized `SharedGpuContext`; total process commit including the shared D3D11/D2D/DComp device after opening, closing, and trimming 3 extra windows is `63.21 MB` (`trim priv`).
+- `kanso-daemon.exe` measured `2.04 MiB` (`2,143,232 B`) in this build, `kanso-index-bench.exe` `0.85 MiB`, and `kanso-bench.exe` `1.20 MiB`.
+- Live runtime RAM diagnostics are also surfaced in **Kanso Studio → Diagnostics → MEMORY & PROCESS DIAGNOSTICS**.
