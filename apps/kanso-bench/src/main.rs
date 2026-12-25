@@ -9,11 +9,17 @@
 //! - Storage: `FILE_SHARE_READ` streaming `blake3` snapshot size & throughput, `taskbar_order.txt` disk size,
 //!   and release binary sizes on disk.
 //! - Resource Budgets (`--check-budgets`): deterministic pass/fail regression gates.
+//! - JSON Report Schema (`--json PATH`): versioned typed structs serialized via `serde_json`
+//!   (`schema_version = 1`; GPU metrics emit `null` when `--skip-gpu` is set, and missing release
+//!   binaries emit `null` in `storage.release_binaries_bytes`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use kanso_core::RgbaColor;
 use kanso_indexer::{
@@ -349,6 +355,72 @@ fn build_bench_studio_tree(tab_idx: usize, width_pt: f32, height_pt: f32) -> UiN
         .fill(RgbaColor::rgb(16, 18, 24))
         .child(nav)
         .child(content)
+}
+
+const REPORT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct BenchReport {
+    schema_version: u32,
+    mode: String,
+    profile: String,
+    logical_cpus: usize,
+    elevated: bool,
+    baseline_rss_mb: f64,
+    baseline_private_mb: f64,
+    cpu_and_latency: CpuAndLatencyReport,
+    ram: RamReport,
+    storage: StorageReport,
+    budgets_all_passed: bool,
+    budgets: Vec<BudgetCheckReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct CpuAndLatencyReport {
+    taskbar_layout_p50_us: f64,
+    taskbar_layout_p95_us: f64,
+    studio_layout_p50_us: f64,
+    spring_10k_wall_ms: f64,
+    gpu_frame_p50_ms: Option<f64>,
+    indexer_query_config_ext_rs_p50_ms: f64,
+    iocp_watcher_idle_host_cpu_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct RamReport {
+    gpu_has_liquid_glass: Option<bool>,
+    gpu_overlay_private_delta_mb: Option<f64>,
+    gpu_studio_private_delta_mb: Option<f64>,
+    gpu_studio_reclaimed_mb: Option<f64>,
+    soa_entries: usize,
+    soa_total_mb: f64,
+    soa_bytes_per_entry: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct StorageReport {
+    snapshot_bytes: u64,
+    snapshot_disk_bytes_per_entry: f64,
+    snapshot_save_ms: f64,
+    mmap_open_ms: f64,
+    mmap_hydrate_ms: f64,
+    taskbar_order_bytes: u64,
+    release_binaries_bytes: BTreeMap<String, Option<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct BudgetCheckReport {
+    name: String,
+    actual: f64,
+    limit: f64,
+    unit: String,
+    passed: bool,
+}
+
+fn serialize_report_json(report: &BenchReport) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_string_pretty(report)?;
+    json.push('\n');
+    Ok(json)
 }
 
 struct BudgetCheck {
@@ -871,52 +943,59 @@ fn main() {
         {
             fs::create_dir_all(parent).expect("create json output directory");
         }
-        let bin_json = bin_sizes_bytes
+        let release_binaries_bytes: BTreeMap<String, Option<u64>> = bin_sizes_bytes
             .iter()
-            .map(|(n, sz)| format!("    \"{n}\": {}", sz.map_or("null".to_owned(), |v| v.to_string())))
-            .collect::<Vec<_>>()
-            .join(",\n");
-        let budgets_json = budgets
-            .iter()
-            .map(|b| {
-                format!(
-                    "    {{\"name\": \"{}\", \"actual\": {:.4}, \"limit\": {:.4}, \"unit\": \"{}\", \"passed\": {}}}",
-                    b.name, b.actual, b.limit, b.unit, b.passed
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",\n");
-
-        let json = format!(
-            "{{\n  \"mode\": \"{}\",\n  \"profile\": \"{}\",\n  \"logical_cpus\": {},\n  \"elevated\": {},\n  \"baseline_rss_mb\": {:.4},\n  \"baseline_private_mb\": {:.4},\n  \"cpu_and_latency\": {{\n    \"taskbar_layout_p50_us\": {:.3},\n    \"taskbar_layout_p95_us\": {:.3},\n    \"studio_layout_p50_us\": {:.3},\n    \"spring_10k_wall_ms\": {:.4},\n    \"gpu_frame_p50_ms\": {:.4},\n    \"indexer_query_config_ext_rs_p50_ms\": {:.4},\n    \"iocp_watcher_idle_host_cpu_pct\": {:.4}\n  }},\n  \"ram\": {{\n    \"gpu_has_liquid_glass\": {},\n    \"gpu_overlay_private_delta_mb\": {:.4},\n    \"gpu_studio_private_delta_mb\": {:.4},\n    \"gpu_studio_reclaimed_mb\": {:.4},\n    \"soa_entries\": {},\n    \"soa_total_mb\": {:.4},\n    \"soa_bytes_per_entry\": {:.4}\n  }},\n  \"storage\": {{\n    \"snapshot_bytes\": {},\n    \"snapshot_disk_bytes_per_entry\": {:.4},\n    \"snapshot_save_ms\": {:.4},\n    \"mmap_open_ms\": {:.4},\n    \"mmap_hydrate_ms\": {:.4},\n    \"taskbar_order_bytes\": {},\n    \"release_binaries_bytes\": {{\n{bin_json}\n    }}\n  }},\n  \"budgets_all_passed\": {},\n  \"budgets\": [\n{budgets_json}\n  ]\n}}\n",
-            args.mode.as_str(),
-            if is_debug { "debug" } else { "release" },
-            cpus,
+            .map(|(n, sz)| ((*n).to_owned(), *sz))
+            .collect();
+        let report = BenchReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            mode: args.mode.as_str().to_owned(),
+            profile: if is_debug { "debug" } else { "release" }.to_owned(),
+            logical_cpus: cpus,
             elevated,
-            mb(base_res.working_set_bytes),
-            mb(base_res.private_bytes),
-            taskbar_layout_p50_us,
-            taskbar_layout_p95_us,
-            studio_layout_p50_us,
-            m_spring.elapsed_ms,
-            gpu_frame_p50_ms,
-            config_ext_rs_p50_ms,
-            w_m.cpu_pct_machine,
-            gpu_has_liquid_glass,
-            gpu_overlay_priv_delta_mb,
-            gpu_studio_priv_delta_mb,
-            gpu_studio_reclaimed_mb,
-            bd.entry_count,
-            mb(bd.total_bytes as u64),
-            bd.bytes_per_entry,
-            snap_bytes,
-            disk_bytes_per_entry,
-            save_m.elapsed_ms,
-            open_m.elapsed_ms,
-            hydrate_m.elapsed_ms,
-            order_bytes,
-            all_passed,
-        );
+            baseline_rss_mb: mb(base_res.working_set_bytes),
+            baseline_private_mb: mb(base_res.private_bytes),
+            cpu_and_latency: CpuAndLatencyReport {
+                taskbar_layout_p50_us,
+                taskbar_layout_p95_us,
+                studio_layout_p50_us,
+                spring_10k_wall_ms: m_spring.elapsed_ms,
+                gpu_frame_p50_ms: (!args.skip_gpu).then_some(gpu_frame_p50_ms),
+                indexer_query_config_ext_rs_p50_ms: config_ext_rs_p50_ms,
+                iocp_watcher_idle_host_cpu_pct: w_m.cpu_pct_machine,
+            },
+            ram: RamReport {
+                gpu_has_liquid_glass: (!args.skip_gpu).then_some(gpu_has_liquid_glass),
+                gpu_overlay_private_delta_mb: (!args.skip_gpu)
+                    .then_some(gpu_overlay_priv_delta_mb),
+                gpu_studio_private_delta_mb: (!args.skip_gpu).then_some(gpu_studio_priv_delta_mb),
+                gpu_studio_reclaimed_mb: (!args.skip_gpu).then_some(gpu_studio_reclaimed_mb),
+                soa_entries: bd.entry_count,
+                soa_total_mb: mb(bd.total_bytes as u64),
+                soa_bytes_per_entry: bd.bytes_per_entry,
+            },
+            storage: StorageReport {
+                snapshot_bytes: snap_bytes,
+                snapshot_disk_bytes_per_entry: disk_bytes_per_entry,
+                snapshot_save_ms: save_m.elapsed_ms,
+                mmap_open_ms: open_m.elapsed_ms,
+                mmap_hydrate_ms: hydrate_m.elapsed_ms,
+                taskbar_order_bytes: order_bytes,
+                release_binaries_bytes,
+            },
+            budgets_all_passed: all_passed,
+            budgets: budgets
+                .iter()
+                .map(|b| BudgetCheckReport {
+                    name: b.name.to_owned(),
+                    actual: b.actual,
+                    limit: b.limit,
+                    unit: b.unit.to_owned(),
+                    passed: b.passed,
+                })
+                .collect(),
+        };
+        let json = serialize_report_json(&report).expect("serialize benchmark json report");
         fs::write(json_path, json).expect("write benchmark json report");
         println!("\nExported benchmark report: {}", json_path.display());
     }
@@ -1021,5 +1100,68 @@ mod tests {
         assert!(pass.passed);
         let fail = daemon_exe_size_budget(Some(6 * 1024 * 1024), true).expect("6 MB check");
         assert!(!fail.passed);
+    }
+
+    #[test]
+    fn report_json_round_trips_escapes_strings_and_handles_missing_fields() {
+        let mut bins = BTreeMap::new();
+        bins.insert("kanso-daemon.exe".to_owned(), Some(1_800_000));
+        bins.insert("kanso-missing.exe".to_owned(), None);
+        bins.insert("weird\"path\\bin\t\n\u{0007}".to_owned(), Some(42));
+
+        let report = BenchReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            mode: "quick".to_owned(),
+            profile: "release".to_owned(),
+            logical_cpus: 12,
+            elevated: false,
+            baseline_rss_mb: 14.25,
+            baseline_private_mb: 9.5,
+            cpu_and_latency: CpuAndLatencyReport {
+                taskbar_layout_p50_us: 120.5,
+                taskbar_layout_p95_us: 180.0,
+                studio_layout_p50_us: 210.25,
+                spring_10k_wall_ms: 0.45,
+                gpu_frame_p50_ms: None,
+                indexer_query_config_ext_rs_p50_ms: 2.1,
+                iocp_watcher_idle_host_cpu_pct: 0.05,
+            },
+            ram: RamReport {
+                gpu_has_liquid_glass: None,
+                gpu_overlay_private_delta_mb: None,
+                gpu_studio_private_delta_mb: None,
+                gpu_studio_reclaimed_mb: None,
+                soa_entries: 50_000,
+                soa_total_mb: 4.5,
+                soa_bytes_per_entry: 94.37,
+            },
+            storage: StorageReport {
+                snapshot_bytes: 4_000_000,
+                snapshot_disk_bytes_per_entry: 80.0,
+                snapshot_save_ms: 12.0,
+                mmap_open_ms: 0.5,
+                mmap_hydrate_ms: 4.2,
+                taskbar_order_bytes: 180,
+                release_binaries_bytes: bins,
+            },
+            budgets_all_passed: false,
+            budgets: vec![BudgetCheckReport {
+                name: "escape\"test\\budget\n\t\u{0007}".to_owned(),
+                actual: 1.5,
+                limit: 2.0,
+                unit: "MB (\"quoted\" \\ raw)".to_owned(),
+                passed: true,
+            }],
+        };
+
+        let json = serialize_report_json(&report).expect("serialize report");
+        let parsed_val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed_val["schema_version"], serde_json::json!(1));
+        assert!(parsed_val["cpu_and_latency"]["gpu_frame_p50_ms"].is_null());
+        assert!(parsed_val["ram"]["gpu_has_liquid_glass"].is_null());
+        assert!(parsed_val["storage"]["release_binaries_bytes"]["kanso-missing.exe"].is_null());
+
+        let round_tripped: BenchReport = serde_json::from_str(&json).expect("deserialize report");
+        assert_eq!(round_tripped, report);
     }
 }
